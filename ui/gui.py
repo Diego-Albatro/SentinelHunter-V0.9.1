@@ -1,20 +1,33 @@
+import sys
+import os
+
+sys.path.append(
+    os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..")
+    )
+)
+
 import tkinter as tk
 from tkinter import ttk
-import threading
+from datetime import datetime
 
-from core.scanner import run_scan
-from core.database import get_all_scans, get_scan_vulnerabilities
+from engines.scan_controller import ScanController
+from core.database import get_all_scans
 from core.diff_engine import compare_scans
 
 
 class SentinelGUI:
-
     def __init__(self, root):
         self.root = root
         self.root.title("SentinelHunter Enterprise")
         self.root.geometry("1200x750")
         self.root.configure(bg="#1e1e1e")
 
+        # Controller
+        self.controller = ScanController()
+        self.current_scan_id = None
+
+        # UI label "Profile" but we map internally to engine "mode"
         self.profile = tk.StringVar(value="Quick")
 
         self.build_layout()
@@ -24,7 +37,6 @@ class SentinelGUI:
     # Layout
     # =============================
     def build_layout(self):
-
         style = ttk.Style()
         style.theme_use("clam")
         style.configure("TButton", background="#333", foreground="white")
@@ -55,7 +67,7 @@ class SentinelGUI:
         ttk.Button(top_frame, text="Compare Selected", command=self.run_diff).pack(side="left", padx=5)
 
         # ---------- Progress Bar ----------
-        self.progress = ttk.Progressbar(self.root, mode="determinate")
+        self.progress = ttk.Progressbar(self.root, mode="determinate", maximum=100)
         self.progress.pack(fill="x", padx=10, pady=5)
 
         # ---------- Main Frame ----------
@@ -106,56 +118,110 @@ class SentinelGUI:
         self.result_box.tag_config("Low", foreground="lightgreen")
 
     # =============================
-    # Scan Logic
+    # Helpers
+    # =============================
+    def append_log(self, text):
+        self.result_box.insert(tk.END, text)
+        self.result_box.see(tk.END)
+
+    def set_progress(self, value):
+        self.progress.configure(value=value)
+
+    def map_profile_to_mode(self, profile_label: str) -> str:
+        label = (profile_label or "").strip().lower()
+        if label == "quick":
+            return "quick"
+        if label == "full":
+            return "deep"
+        if label == "aggressive":
+            return "deep"
+        return "balanced"
+
+    # =============================
+    # Scan Logic (Controller-Based)
     # =============================
     def start_scan(self):
-
         target = self.target_entry.get().strip()
-        profile = self.profile.get()
+        profile_label = self.profile.get().strip()
 
         if not target:
             return
 
-        self.progress["value"] = 10
+        mode = self.map_profile_to_mode(profile_label)
+
+        # Reset UI
+        self.set_progress(5)
         self.result_box.delete("1.0", tk.END)
-        self.result_box.insert(tk.END, "Starting scan...\n")
+        self.append_log(f"[{datetime.utcnow().isoformat()}] Starting scan ({mode})...\n")
 
-        def run():
-            scan_id, results = run_scan(target, profile)
+        # Start through controller
+        self.current_scan_id = self.controller.start_scan(
+            target,
+            mode=mode,
+            profile={"ui_profile": profile_label}
+        )
 
-            self.progress["value"] = 100
+        # Begin polling
+        self.poll_scan_status()
 
-            self.display_results(scan_id, results)
+    def poll_scan_status(self):
+        if not self.current_scan_id:
+            return
+
+        status = self.controller.get_status(self.current_scan_id)
+
+        if not status:
+            return
+
+        progress = status.get("progress", 0)
+        self.set_progress(progress)
+
+        if status["status"] == "completed":
+            results = status.get("results", [])
+            self.display_results(self.current_scan_id, results)
             self.refresh_scan_list()
+            self.current_scan_id = None
+            return
 
-        threading.Thread(target=run).start()
+        if status["status"] == "failed":
+            self.append_log(f"[!] Scan failed: {status.get('error')}\n")
+            self.current_scan_id = None
+            self.set_progress(0)
+            return
 
+        # Poll again after 500ms
+        self.root.after(500, self.poll_scan_status)
+
+    # =============================
+    # Results Display
+    # =============================
     def display_results(self, scan_id, results):
-
         self.result_box.delete("1.0", tk.END)
 
         total = len(results)
-        critical = sum(1 for r in results if r["severity"] == "Critical")
-        high = sum(1 for r in results if r["severity"] == "High")
-        medium = sum(1 for r in results if r["severity"] == "Medium")
-        low = sum(1 for r in results if r["severity"] == "Low")
+        critical = sum(1 for r in results if r.get("severity") == "Critical")
+        high = sum(1 for r in results if r.get("severity") == "High")
+        medium = sum(1 for r in results if r.get("severity") == "Medium")
+        low = sum(1 for r in results if r.get("severity") == "Low")
 
         self.metrics_label.config(
             text=f"Total: {total} | Critical: {critical} | High: {high} | Medium: {medium} | Low: {low}"
         )
 
         for r in results:
+            sev = r.get("severity", "Low")
             line = (
-                f"{r['type']} | {r['severity']} | {r['parameter']} "
-                f"| Risk: {r['risk_score']}\n"
+                f"{r.get('type')} | {sev} | {r.get('parameter')} "
+                f"| Risk: {r.get('risk_score')}\n"
             )
-            self.result_box.insert(tk.END, line, r["severity"])
+            self.result_box.insert(tk.END, line, sev)
+
+        self.result_box.insert(tk.END, f"\nScan ID: {scan_id}\n")
 
     # =============================
     # Diff Logic
     # =============================
     def run_diff(self):
-
         selected = self.scan_list.curselection()
 
         if len(selected) != 2:
@@ -170,49 +236,41 @@ class SentinelGUI:
 
         self.result_box.delete("1.0", tk.END)
 
-        # NEW
         self.result_box.insert(tk.END, "===== NEW =====\n\n", "Critical")
-        for r in diff["new"]:
+        for r in diff.get("new", []):
             self.result_box.insert(
                 tk.END,
-                f"{r['type']} | {r['severity']} | {r['parameter']}\n",
-                r["severity"]
+                f"{r.get('type')} | {r.get('severity')} | {r.get('parameter')}\n",
+                r.get("severity", "High")
             )
 
-        # RESOLVED
         self.result_box.insert(tk.END, "\n===== RESOLVED =====\n\n", "Low")
-        for r in diff["resolved"]:
+        for r in diff.get("resolved", []):
             self.result_box.insert(
                 tk.END,
-                f"{r['type']} | {r['severity']} | {r['parameter']}\n"
+                f"{r.get('type')} | {r.get('severity')} | {r.get('parameter')}\n"
             )
 
-        # UNCHANGED
         self.result_box.insert(tk.END, "\n===== UNCHANGED =====\n\n", "Medium")
-        for r in diff["unchanged"]:
+        for r in diff.get("unchanged", []):
             self.result_box.insert(
                 tk.END,
-                f"{r['type']} | {r['severity']} | {r['parameter']}\n",
-                r["severity"]
+                f"{r.get('type')} | {r.get('severity')} | {r.get('parameter')}\n",
+                r.get("severity", "Medium")
             )
 
     # =============================
     # History Refresh
     # =============================
     def refresh_scan_list(self):
-
         self.scan_list.delete(0, tk.END)
 
         scans = get_all_scans()
-
         for s in scans:
-            display = f"{s[0]} | {s[1]} | {s[2]}"
+            display = " | ".join(str(x) for x in s[:3])
             self.scan_list.insert(tk.END, display)
 
 
-# =============================
-# Launch
-# =============================
 if __name__ == "__main__":
     root = tk.Tk()
     app = SentinelGUI(root)

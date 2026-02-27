@@ -51,5 +51,33 @@ class VulnerabilityDatabase:
         cursor.execute("SELECT * FROM findings")
         return cursor.fetchall()
 
+    def get_scan_vulnerabilities(self, scan_id):
+        """
+        If your schema later includes scan_id,
+        update this query accordingly.
+        For now, return all findings.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM findings")
+        return cursor.fetchall()
+
     def close(self):
         self.conn.close()
+
+
+# =========================================================
+# TOP-LEVEL COMPATIBILITY FUNCTIONS (Required by GUI/diff)
+# =========================================================
+
+def get_all_scans():
+    db = VulnerabilityDatabase()
+    results = db.get_all()
+    db.close()
+    return results
+
+
+def get_scan_vulnerabilities(scan_id):
+    db = VulnerabilityDatabase()
+    results = db.get_scan_vulnerabilities(scan_id)
+    db.close()
+    return results

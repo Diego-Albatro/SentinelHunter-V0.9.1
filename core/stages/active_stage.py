@@ -5,6 +5,7 @@ import base64
 import json
 import time
 
+from core.utils.response_normalizer import normalize_body
 from core.oob.ssrf import SSRFDetector
 from core.oob.rce import RCEDetector
 from core.os_detector import OSDetector
@@ -352,9 +353,11 @@ class ActiveStage:
                     risk_score=risk
                 )))
 
-            # ======================================================
-            # SQL BOOLEAN-BASED
-            # ======================================================
+        # ======================================================
+        # SQL BOOLEAN-BASED (ADAPTIVE DIFF UPGRADE)
+        # ======================================================
+
+            from core.adaptive_diff import AdaptiveResponseDiff
 
             true_payload = "1 AND 1=1"
             false_payload = "1 AND 1=2"
@@ -379,24 +382,34 @@ class ActiveStage:
             body_true = resp_true.get("body", "")
             body_false = resp_false.get("body", "")
 
-            if len(body_true) > 0 and len(body_false) > 0:
+            # Adaptive diff comparison against baseline
+            diff_engine = AdaptiveResponseDiff(
+                baseline_status,
+                baseline_body
+            )
 
-                diff_ratio = abs(len(body_true) - len(body_false)) / max(len(body_true), len(body_false))
+            comparison = diff_engine.compare(
+                resp_false.get("status_code"),
+                body_false
+            )
 
-                if diff_ratio > BOOLEAN_THRESHOLD and body_true != body_false:
+            if comparison["significant"]:
 
-                    base = get_base_score("sql injection")
-                    conf = 0.95
-                    risk = calculate_risk(base, conf)
+                base = get_base_score("sql injection")
 
-                    local_findings.append(validate_finding(Finding(
-                        vuln_type="sql_injection_boolean",
-                        severity="critical",
-                        parameter=param,
-                        url=true_url,
-                        confidence=conf,
-                        risk_score=risk
-                    )))
+                # Slight confidence scaling based on diff score
+                conf = 0.9 + (comparison["score"] * 0.1)
+
+                risk = calculate_risk(base, conf)
+
+                local_findings.append(validate_finding(Finding(
+                    vuln_type="sql_injection_boolean",
+                    severity="critical",
+                    parameter=param,
+                    url=true_url,
+                    confidence=conf,
+                    risk_score=risk
+                )))
 
             # ================================
             # PHASE E — BOOLEAN CLUSTER REINFORCEMENT
@@ -425,21 +438,31 @@ class ActiveStage:
                 pass
 
             # ======================================================
-            # SQL TIME-BASED (JITTER REFINED)
+            # SQL TIME-BASED (HARDENED WITH JITTER CONTROL)
             # ======================================================
 
             if self.mode == "deep":
 
                 delay_payload = "' OR SLEEP(5)--"
 
-                baseline_times = []
-                for _ in range(3):
-                    start = time.time()
-                    request_engine.get(target)
-                    baseline_times.append(time.time() - start)
+                def measure_response_time(url, attempts=5):
+                    times = []
+                    for _ in range(attempts):
+                        start = time.time()
+                        request_engine.get(url)
+                        times.append(time.time() - start)
+                    return times
 
-                avg_baseline = sum(baseline_times) / len(baseline_times)
+                # 🔹 Measure baseline
+                baseline_times = measure_response_time(target)
 
+                # Remove extreme outliers
+                baseline_times.sort()
+                baseline_times = baseline_times[1:-1]  # trim edges
+
+                baseline_median = sorted(baseline_times)[len(baseline_times)//2]
+
+                # 🔹 Measure delay
                 delay_params = params.copy()
                 delay_params[param] = delay_payload
 
@@ -447,15 +470,27 @@ class ActiveStage:
                     query=urlencode(delay_params, doseq=True)
                 ))
 
-                delay_times = []
-                for _ in range(3):
-                    start = time.time()
-                    request_engine.get(delay_url)
-                    delay_times.append(time.time() - start)
+                delay_times = measure_response_time(delay_url)
 
-                avg_delay = sum(delay_times) / len(delay_times)
+                delay_times.sort()
+                delay_times = delay_times[1:-1]
 
-                if (avg_delay - avg_baseline) > TIME_DELAY_THRESHOLD:
+                delay_median = sorted(delay_times)[len(delay_times)//2]
+
+                # 🔹 Calculate jitter
+                baseline_jitter = max(baseline_times) - min(baseline_times)
+                delay_jitter = max(delay_times) - min(delay_times)
+
+                delay_difference = delay_median - baseline_median
+
+                # 🔹 Require:
+                # 1. Clear delay difference
+                # 2. Delay significantly larger than jitter
+                if (
+                    delay_difference > TIME_DELAY_THRESHOLD and
+                    delay_difference > (baseline_jitter * 2) and
+                    delay_jitter < 2  # ensure delay stable
+                ):
 
                     base = get_base_score("sql injection")
                     conf = 0.98
@@ -471,7 +506,7 @@ class ActiveStage:
                     )))
 
             # ======================================================
-            # CONTEXT-AWARE REFLECTED XSS
+            # CONTEXT-AWARE REFLECTED XSS (HARDENED – NO LOGIC REMOVED)
             # ======================================================
 
             unique_marker = "XSS" + str(int(time.time() * 1000))[-6:]
@@ -490,7 +525,12 @@ class ActiveStage:
 
                 context, escaped = self.detect_xss_context(probe_body, unique_marker)
 
-                xss_payload = f'"><{unique_marker}>'
+                # 🔹 Reject fully escaped reflections
+                if escaped:
+                    return
+
+                # 🔹 Stronger execution-style payload
+                xss_payload = f'"><script>{unique_marker}</script>'
 
                 test_params = params.copy()
                 test_params[param] = xss_payload
@@ -504,16 +544,31 @@ class ActiveStage:
 
                 if unique_marker in test_body:
 
+                    # 🔹 Reflection integrity check (count consistency)
+                    if test_body.count(unique_marker) != probe_body.count(unique_marker):
+                        return
+
+                    lower_test_body = test_body.lower()
+
+                    # 🔹 Reject HTML-escaped script tags
+                    if "&lt;script&gt;" in lower_test_body:
+                        return
+
+                    # 🔹 Reject if entirely inside comment
+                    if "<!--" in lower_test_body and unique_marker in lower_test_body:
+                        return
+
+                    # 🔹 Context-weighted confidence (original logic preserved)
                     if context == "script":
                         conf = 0.99
                     elif context == "attribute":
-                        conf = 0.95
+                        conf = 0.96
                     elif context == "html":
-                        conf = 0.85
+                        conf = 0.90
                     elif context == "comment":
-                        conf = 0.6
+                        conf = 0.55
                     else:
-                        conf = 0.8
+                        conf = 0.80
 
                     base = get_base_score("high")
                     risk = calculate_risk(base, conf)

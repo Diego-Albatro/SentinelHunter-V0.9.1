@@ -1,6 +1,8 @@
 import time
 import threading
 
+from core.cancel import ScanCancelled
+
 
 class Stage:
     def __init__(self, name, percent_allocation, execute_func, timeout=30):
@@ -36,11 +38,19 @@ class StageEngine:
 
         return result_container["result"], None
 
-    def run(self, target, profile, request_engine, progress_callback=None):
+    def run(self, target, profile, request_engine,
+            progress_callback=None,
+            cancel_token=None):  # ← NEW (optional, backward compatible)
+
         all_findings = []
         total_percent = 0
 
         for stage in self.stages:
+
+            # ✅ Cancellation check BEFORE stage starts
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
+
             start_time = time.time()
 
             result, error = self._run_with_timeout(
@@ -49,8 +59,18 @@ class StageEngine:
                 stage.timeout
             )
 
+            # ✅ Cancellation check AFTER stage execution
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
+
             if error:
-                print(f"Stage '{stage.name}' failed:", error)
+                if isinstance(error, TimeoutError):
+                    print(f"[Timeout] Stage '{stage.name}' exceeded {stage.timeout}s")
+                elif isinstance(error, ScanCancelled):
+                    print(f"[Cancelled] Stage '{stage.name}' aborted.")
+                    break
+                else:
+                    print(f"Stage '{stage.name}' failed:", error)
                 continue
 
             if result:

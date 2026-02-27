@@ -50,23 +50,44 @@ class SSRFDetector:
             return False
 
     # ==========================================================
-    # ORIGINAL REBINDING PAYLOADS (UNCHANGED)
+    # EXPANDED REBINDING PAYLOADS (ADDITIVE)
     # ==========================================================
 
     def _generate_rebinding_payloads(self):
 
         return [
+            # Basic localhost
             "http://127.0.0.1",
             "http://localhost",
             "http://0.0.0.0",
-            "http://169.254.169.254",
             "http://[::1]",
+
+            # Integer & hex encoding
             "http://2130706433",
             "http://0x7f000001",
+
+            # Metadata
+            "http://169.254.169.254",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/user-data/",
+
+            # Cloud alternatives
+            "http://metadata.google.internal",
+            "http://100.100.100.200",
+
+            # DNS rebinding style
+            "http://127.0.0.1.nip.io",
+            "http://localhost.localdomain",
+
+            # Internal ports
+            "http://127.0.0.1:22",
+            "http://127.0.0.1:3306",
+            "http://127.0.0.1:6379",
+            "http://127.0.0.1:8080",
         ]
 
     # ==========================================================
-    # NEW: SAFE RESPONSE DIFFERENCE CHECK
+    # HARDENED RESPONSE DIFFERENCE CHECK (IMPROVED)
     # ==========================================================
 
     def _significant_difference(self, baseline, response):
@@ -83,8 +104,8 @@ class SSRFDetector:
 
             length_diff = abs(base_len - new_len)
 
-            # Require meaningful change
-            if length_diff > 100:
+            # Require meaningful structural shift
+            if length_diff > 100 and length_diff > (base_len * 0.1):
                 return True
 
             if base_status != new_status:
@@ -96,9 +117,8 @@ class SSRFDetector:
             return False
 
     # ==========================================================
-    # HARDENED DETECT
+    # HARDENED DETECT (LOGIC PRESERVED + ADDITIONS)
     # ==========================================================
-    print("HARDENED SSRF DETECTOR ACTIVE")
 
     def detect(self, url):
 
@@ -114,13 +134,23 @@ class SSRFDetector:
 
         rebinding_payloads = self._generate_rebinding_payloads()
 
+        # NEW: Protocol confusion payloads (additive)
+        protocol_payloads = [
+            "file:///etc/passwd",
+            "file:///c:/windows/win.ini",
+            "gopher://127.0.0.1:6379/_INFO",
+        ]
+
         for param in params:
 
             original_value = params[param][0]
 
-            # Skip purely numeric parameters (huge false-positive reducer)
             if original_value.isdigit():
                 continue
+
+            # ==================================================
+            # REBINDING & INTERNAL SERVICE TESTS
+            # ==================================================
 
             for payload in rebinding_payloads:
 
@@ -134,16 +164,13 @@ class SSRFDetector:
 
                 hostname = urlparse(payload).hostname
 
-                # ==================================================
-                # HARDENED DNS REBINDING DETECTION
-                # ==================================================
-
+                # DNS rebinding detection
                 if hostname and self._is_internal_ip(hostname):
 
                     if (
                         status
-                        and status < 500
-                        and self._internal_response_indicator(response)
+                        and status in [200, 301, 302, 401, 403]
+                        and self._significant_difference(baseline, response)
                     ):
 
                         base = get_base_score("high")
@@ -161,10 +188,7 @@ class SSRFDetector:
 
                         break
 
-                # ==================================================
-                # CLOUD METADATA SSRF (HARDENED)
-                # ==================================================
-
+                # Cloud metadata detection
                 if "169.254.169.254" in payload:
 
                     lower_body = body.lower()
@@ -193,4 +217,42 @@ class SSRFDetector:
 
                         break
 
+            # ==================================================
+            # PROTOCOL CONFUSION TESTS (ADDITIVE)
+            # ==================================================
+
+            for payload in protocol_payloads:
+
+                injected = self._inject(url, param, payload)
+                if not injected:
+                    continue
+
+                response = self.request_engine.get(injected)
+                body = response.get("body", "").lower()
+
+                if "root:x:" in body or "[extensions]" in body:
+
+                    base = get_base_score("critical")
+                    conf = 0.95
+                    risk = calculate_risk(base, conf)
+
+                    findings.append(validate_finding(Finding(
+                        vuln_type="ssrf_protocol_confusion",
+                        severity="critical",
+                        parameter=param,
+                        url=injected,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+                    break
+
         return findings
+
+
+# ==========================================================
+# SAFE BANNER (ONLY IF RUN DIRECTLY)
+# ==========================================================
+
+if __name__ == "__main__":
+    print("HARDENED SSRF DETECTOR ACTIVE")

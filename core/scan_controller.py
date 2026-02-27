@@ -1,0 +1,217 @@
+import uuid
+import threading
+from datetime import datetime, timezone
+
+from core.cancel import CancellationToken
+from core.stage_engine import Stage, StageEngine
+from core.request_engine import RequestEngine
+from core.crawler import run_crawler
+from core.scope import ScopeController
+from core.result_store import ResultStore
+from core.logger import log_info
+
+from core.stages.passive_stage import PassiveStage
+from core.stages.active_stage import ActiveStage
+from core.stages.enrichment_stage import EnrichmentStage
+
+
+class ScanController:
+
+    def __init__(self, target, profile=None, mode="quick", no_crawl=False):
+        self.target = target
+        self.profile = profile
+        self.mode = mode.lower()
+        self.no_crawl = no_crawl  # NEW (safe addition)
+
+        self.scan_id = str(uuid.uuid4())
+        self.timestamp = datetime.now(timezone.utc).isoformat()
+
+        self.cancel_token = CancellationToken()
+
+        self.progress = 0
+        self.status = "initialized"
+        self.results = []
+
+        self._lock = threading.Lock()
+        self._thread = None
+
+    # ---------------------------------------------------------
+    # Thread-safe execution
+    # ---------------------------------------------------------
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+
+        self._thread = threading.Thread(target=self.run)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def is_running(self):
+        return self._thread and self._thread.is_alive()
+
+    def join(self):
+        if self._thread:
+            self._thread.join()
+
+    # ---------------------------------------------------------
+    # Public API
+    # ---------------------------------------------------------
+
+    def cancel(self):
+        log_info(f"[ScanController] Cancelling scan {self.scan_id}")
+        self.cancel_token.cancel()
+        with self._lock:
+            self.status = "cancelled"
+
+    def get_status(self):
+        with self._lock:
+            return {
+                "scan_id": self.scan_id,
+                "status": self.status,
+                "progress": self.progress
+            }
+
+    def get_results(self):
+        return self.results
+
+    # ---------------------------------------------------------
+    # Main execution
+    # ---------------------------------------------------------
+
+    def run(self):
+
+        with self._lock:
+            self.status = "running"
+
+        crawl_depth = self._resolve_depth()
+
+        request_engine = RequestEngine(
+            timeout=10,
+            retries=2,
+            requests_per_second=5,
+            proxies=None,
+            verify_ssl=False
+        )
+
+        scope_controller = ScopeController(
+            base_target=self.target,
+            allow_subdomains=True
+        )
+
+        # ======================================================
+        # URL DISCOVERY (RESPECT NO-CRAWL)
+        # ======================================================
+
+        if self.no_crawl:
+            discovered_urls = [self.target]
+        else:
+            discovered_urls = run_crawler(
+                base_url=self.target,
+                depth=crawl_depth,
+                session=request_engine.session,
+                scope_controller=scope_controller
+            )
+
+            if not discovered_urls:
+                discovered_urls = [self.target]
+
+        stages = self._build_stages()
+        engine = StageEngine(stages)
+
+        all_findings = []
+
+        try:
+            for url in discovered_urls:
+
+                log_info(f"[ScanController] Scanning: {url}")
+
+                findings = engine.run(
+                    url,
+                    self.profile,
+                    request_engine,
+                    progress_callback=self._progress_callback,
+                    cancel_token=self.cancel_token
+                )
+
+                all_findings.extend(findings)
+
+        except Exception as e:
+            log_info(f"[ScanController] Scan error: {e}")
+
+        self.results = self._finalize(all_findings)
+
+        with self._lock:
+            if self.status != "cancelled":
+                self.status = "completed"
+
+        return self.scan_id, self.results
+
+    # ---------------------------------------------------------
+    # Internal helpers
+    # ---------------------------------------------------------
+
+    def _resolve_depth(self):
+        if self.mode == "deep":
+            return 4
+        elif self.mode == "balanced":
+            return 2
+        return 1
+
+    def _build_stages(self):
+
+        passive = PassiveStage(mode=self.mode)
+        active = ActiveStage(
+            attacker_host="test.loopteck.com",
+            mode=self.mode
+        )
+        enrichment = EnrichmentStage()
+
+        return [
+            Stage("Passive Analysis", 30, passive.execute),
+            Stage("Active Scanning", 50, active.execute, timeout=180),
+            Stage("Enrichment", 20, enrichment.execute)
+        ]
+
+    def _progress_callback(self, stage_name, total_percent):
+        with self._lock:
+            self.progress = total_percent
+        log_info(f"[Progress] {stage_name} -> {total_percent}%")
+
+    def _finalize(self, findings):
+
+        deduplicated = []
+        seen = set()
+
+        for f in findings:
+
+            # Prefer strict fingerprint clustering
+            if hasattr(f, "fingerprint") and f.fingerprint:
+                key = f.fingerprint
+            else:
+                key = (f.vuln_type, f.parameter, f.url)
+
+            if key not in seen:
+                seen.add(key)
+                deduplicated.append(f)
+
+        store = ResultStore()
+        store.store(deduplicated)
+
+        formatted = []
+
+        for f in deduplicated:
+            formatted.append({
+                "type": f.vuln_type,
+                "severity": f.severity,
+                "parameter": f.parameter,
+                "url": f.url,
+                "confidence": f.confidence,
+                "risk_score": f.risk_score,
+                "scan_id": self.scan_id,
+                "timestamp": self.timestamp
+            })
+
+        store.close()
+
+        return formatted
