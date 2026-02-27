@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.env
+
+# Logs
+*.log
+
+# Certificates & Keys
+certs/
+*.key
+*.crt
+*.pem
+
+# Reports
+*.pdf
+
+# IDE
+.vscode/
+.idea/

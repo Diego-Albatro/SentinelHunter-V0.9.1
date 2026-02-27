@@ -1,0 +1,105 @@
+
+    <html>
+    <head>
+        <title>SentinelHunter Differential Report</title>
+        <style>
+            body {
+                font-family: Arial;
+                background-color: #111;
+                color: #eee;
+                padding: 30px;
+            }
+            h1 {
+                color: #00ffcc;
+            }
+            .section {
+                margin-bottom: 40px;
+                padding: 20px;
+                border-radius: 8px;
+            }
+            .new {
+                background-color: #2b0000;
+                border-left: 6px solid red;
+            }
+            .resolved {
+                background-color: #002b00;
+                border-left: 6px solid lime;
+            }
+            .unchanged {
+                background-color: #1a1a1a;
+                border-left: 6px solid gray;
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                margin-top: 15px;
+            }
+            th, td {
+                border: 1px solid #333;
+                padding: 8px;
+                text-align: left;
+            }
+            th {
+                background-color: #222;
+            }
+            .critical { color: red; }
+            .high { color: orange; }
+            .medium { color: yellow; }
+            .low { color: lightgreen; }
+        </style>
+    </head>
+    <body>
+
+    <h1>SentinelHunter Differential Security Report</h1>
+    <p><b>Generated:</b> 2026-02-14 17:44:20.828386</p>
+    <p><b>Old Scan ID:</b> 764eb59a-1996-4f3c-9a4e-f49f624aa9f2</p>
+    <p><b>New Scan ID:</b> a296b84a-cbf9-4417-8292-ef51d3bd6b4f</p>
+
+    <h2>Executive Summary</h2>
+    <ul>
+        <li>Total Old Findings: 1</li>
+        <li>Total New Findings: 1</li>
+        <li>New Vulnerabilities: 0</li>
+        <li>Resolved Vulnerabilities: 0</li>
+        <li>Unchanged Vulnerabilities: 1</li>
+    </ul>
+    
+    <div class="section new">
+        <h2>New Vulnerabilities</h2>
+        <p>No findings.</p>
+    </div>
+
+    <div class="section resolved">
+        <h2>Resolved Vulnerabilities</h2>
+        <p>No findings.</p>
+    </div>
+
+    <div class="section unchanged">
+        <h2>Unchanged Vulnerabilities</h2>
+        
+        <table>
+            <tr>
+                <th>Type</th>
+                <th>Severity</th>
+                <th>Parameter</th>
+                <th>URL</th>
+                <th>Confidence</th>
+                <th>Risk Score</th>
+            </tr>
+            
+                <tr>
+                    <td>SQL Injection</td>
+                    <td class="critical">Critical</td>
+                    <td>cat</td>
+                    <td>http://testphp.vulnweb.com/listproducts.php?cat=1'</td>
+                    <td>0.95</td>
+                    <td>8.55</td>
+                </tr>
+            
+        </table>
+        
+    </div>
+
+    </body>
+    </html>
+    

@@ -1,0 +1,22 @@
+{
+    "scan_id": "fb0d4022-cd50-4b29-91ce-4f84daf6d56d",
+    "target": "http://testphp.vulnweb.com",
+    "results": [
+        {
+            "type": "SQL Injection",
+            "url": "http://testphp.vulnweb.com/login",
+            "payload": "' OR 1=1--",
+            "base_score": 9.0,
+            "confidence": 0.9,
+            "risk_score": 8.1
+        },
+        {
+            "type": "XSS",
+            "url": "http://testphp.vulnweb.com/search?q=test",
+            "payload": "<script>alert(1)</script>",
+            "base_score": 7.5,
+            "confidence": 0.7999999999999999,
+            "risk_score": 6.0
+        }
+    ]
+}

@@ -1,0 +1,637 @@
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import base64
+import json
+import time
+
+from core.oob.ssrf import SSRFDetector
+from core.oob.rce import RCEDetector
+from core.os_detector import OSDetector
+from core.response_cluster import ResponseCluster, ResponseFingerprint
+from core.sql_evasion import SQLEvasionEngine
+from core.dom_xss import DOMXSSDetector
+from core.models import Finding
+from core.validator import validate_finding
+from core.scoring import get_base_score, calculate_risk
+from core.fingerprint import ResponseFingerprint
+
+
+# ==========================================================
+# CONSTANTS
+# ==========================================================
+
+LFI_INDICATORS = [
+    "root:x:",
+    "/bin/bash",
+    "[extensions]",
+    "boot loader"
+]
+
+SQL_ERROR_KEYWORDS = [
+    "sql syntax",
+    "mysql_fetch",
+    "ora-",
+    "sqlite error",
+    "syntax error"
+]
+
+BOOLEAN_THRESHOLD = 0.15
+TIME_DELAY_THRESHOLD = 3
+
+
+def decode_base64(data):
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+# ==========================================================
+# ACTIVE STAGE
+# ==========================================================
+
+class ActiveStage:
+
+    def __init__(self, attacker_host, mode="quick"):
+        self.attacker_host = attacker_host
+        self.lock = threading.Lock()
+        self.mode = mode.lower()
+        self.detected_os = None
+
+    # ==========================================================
+    # HEADER INJECTION DETECTION
+    # ==========================================================
+
+    def header_injection_detected(self, baseline_headers, new_headers):
+
+        baseline_keys = set(k.lower() for k in baseline_headers.keys())
+        new_keys = set(k.lower() for k in new_headers.keys())
+
+        injected_headers = new_keys - baseline_keys
+
+        for key in injected_headers:
+            if "x-injected-header" in key.lower():
+                return True
+
+        for value in new_headers.values():
+            if "injected=1" in str(value):
+                return True
+
+        return False
+
+    # ==========================================================
+    # XSS CONTEXT DETECTION
+    # ==========================================================
+
+    def detect_xss_context(self, body, marker):
+
+        lower_body = body.lower()
+        lower_marker = marker.lower()
+
+        indices = []
+        start = 0
+
+        # 🔹 Instance mapping — detect multiple reflections
+        while True:
+            index = lower_body.find(lower_marker, start)
+            if index == -1:
+                break
+            indices.append(index)
+            start = index + len(lower_marker)
+
+        if not indices:
+            return None, None  # no context, no escape signature
+
+        contexts = []
+        escaped = False
+
+        for index in indices:
+
+            snippet = lower_body[max(0, index - 200): index + 200]
+
+            # 🔹 Escape signature detection
+            if f"&lt;{lower_marker}&gt;" in snippet or "&quot;" in snippet:
+                escaped = True
+
+            if "<script" in snippet and "</script>" in snippet:
+                contexts.append("script")
+            elif '="' in snippet or "='" in snippet:
+                contexts.append("attribute")
+            elif "<!--" in snippet and "-->" in snippet:
+                contexts.append("comment")
+            else:
+                contexts.append("html")
+
+        # Prioritize highest execution context
+        if "script" in contexts:
+            final_context = "script"
+        elif "attribute" in contexts:
+            final_context = "attribute"
+        elif "html" in contexts:
+            final_context = "html"
+        else:
+            final_context = contexts[0]
+
+        return final_context, escaped
+
+    # ==========================================================
+    # MAIN EXECUTION
+    # ==========================================================
+
+    def execute(self, target, profile, request_engine):
+
+        findings = []
+        seen_fingerprints = set()
+
+        parsed = urlparse(target)
+        params = parse_qs(parsed.query)
+
+        baseline_response = request_engine.get(target)
+        baseline_body = baseline_response.get("body", "")
+        baseline_headers = baseline_response.get("headers", {})
+        baseline_status = baseline_response.get("status_code")
+
+
+        # ==========================================
+        # SSRF & RCE Professional Modules
+        # ==========================================
+
+        from core.oob.ssrf import SSRFDetector
+        from core.oob.rce import RCEDetector
+
+        ssrf_detector = SSRFDetector(request_engine)
+        rce_detector = RCEDetector(request_engine)
+
+        findings.extend(ssrf_detector.detect(target))
+        findings.extend(rce_detector.detect(target))
+        # ================================
+        # PHASE E — OS AUTO DETECTION (ADDITIVE)
+        # ================================
+        if not self.detected_os:
+            try:
+                os_result = OSDetector.detect(
+                    response_headers=baseline_headers,
+                    response_body=baseline_body
+                )
+                self.detected_os = os_result.os_type
+            except Exception:
+                self.detected_os = "unknown"
+
+        fingerprint = ResponseFingerprint(baseline_body)
+
+        # ==========================================================
+        # JWT DETECTION
+        # ==========================================================
+
+        if self.mode in ["balanced", "deep"]:
+
+            auth_header = request_engine.session.headers.get("Authorization")
+
+            if auth_header and "Bearer " in auth_header:
+
+                token = auth_header.split("Bearer ")[1]
+                parts = token.split(".")
+
+                if len(parts) == 3:
+                    try:
+                        header = json.loads(decode_base64(parts[0]).decode())
+                        alg = header.get("alg", "").lower()
+
+                        if alg == "none":
+
+                            base = get_base_score("high")
+                            conf = 1.0
+                            risk = calculate_risk(base, conf)
+
+                            finding = validate_finding(Finding(
+                                vuln_type="jwt_none_algorithm",
+                                severity="high",
+                                parameter="Authorization",
+                                url=target,
+                                confidence=conf,
+                                risk_score=risk
+                            ))
+
+                            if finding.fingerprint not in seen_fingerprints:
+                                seen_fingerprints.add(finding.fingerprint)
+                                findings.append(finding)
+
+                        forged_header = {"alg": "none", "typ": "JWT"}
+                        encoded_header = base64.urlsafe_b64encode(
+                            json.dumps(forged_header).encode()
+                        ).decode().rstrip("=")
+
+                        forged_token = f"{encoded_header}.{parts[1]}."
+
+                        request_engine.update_headers({
+                            "Authorization": f"Bearer {forged_token}"
+                        })
+
+                        test_response = request_engine.get(target)
+
+                        if test_response.get("status_code") == baseline_status:
+
+                            base = get_base_score("high")
+                            conf = 0.95
+                            risk = calculate_risk(base, conf)
+
+                            finding = validate_finding(Finding(
+                                vuln_type="jwt_alg_none_bypass",
+                                severity="high",
+                                parameter="Authorization",
+                                url=target,
+                                confidence=conf,
+                                risk_score=risk
+                            ))
+
+                            if finding.fingerprint not in seen_fingerprints:
+                                seen_fingerprints.add(finding.fingerprint)
+                                findings.append(finding)
+
+                    except Exception:
+                        pass
+
+        if not params:
+            return findings
+
+        # ==========================================================
+        # PARAMETER TESTING
+        # ==========================================================
+
+        def process_param(param):
+
+            local_findings = []
+
+            # ======================================================
+            # PATH TRAVERSAL
+            # ======================================================
+
+            if "file" in param.lower() or "path" in param.lower():
+
+                max_depth = 8
+                target_files = ["etc/passwd", "windows/win.ini"]
+
+                for depth in range(1, max_depth + 1):
+
+                    traversal = "../" * depth
+
+                    for target_file in target_files:
+
+                        payloads = [
+                            traversal + target_file,
+                            traversal.replace("/", "%2f") + target_file,
+                            traversal.replace("/", "\\") + target_file,
+                            traversal + target_file + "%00"
+                        ]
+
+                        for payload in payloads:
+
+                            test_params = params.copy()
+                            test_params[param] = payload
+
+                            test_url = urlunparse(parsed._replace(
+                                query=urlencode(test_params, doseq=True)
+                            ))
+
+                            response = request_engine.get(test_url)
+                            body = response.get("body", "")
+
+                            if any(ind in body for ind in LFI_INDICATORS):
+
+                                base = get_base_score("high")
+                                conf = 0.99
+                                risk = calculate_risk(base, conf)
+
+                                local_findings.append(validate_finding(Finding(
+                                    vuln_type="path_traversal",
+                                    severity="high",
+                                    parameter=param,
+                                    url=test_url,
+                                    confidence=conf,
+                                    risk_score=risk
+                                )))
+                                break
+
+            # ======================================================
+            # SQL ERROR-BASED
+            # ======================================================
+
+            error_payload = "'"
+
+            test_params = params.copy()
+            test_params[param] = error_payload
+
+            test_url = urlunparse(parsed._replace(
+                query=urlencode(test_params, doseq=True)
+            ))
+
+            response = request_engine.get(test_url)
+            # Phase E: SQL evasion retry if blocked
+            if response.get("status_code") == 403:
+                mutated_payload = SQLEvasionEngine.mutate(error_payload, "inline_comment")
+                retry_params = params.copy()
+                retry_params[param] = mutated_payload
+                retry_url = urlunparse(parsed._replace(
+                    query=urlencode(retry_params, doseq=True)
+                ))
+                response = request_engine.get(retry_url)
+                test_url = retry_url
+
+            if any(keyword in response.get("body", "").lower()
+                   for keyword in SQL_ERROR_KEYWORDS):
+
+                base = get_base_score("sql injection")
+                conf = 0.9
+                risk = calculate_risk(base, conf)
+
+                local_findings.append(validate_finding(Finding(
+                    vuln_type="sql_injection_error",
+                    severity="critical",
+                    parameter=param,
+                    url=test_url,
+                    confidence=conf,
+                    risk_score=risk
+                )))
+
+            # ======================================================
+            # SQL BOOLEAN-BASED
+            # ======================================================
+
+            true_payload = "1 AND 1=1"
+            false_payload = "1 AND 1=2"
+
+            true_params = params.copy()
+            false_params = params.copy()
+
+            true_params[param] = true_payload
+            false_params[param] = false_payload
+
+            true_url = urlunparse(parsed._replace(
+                query=urlencode(true_params, doseq=True)
+            ))
+
+            false_url = urlunparse(parsed._replace(
+                query=urlencode(false_params, doseq=True)
+            ))
+
+            resp_true = request_engine.get(true_url)
+            resp_false = request_engine.get(false_url)
+
+            body_true = resp_true.get("body", "")
+            body_false = resp_false.get("body", "")
+
+            if len(body_true) > 0 and len(body_false) > 0:
+
+                diff_ratio = abs(len(body_true) - len(body_false)) / max(len(body_true), len(body_false))
+
+                if diff_ratio > BOOLEAN_THRESHOLD and body_true != body_false:
+
+                    base = get_base_score("sql injection")
+                    conf = 0.95
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="sql_injection_boolean",
+                        severity="critical",
+                        parameter=param,
+                        url=true_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+            # ================================
+            # PHASE E — BOOLEAN CLUSTER REINFORCEMENT
+            # ================================
+            try:
+                from core.response_cluster import ResponseFingerprint as ClusterFP
+
+                base_fp = ClusterFP(baseline_status, baseline_body)
+                true_fp = ClusterFP(resp_true.get("status_code"), body_true)
+                false_fp = ClusterFP(resp_false.get("status_code"), body_false)
+
+                if ResponseCluster.is_significantly_different(true_fp, false_fp):
+                    base = get_base_score("sql injection")
+                    conf = 0.85
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="sql_injection_boolean_clustered",
+                        severity="critical",
+                        parameter=param,
+                        url=true_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+            except Exception:
+                pass
+
+            # ======================================================
+            # SQL TIME-BASED (JITTER REFINED)
+            # ======================================================
+
+            if self.mode == "deep":
+
+                delay_payload = "' OR SLEEP(5)--"
+
+                baseline_times = []
+                for _ in range(3):
+                    start = time.time()
+                    request_engine.get(target)
+                    baseline_times.append(time.time() - start)
+
+                avg_baseline = sum(baseline_times) / len(baseline_times)
+
+                delay_params = params.copy()
+                delay_params[param] = delay_payload
+
+                delay_url = urlunparse(parsed._replace(
+                    query=urlencode(delay_params, doseq=True)
+                ))
+
+                delay_times = []
+                for _ in range(3):
+                    start = time.time()
+                    request_engine.get(delay_url)
+                    delay_times.append(time.time() - start)
+
+                avg_delay = sum(delay_times) / len(delay_times)
+
+                if (avg_delay - avg_baseline) > TIME_DELAY_THRESHOLD:
+
+                    base = get_base_score("sql injection")
+                    conf = 0.98
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="sql_injection_time_based",
+                        severity="critical",
+                        parameter=param,
+                        url=delay_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+            # ======================================================
+            # CONTEXT-AWARE REFLECTED XSS
+            # ======================================================
+
+            unique_marker = "XSS" + str(int(time.time() * 1000))[-6:]
+
+            probe_params = params.copy()
+            probe_params[param] = unique_marker
+
+            probe_url = urlunparse(parsed._replace(
+                query=urlencode(probe_params, doseq=True)
+            ))
+
+            probe_response = request_engine.get(probe_url)
+            probe_body = probe_response.get("body", "")
+
+            if unique_marker in probe_body:
+
+                context, escaped = self.detect_xss_context(probe_body, unique_marker)
+
+                xss_payload = f'"><{unique_marker}>'
+
+                test_params = params.copy()
+                test_params[param] = xss_payload
+
+                test_url = urlunparse(parsed._replace(
+                    query=urlencode(test_params, doseq=True)
+                ))
+
+                test_response = request_engine.get(test_url)
+                test_body = test_response.get("body", "")
+
+                if unique_marker in test_body:
+
+                    if context == "script":
+                        conf = 0.99
+                    elif context == "attribute":
+                        conf = 0.95
+                    elif context == "html":
+                        conf = 0.85
+                    elif context == "comment":
+                        conf = 0.6
+                    else:
+                        conf = 0.8
+
+                    base = get_base_score("high")
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="xss_reflected",
+                        severity="high",
+                        parameter=param,
+                        url=test_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+            # ================================
+            # PHASE E — DOM-BASED XSS
+            # ================================
+            try:
+                dom_result = DOMXSSDetector.scan(test_body, unique_marker)
+
+                if dom_result.vulnerable:
+                    base = get_base_score("high")
+                    conf = 0.8
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="xss_dom_based",
+                        severity="high",
+                        parameter=param,
+                        url=test_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+            except Exception:
+                pass
+
+            # ======================================================
+            # SSTI
+            # ======================================================
+
+            if self.mode in ["balanced", "deep"]:
+
+                ssti_tests = [
+                    ("{{7*7}}", "49"),
+                    ("${7*7}", "49")
+                ]
+
+                for payload, expected in ssti_tests:
+
+                    test_params = params.copy()
+                    test_params[param] = payload
+
+                    test_url = urlunparse(parsed._replace(
+                        query=urlencode(test_params, doseq=True)
+                    ))
+
+                    response = request_engine.get(test_url)
+
+                    if expected in response.get("body", ""):
+
+                        base = get_base_score("high")
+                        conf = 0.98
+                        risk = calculate_risk(base, conf)
+
+                        local_findings.append(validate_finding(Finding(
+                            vuln_type="ssti",
+                            severity="high",
+                            parameter=param,
+                            url=test_url,
+                            confidence=conf,
+                            risk_score=risk
+                        )))
+                        break
+
+            # ======================================================
+            # HEADER INJECTION
+            # ======================================================
+
+            if self.mode in ["balanced", "deep"]:
+
+                crlf_payload = "test%0d%0aX-Injected-Header: injected"
+
+                test_params = params.copy()
+                test_params[param] = crlf_payload
+
+                test_url = urlunparse(parsed._replace(
+                    query=urlencode(test_params, doseq=True)
+                ))
+
+                response = request_engine.get(test_url)
+
+                if self.header_injection_detected(
+                        baseline_headers,
+                        response.get("headers", {})):
+
+                    base = get_base_score("high")
+                    conf = 0.99
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="header_injection",
+                        severity="high",
+                        parameter=param,
+                        url=test_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+            # ======================================================
+            # DEDUP SAFE APPEND
+            # ======================================================
+
+            with self.lock:
+                for f in local_findings:
+                    if f.fingerprint not in seen_fingerprints:
+                        seen_fingerprints.add(f.fingerprint)
+                        findings.append(f)
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            executor.map(process_param, params.keys())
+
+        return findings
