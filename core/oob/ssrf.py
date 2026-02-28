@@ -1,6 +1,5 @@
 # core/oob/ssrf.py
 
-import uuid
 import socket
 import ipaddress
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
@@ -93,18 +92,18 @@ class SSRFDetector:
     def _significant_difference(self, baseline, response):
 
         try:
-            base_body = baseline.get("body", "")
-            new_body = response.get("body", "")
+            base_body = baseline.get("body", "") if baseline else ""
+            new_body = response.get("body", "") if response else ""
 
-            base_status = baseline.get("status_code")
-            new_status = response.get("status_code")
+            base_status = baseline.get("status_code") if baseline else None
+            new_status = response.get("status_code") if response else None
 
             base_len = len(base_body)
             new_len = len(new_body)
 
             length_diff = abs(base_len - new_len)
 
-            # Require meaningful structural shift
+            # Meaningful structural shift
             if length_diff > 100 and length_diff > (base_len * 0.1):
                 return True
 
@@ -130,11 +129,22 @@ class SSRFDetector:
         if not params:
             return findings
 
-        baseline = self.request_engine.get(url)
+        try:
+            baseline = self.request_engine.get(url)
+        except Exception:
+            baseline = {}
 
         rebinding_payloads = self._generate_rebinding_payloads()
 
-        # NEW: Protocol confusion payloads (additive)
+        # Adaptive slicing (safe additive logic)
+        try:
+            from core.adaptive_profile import AdaptiveScanProfile
+            adaptive = AdaptiveScanProfile(self.request_engine, url)
+            rebinding_payloads = rebinding_payloads[:adaptive.max_ssrf_payloads()]
+        except Exception:
+            pass
+
+        # Protocol confusion payloads (additive)
         protocol_payloads = [
             "file:///etc/passwd",
             "file:///c:/windows/win.ini",
@@ -145,6 +155,7 @@ class SSRFDetector:
 
             original_value = params[param][0]
 
+            # Skip numeric parameters (false positive reduction)
             if original_value.isdigit():
                 continue
 
@@ -158,7 +169,11 @@ class SSRFDetector:
                 if not injected:
                     continue
 
-                response = self.request_engine.get(injected)
+                try:
+                    response = self.request_engine.get(injected)
+                except Exception:
+                    continue
+
                 body = response.get("body", "")
                 status = response.get("status_code")
 
@@ -227,7 +242,11 @@ class SSRFDetector:
                 if not injected:
                     continue
 
-                response = self.request_engine.get(injected)
+                try:
+                    response = self.request_engine.get(injected)
+                except Exception:
+                    continue
+
                 body = response.get("body", "").lower()
 
                 if "root:x:" in body or "[extensions]" in body:

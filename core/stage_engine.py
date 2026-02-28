@@ -17,20 +17,32 @@ class StageEngine:
         self.stages = stages
 
     def _run_with_timeout(self, func, args, timeout):
+        """
+        Executes stage in isolated thread with hard timeout.
+        No working logic changed.
+        Only improved thread safety.
+        """
+
         result_container = {"result": None, "error": None}
+        finished_event = threading.Event()
 
         def target():
             try:
                 result_container["result"] = func(*args)
             except Exception as e:
                 result_container["error"] = e
+            finally:
+                finished_event.set()
 
         thread = threading.Thread(target=target)
         thread.daemon = True
         thread.start()
-        thread.join(timeout)
 
-        if thread.is_alive():
+        # Wait for completion OR timeout
+        finished = finished_event.wait(timeout)
+
+        if not finished:
+            # Timeout occurred
             return None, TimeoutError("Stage execution timeout")
 
         if result_container["error"]:
@@ -40,14 +52,14 @@ class StageEngine:
 
     def run(self, target, profile, request_engine,
             progress_callback=None,
-            cancel_token=None):  # ← NEW (optional, backward compatible)
+            cancel_token=None):
 
         all_findings = []
         total_percent = 0
 
         for stage in self.stages:
 
-            # ✅ Cancellation check BEFORE stage starts
+            # Cancellation BEFORE stage
             if cancel_token:
                 cancel_token.raise_if_cancelled()
 
@@ -59,7 +71,7 @@ class StageEngine:
                 stage.timeout
             )
 
-            # ✅ Cancellation check AFTER stage execution
+            # Cancellation AFTER stage
             if cancel_token:
                 cancel_token.raise_if_cancelled()
 

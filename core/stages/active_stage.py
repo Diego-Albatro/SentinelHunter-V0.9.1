@@ -5,6 +5,7 @@ import base64
 import json
 import time
 
+from core.adaptive_profile import AdaptiveScanProfile
 from core.utils.response_normalizer import normalize_body
 from core.oob.ssrf import SSRFDetector
 from core.oob.rce import RCEDetector
@@ -151,6 +152,10 @@ class ActiveStage:
         baseline_headers = baseline_response.get("headers", {})
         baseline_status = baseline_response.get("status_code")
 
+        # ----------------------------------------------------------
+        # Adaptive response-speed profiling (additive, safe)
+        # ----------------------------------------------------------
+        adaptive = AdaptiveScanProfile(request_engine, target)
 
         # ==========================================
         # SSRF & RCE Professional Modules
@@ -268,7 +273,13 @@ class ActiveStage:
 
             if "file" in param.lower() or "path" in param.lower():
 
-                max_depth = 8
+                if self.mode == "quick":
+                    max_depth = 3
+                elif self.mode == "balanced":
+                    max_depth = 5
+                else:
+                    max_depth = 8
+                    
                 target_files = ["etc/passwd", "windows/win.ini"]
 
                 for depth in range(1, max_depth + 1):
@@ -421,7 +432,8 @@ class ActiveStage:
                 true_fp = ClusterFP(resp_true.get("status_code"), body_true)
                 false_fp = ClusterFP(resp_false.get("status_code"), body_false)
 
-                if ResponseCluster.is_significantly_different(true_fp, false_fp):
+                if adaptive.allow_boolean_cluster() and \
+                    ResponseCluster.is_significantly_different(true_fp, false_fp):
                     base = get_base_score("sql injection")
                     conf = 0.85
                     risk = calculate_risk(base, conf)
@@ -608,7 +620,7 @@ class ActiveStage:
             # SSTI
             # ======================================================
 
-            if self.mode in ["balanced", "deep"]:
+            if self.mode in ["balanced", "deep"] and adaptive.allow_ssti():
 
                 ssti_tests = [
                     ("{{7*7}}", "49"),
@@ -686,7 +698,9 @@ class ActiveStage:
                         seen_fingerprints.add(f.fingerprint)
                         findings.append(f)
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        worker_count = 3 if self.mode != "deep" else 5
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
             executor.map(process_param, params.keys())
 
         return findings

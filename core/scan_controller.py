@@ -1,6 +1,7 @@
 import uuid
 import threading
 from datetime import datetime, timezone
+import time
 
 from core.cancel import CancellationToken
 from core.stage_engine import Stage, StageEngine
@@ -21,7 +22,7 @@ class ScanController:
         self.target = target
         self.profile = profile
         self.mode = mode.lower()
-        self.no_crawl = no_crawl  # NEW (safe addition)
+        self.no_crawl = no_crawl
 
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
@@ -35,8 +36,10 @@ class ScanController:
         self._lock = threading.Lock()
         self._thread = None
 
-    # ---------------------------------------------------------
-    # Thread-safe execution
+        # Adaptive timeout storage
+        self._adaptive_passive_timeout = 30
+        self._adaptive_active_timeout = 180
+
     # ---------------------------------------------------------
 
     def start(self):
@@ -54,8 +57,6 @@ class ScanController:
         if self._thread:
             self._thread.join()
 
-    # ---------------------------------------------------------
-    # Public API
     # ---------------------------------------------------------
 
     def cancel(self):
@@ -76,32 +77,106 @@ class ScanController:
         return self.results
 
     # ---------------------------------------------------------
-    # Main execution
-    # ---------------------------------------------------------
 
     def run(self):
 
         with self._lock:
             self.status = "running"
 
-        crawl_depth = self._resolve_depth()
+        # -----------------------------------------------------
+        # Baseline latency measurement
+        # -----------------------------------------------------
 
-        request_engine = RequestEngine(
+        temp_engine = RequestEngine(
             timeout=10,
-            retries=2,
-            requests_per_second=5,
+            retries=0,
+            requests_per_second=2,
             proxies=None,
             verify_ssl=False
         )
+
+        try:
+            samples = []
+            for _ in range(3):
+                start = time.time()
+                temp_engine.get(self.target)
+                samples.append(time.time() - start)
+
+            avg_latency = sum(samples) / len(samples) if samples else 1.0
+
+        except Exception:
+            avg_latency = 1.0
+
+        # -----------------------------------------------------
+        # Adaptive request scaling
+        # -----------------------------------------------------
+
+        if avg_latency < 0.5:
+            rps = 5
+            retries = 2
+        elif avg_latency < 1.0:
+            rps = 4
+            retries = 2
+        elif avg_latency < 2.0:
+            rps = 3
+            retries = 1
+        else:
+            rps = 2
+            retries = 0
+
+        # -----------------------------------------------------
+        # Main RequestEngine (FIXED INDENTATION)
+        # -----------------------------------------------------
+
+        request_engine = RequestEngine(
+            timeout=10,
+            retries=retries,
+            requests_per_second=rps,
+            proxies=None,
+            verify_ssl=False
+        )
+
+        # -----------------------------------------------------
+        # Second latency measurement for timeout scaling
+        # -----------------------------------------------------
+
+        try:
+            samples = []
+            for _ in range(3):
+                start = time.time()
+                request_engine.get(self.target)
+                samples.append(time.time() - start)
+
+            avg_latency = sum(samples) / len(samples) if samples else 1.0
+
+        except Exception:
+            avg_latency = 1.0
+
+        # -----------------------------------------------------
+        # Adaptive timeout scaling
+        # -----------------------------------------------------
+
+        if avg_latency < 0.5:
+            self._adaptive_passive_timeout = 30
+            self._adaptive_active_timeout = 180
+        elif avg_latency < 1.0:
+            self._adaptive_passive_timeout = 45
+            self._adaptive_active_timeout = 240
+        elif avg_latency < 2.0:
+            self._adaptive_passive_timeout = 60
+            self._adaptive_active_timeout = 300
+        else:
+            self._adaptive_passive_timeout = 90
+            self._adaptive_active_timeout = 360
+
+        # -----------------------------------------------------
+
+        crawl_depth = self._resolve_depth()
 
         scope_controller = ScopeController(
             base_target=self.target,
             allow_subdomains=True
         )
-
-        # ======================================================
-        # URL DISCOVERY (RESPECT NO-CRAWL)
-        # ======================================================
 
         if self.no_crawl:
             discovered_urls = [self.target]
@@ -145,10 +220,10 @@ class ScanController:
             if self.status != "cancelled":
                 self.status = "completed"
 
+        log_info(f"Scan completed: {self.scan_id}")
+
         return self.scan_id, self.results
 
-    # ---------------------------------------------------------
-    # Internal helpers
     # ---------------------------------------------------------
 
     def _resolve_depth(self):
@@ -168,9 +243,23 @@ class ScanController:
         enrichment = EnrichmentStage()
 
         return [
-            Stage("Passive Analysis", 30, passive.execute),
-            Stage("Active Scanning", 50, active.execute, timeout=180),
-            Stage("Enrichment", 20, enrichment.execute)
+            Stage(
+                "Passive Analysis",
+                30,
+                passive.execute,
+                timeout=self._adaptive_passive_timeout
+            ),
+            Stage(
+                "Active Scanning",
+                50,
+                active.execute,
+                timeout=self._adaptive_active_timeout
+            ),
+            Stage(
+                "Enrichment",
+                20,
+                enrichment.execute
+            )
         ]
 
     def _progress_callback(self, stage_name, total_percent):
@@ -184,13 +273,7 @@ class ScanController:
         seen = set()
 
         for f in findings:
-
-            # Prefer strict fingerprint clustering
-            if hasattr(f, "fingerprint") and f.fingerprint:
-                key = f.fingerprint
-            else:
-                key = (f.vuln_type, f.parameter, f.url)
-
+            key = getattr(f, "fingerprint", (f.vuln_type, f.parameter, f.url))
             if key not in seen:
                 seen.add(key)
                 deduplicated.append(f)
