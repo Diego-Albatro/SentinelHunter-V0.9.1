@@ -5,6 +5,7 @@ import base64
 import json
 import time
 
+from core.request_budget import RequestBudget
 from core.adaptive_profile import AdaptiveScanProfile
 from core.utils.response_normalizer import normalize_body
 from core.oob.ssrf import SSRFDetector
@@ -147,7 +148,26 @@ class ActiveStage:
         parsed = urlparse(target)
         params = parse_qs(parsed.query)
 
-        baseline_response = request_engine.get(target)
+        # ==========================================
+        # NEW: Initialize Request Budget (ADDITIVE)
+        # ==========================================
+        budget = RequestBudget(self.mode)
+
+        # ==========================================
+        # NEW: Safe request wrapper (ADDITIVE)
+        # ==========================================
+        def safe_get(url):
+            if not budget.allow():
+                return None
+            return request_engine.get(url)
+
+        # ==========================================
+        # Baseline request (NOW GUARDED)
+        # ==========================================
+        baseline_response = safe_get(target)
+        if baseline_response is None:
+            return findings
+
         baseline_body = baseline_response.get("body", "")
         baseline_headers = baseline_response.get("headers", {})
         baseline_status = baseline_response.get("status_code")
@@ -168,7 +188,9 @@ class ActiveStage:
         rce_detector = RCEDetector(request_engine)
 
         findings.extend(ssrf_detector.detect(target))
-        findings.extend(rce_detector.detect(target))
+        # findings.extend(rce_detector.detect(target))
+
+        
         # ================================
         # PHASE E — OS AUTO DETECTION (ADDITIVE)
         # ================================
@@ -232,7 +254,12 @@ class ActiveStage:
                             "Authorization": f"Bearer {forged_token}"
                         })
 
-                        test_response = request_engine.get(target)
+                        # ==============================
+                        # UPDATED: Guarded request
+                        # ==============================
+                        test_response = safe_get(target)
+                        if test_response is None:
+                            return findings
 
                         if test_response.get("status_code") == baseline_status:
 
@@ -304,7 +331,13 @@ class ActiveStage:
                                 query=urlencode(test_params, doseq=True)
                             ))
 
-                            response = request_engine.get(test_url)
+                            # ==============================
+                            # UPDATED: Guarded request
+                            # ==============================
+                            response = safe_get(test_url)
+                            if response is None:
+                                return
+
                             body = response.get("body", "")
 
                             if any(ind in body for ind in LFI_INDICATORS):
@@ -336,7 +369,13 @@ class ActiveStage:
                 query=urlencode(test_params, doseq=True)
             ))
 
-            response = request_engine.get(test_url)
+            # ==============================
+            # UPDATED: Guarded request
+            # ==============================
+            response = safe_get(test_url)
+            if response is None:
+                return
+
             # Phase E: SQL evasion retry if blocked
             if response.get("status_code") == 403:
                 mutated_payload = SQLEvasionEngine.mutate(error_payload, "inline_comment")
@@ -345,11 +384,18 @@ class ActiveStage:
                 retry_url = urlunparse(parsed._replace(
                     query=urlencode(retry_params, doseq=True)
                 ))
-                response = request_engine.get(retry_url)
+
+                # ==============================
+                # UPDATED: Guarded retry request
+                # ==============================
+                response = safe_get(retry_url)
+                if response is None:
+                    return
+
                 test_url = retry_url
 
             if any(keyword in response.get("body", "").lower()
-                   for keyword in SQL_ERROR_KEYWORDS):
+                for keyword in SQL_ERROR_KEYWORDS):
 
                 base = get_base_score("sql injection")
                 conf = 0.9
@@ -364,9 +410,10 @@ class ActiveStage:
                     risk_score=risk
                 )))
 
-        # ======================================================
-        # SQL BOOLEAN-BASED (ADAPTIVE DIFF UPGRADE)
-        # ======================================================
+
+            # ======================================================
+            # SQL BOOLEAN-BASED (ADAPTIVE DIFF UPGRADE)
+            # ======================================================
 
             from core.adaptive_diff import AdaptiveResponseDiff
 
@@ -387,8 +434,16 @@ class ActiveStage:
                 query=urlencode(false_params, doseq=True)
             ))
 
-            resp_true = request_engine.get(true_url)
-            resp_false = request_engine.get(false_url)
+            # ==============================
+            # UPDATED: Guarded requests
+            # ==============================
+            resp_true = safe_get(true_url)
+            if resp_true is None:
+                return
+
+            resp_false = safe_get(false_url)
+            if resp_false is None:
+                return
 
             body_true = resp_true.get("body", "")
             body_false = resp_false.get("body", "")
@@ -460,13 +515,25 @@ class ActiveStage:
                 def measure_response_time(url, attempts=5):
                     times = []
                     for _ in range(attempts):
+
+                        # ==============================
+                        # UPDATED: Guarded request
+                        # ==============================
+                        response = safe_get(url)
+                        if response is None:
+                            return times  # exit early if budget exhausted
+
                         start = time.time()
-                        request_engine.get(url)
+                        # request already executed via safe_get
                         times.append(time.time() - start)
+
                     return times
 
                 # 🔹 Measure baseline
                 baseline_times = measure_response_time(target)
+
+                if len(baseline_times) < 3:
+                    return  # not enough samples to evaluate safely
 
                 # Remove extreme outliers
                 baseline_times.sort()
@@ -483,6 +550,9 @@ class ActiveStage:
                 ))
 
                 delay_times = measure_response_time(delay_url)
+
+                if len(delay_times) < 3:
+                    return  # not enough samples
 
                 delay_times.sort()
                 delay_times = delay_times[1:-1]
@@ -530,7 +600,13 @@ class ActiveStage:
                 query=urlencode(probe_params, doseq=True)
             ))
 
-            probe_response = request_engine.get(probe_url)
+            # ==============================
+            # UPDATED: Guarded probe request
+            # ==============================
+            probe_response = safe_get(probe_url)
+            if probe_response is None:
+                return
+
             probe_body = probe_response.get("body", "")
 
             if unique_marker in probe_body:
@@ -551,7 +627,13 @@ class ActiveStage:
                     query=urlencode(test_params, doseq=True)
                 ))
 
-                test_response = request_engine.get(test_url)
+                # ==============================
+                # UPDATED: Guarded test request
+                # ==============================
+                test_response = safe_get(test_url)
+                if test_response is None:
+                    return
+
                 test_body = test_response.get("body", "")
 
                 if unique_marker in test_body:
@@ -636,7 +718,12 @@ class ActiveStage:
                         query=urlencode(test_params, doseq=True)
                     ))
 
-                    response = request_engine.get(test_url)
+                    # ==============================
+                    # UPDATED: Guarded request
+                    # ==============================
+                    response = safe_get(test_url)
+                    if response is None:
+                        continue
 
                     if expected in response.get("body", ""):
 
@@ -654,6 +741,7 @@ class ActiveStage:
                         )))
                         break
 
+
             # ======================================================
             # HEADER INJECTION
             # ======================================================
@@ -669,7 +757,12 @@ class ActiveStage:
                     query=urlencode(test_params, doseq=True)
                 ))
 
-                response = request_engine.get(test_url)
+                # ==============================
+                # UPDATED: Guarded request
+                # ==============================
+                response = safe_get(test_url)
+                if response is None:
+                    return
 
                 if self.header_injection_detected(
                         baseline_headers,
@@ -688,6 +781,7 @@ class ActiveStage:
                         risk_score=risk
                     )))
 
+
             # ======================================================
             # DEDUP SAFE APPEND
             # ======================================================
@@ -697,6 +791,12 @@ class ActiveStage:
                     if f.fingerprint not in seen_fingerprints:
                         seen_fingerprints.add(f.fingerprint)
                         findings.append(f)
+
+            
+
+        # ======================================================
+        # Proper concurrent execution (RESTORE THIS)
+        # ======================================================
 
         worker_count = 3 if self.mode != "deep" else 5
 

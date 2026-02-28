@@ -33,6 +33,7 @@ class PassiveStage:
 
         return contexts
 
+    
     # ---------------------------------------------------------
     # Execute
     # ---------------------------------------------------------
@@ -58,13 +59,24 @@ class PassiveStage:
                 query=urlencode(test_params, doseq=True)
             ))
 
-            response = request_engine.get(test_url)
+            try:
+
+                print("→ Requesting:", test_url)
+
+                response = request_engine.get(test_url)
+
+                print("← Response received")
+                
+            except Exception:
+                continue
+
             body = response.get("body", "")
 
             if marker not in body:
                 continue
 
-            contexts = self.detect_xss_context(marker, body)
+            # FIXED argument order
+            contexts = self.detect_xss_context(body, marker)
 
             if not contexts:
                 continue
@@ -90,41 +102,43 @@ class PassiveStage:
                 risk_score=risk_score
             )))
 
-            # Deep Mode Aggressive
-            if self.mode == "deep":
+            return findings
 
-                aggressive_payloads = [
-                    '"><script>alert(1)</script>',
-                    '<img src=x onerror=alert(1)>',
-                    '<svg onload=alert(1)>'
-                ]
+        # Deep Mode Aggressive
+        if self.mode == "deep":
 
-                for payload in aggressive_payloads:
+            aggressive_payloads = [
+                '"><script>alert(1)</script>',
+                '<img src=x onerror=alert(1)>',
+                '<svg onload=alert(1)>'
+            ]
 
-                    test_params = params.copy()
-                    test_params[param] = payload
+            for payload in aggressive_payloads:
 
-                    test_url = urlunparse(parsed._replace(
-                        query=urlencode(test_params, doseq=True)
-                    ))
+                test_params = params.copy()
+                test_params[param] = payload
 
-                    response = request_engine.get(test_url)
-                    body = response.get("body", "")
+                test_url = urlunparse(parsed._replace(
+                    query=urlencode(test_params, doseq=True)
+                ))
 
-                    if payload in body:
+                response = request_engine.get(test_url)
+                body = response.get("body", "")
 
-                        confidence = 0.9
-                        base_score = get_base_score("xss")
-                        risk_score = calculate_risk(base_score, confidence)
+                if payload in body:
 
-                        findings.append(validate_finding(Finding(
-                            vuln_type="xss",
-                            severity="high",
-                            parameter=param,
-                            url=test_url,
-                            confidence=confidence,
-                            risk_score=risk_score
-                        )))
-                        break
+                    confidence = 0.9
+                    base_score = get_base_score("xss")
+                    risk_score = calculate_risk(base_score, confidence)
+
+                    findings.append(validate_finding(Finding(
+                        vuln_type="xss",
+                        severity="high",
+                        parameter=param,
+                        url=test_url,
+                        confidence=confidence,
+                        risk_score=risk_score
+                    )))
+                    break
 
         return findings

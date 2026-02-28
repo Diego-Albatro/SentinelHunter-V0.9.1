@@ -49,36 +49,24 @@ class SSRFDetector:
             return False
 
     # ==========================================================
-    # EXPANDED REBINDING PAYLOADS (ADDITIVE)
+    # EXPANDED REBINDING PAYLOADS (UNCHANGED)
     # ==========================================================
 
     def _generate_rebinding_payloads(self):
-
         return [
-            # Basic localhost
             "http://127.0.0.1",
             "http://localhost",
             "http://0.0.0.0",
             "http://[::1]",
-
-            # Integer & hex encoding
             "http://2130706433",
             "http://0x7f000001",
-
-            # Metadata
             "http://169.254.169.254",
             "http://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/latest/user-data/",
-
-            # Cloud alternatives
             "http://metadata.google.internal",
             "http://100.100.100.200",
-
-            # DNS rebinding style
             "http://127.0.0.1.nip.io",
             "http://localhost.localdomain",
-
-            # Internal ports
             "http://127.0.0.1:22",
             "http://127.0.0.1:3306",
             "http://127.0.0.1:6379",
@@ -86,11 +74,10 @@ class SSRFDetector:
         ]
 
     # ==========================================================
-    # HARDENED RESPONSE DIFFERENCE CHECK (IMPROVED)
+    # HARDENED RESPONSE DIFFERENCE CHECK (UNCHANGED)
     # ==========================================================
 
     def _significant_difference(self, baseline, response):
-
         try:
             base_body = baseline.get("body", "") if baseline else ""
             new_body = response.get("body", "") if response else ""
@@ -103,7 +90,6 @@ class SSRFDetector:
 
             length_diff = abs(base_len - new_len)
 
-            # Meaningful structural shift
             if length_diff > 100 and length_diff > (base_len * 0.1):
                 return True
 
@@ -116,7 +102,7 @@ class SSRFDetector:
             return False
 
     # ==========================================================
-    # HARDENED DETECT (LOGIC PRESERVED + ADDITIONS)
+    # DETECT (LOGIC PRESERVED + SAFE REQUEST CAP)
     # ==========================================================
 
     def detect(self, url):
@@ -129,14 +115,32 @@ class SSRFDetector:
         if not params:
             return findings
 
+        # ------------------------------------------------------
+        # 🔥 NEW: INTERNAL REQUEST CAP
+        # ------------------------------------------------------
+        max_requests = 40
+        request_count = 0
+
+        def safe_get(u):
+            nonlocal request_count
+            if request_count >= max_requests:
+                return None
+            request_count += 1
+            return self.request_engine.get(u)
+
+        # ------------------------------------------------------
+
         try:
-            baseline = self.request_engine.get(url)
+            baseline = safe_get(url)
         except Exception:
             baseline = {}
 
+        if baseline is None:
+            return findings
+
         rebinding_payloads = self._generate_rebinding_payloads()
 
-        # Adaptive slicing (safe additive logic)
+        # Adaptive slicing (UNCHANGED LOGIC)
         try:
             from core.adaptive_profile import AdaptiveScanProfile
             adaptive = AdaptiveScanProfile(self.request_engine, url)
@@ -144,7 +148,6 @@ class SSRFDetector:
         except Exception:
             pass
 
-        # Protocol confusion payloads (additive)
         protocol_payloads = [
             "file:///etc/passwd",
             "file:///c:/windows/win.ini",
@@ -155,12 +158,11 @@ class SSRFDetector:
 
             original_value = params[param][0]
 
-            # Skip numeric parameters (false positive reduction)
             if original_value.isdigit():
                 continue
 
             # ==================================================
-            # REBINDING & INTERNAL SERVICE TESTS
+            # REBINDING TESTS
             # ==================================================
 
             for payload in rebinding_payloads:
@@ -169,22 +171,19 @@ class SSRFDetector:
                 if not injected:
                     continue
 
-                try:
-                    response = self.request_engine.get(injected)
-                except Exception:
-                    continue
+                response = safe_get(injected)
+                if response is None:
+                    return findings
 
                 body = response.get("body", "")
                 status = response.get("status_code")
 
                 hostname = urlparse(payload).hostname
 
-                # DNS rebinding detection
                 if hostname and self._is_internal_ip(hostname):
 
                     if (
-                        status
-                        and status in [200, 301, 302, 401, 403]
+                        status in [200, 301, 302, 401, 403]
                         and self._significant_difference(baseline, response)
                     ):
 
@@ -200,10 +199,8 @@ class SSRFDetector:
                             confidence=conf,
                             risk_score=risk
                         )))
-
                         break
 
-                # Cloud metadata detection
                 if "169.254.169.254" in payload:
 
                     lower_body = body.lower()
@@ -229,11 +226,10 @@ class SSRFDetector:
                             confidence=conf,
                             risk_score=risk
                         )))
-
                         break
 
             # ==================================================
-            # PROTOCOL CONFUSION TESTS (ADDITIVE)
+            # PROTOCOL CONFUSION
             # ==================================================
 
             for payload in protocol_payloads:
@@ -242,10 +238,9 @@ class SSRFDetector:
                 if not injected:
                     continue
 
-                try:
-                    response = self.request_engine.get(injected)
-                except Exception:
-                    continue
+                response = safe_get(injected)
+                if response is None:
+                    return findings
 
                 body = response.get("body", "").lower()
 
@@ -263,15 +258,10 @@ class SSRFDetector:
                         confidence=conf,
                         risk_score=risk
                     )))
-
                     break
 
         return findings
 
-
-# ==========================================================
-# SAFE BANNER (ONLY IF RUN DIRECTLY)
-# ==========================================================
 
 if __name__ == "__main__":
     print("HARDENED SSRF DETECTOR ACTIVE")

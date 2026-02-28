@@ -167,7 +167,7 @@ class ScanController:
             self._adaptive_active_timeout = 300
         else:
             self._adaptive_passive_timeout = 90
-            self._adaptive_active_timeout = 360
+            self._adaptive_active_timeout = 600
 
         # -----------------------------------------------------
 
