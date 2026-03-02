@@ -7,6 +7,10 @@ class IDORv2Module:
     def __init__(self, request_engine):
         self.engine = request_engine
 
+    # 🔥 Add this wrapper (important)
+    def detect(self, url):
+        return self.run(url)
+
     def _inject(self, url, param, new_value):
         parsed = urlparse(url)
         params = parse_qs(parsed.query)
