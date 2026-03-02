@@ -1,10 +1,18 @@
 import time
 import threading
 import requests
+import urllib3
+
+# Optional: silence SSL warnings if verify_ssl=False
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 class RateLimiter:
     def __init__(self, requests_per_second=5):
+        # Prevent division by zero
+        if requests_per_second <= 0:
+            requests_per_second = 1
+
         self.delay = 1.0 / requests_per_second
         self.lock = threading.Lock()
         self.last_request_time = 0
@@ -13,8 +21,10 @@ class RateLimiter:
         with self.lock:
             now = time.time()
             elapsed = now - self.last_request_time
+
             if elapsed < self.delay:
                 time.sleep(self.delay - elapsed)
+
             self.last_request_time = time.time()
 
 
@@ -53,9 +63,10 @@ class RequestEngine:
         self.rate_limiter.wait()
 
         attempt = 0
-        start_time = time.time()
 
         while attempt <= self.retries:
+            start_time = time.time()  # moved inside loop (accurate timing per attempt)
+
             try:
                 response = self.session.request(
                     method=method.upper(),
@@ -82,6 +93,7 @@ class RequestEngine:
 
             except requests.RequestException as e:
                 attempt += 1
+
                 if attempt > self.retries:
                     return {
                         "error": str(e),

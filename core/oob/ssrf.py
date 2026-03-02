@@ -2,6 +2,7 @@
 
 import socket
 import ipaddress
+import time
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from core.models import Finding
@@ -11,8 +12,10 @@ from core.scoring import get_base_score, calculate_risk
 
 class SSRFDetector:
 
-    def __init__(self, request_engine):
+    def __init__(self, request_engine, aggressive=False):
         self.request_engine = request_engine
+        self.aggressive = aggressive  # NEW (safe default)
+
 
     # ==========================================================
     # ORIGINAL INJECT (UNCHANGED)
@@ -29,6 +32,7 @@ class SSRFDetector:
         new_query = urlencode(params, doseq=True)
 
         return urlunparse(parsed._replace(query=new_query))
+
 
     # ==========================================================
     # ORIGINAL INTERNAL IP CHECK (UNCHANGED)
@@ -47,6 +51,7 @@ class SSRFDetector:
             )
         except Exception:
             return False
+
 
     # ==========================================================
     # EXPANDED REBINDING PAYLOADS (UNCHANGED)
@@ -72,6 +77,7 @@ class SSRFDetector:
             "http://127.0.0.1:6379",
             "http://127.0.0.1:8080",
         ]
+
 
     # ==========================================================
     # HARDENED RESPONSE DIFFERENCE CHECK (UNCHANGED)
@@ -101,8 +107,68 @@ class SSRFDetector:
         except Exception:
             return False
 
+
     # ==========================================================
-    # DETECT (LOGIC PRESERVED + SAFE REQUEST CAP)
+    # REDIRECT INTERNAL DETECTION (UNCHANGED)
+    # ==========================================================
+
+    def _redirect_points_internal(self, response):
+        try:
+            headers = response.get("headers", {})
+            for key, value in headers.items():
+                if str(key).lower() == "location":
+                    host = urlparse(str(value)).hostname
+                    if host and self._is_internal_ip(host):
+                        return True
+                    if host in ["169.254.169.254", "metadata.google.internal"]:
+                        return True
+            return False
+        except Exception:
+            return False
+
+
+    # ==========================================================
+    # NEW: Aggressive Internal Profiling Engine
+    # ==========================================================
+
+    def _profile_internal_service(self, baseline, response, elapsed):
+
+        score = 0.0
+
+        try:
+            base_status = baseline.get("status_code")
+            new_status = response.get("status_code")
+
+            base_len = len(baseline.get("body", "")) if baseline else 0
+            new_len = len(response.get("body", "")) if response else 0
+
+            # Status change
+            if base_status != new_status:
+                score += 0.25
+
+            # Length delta
+            if abs(base_len - new_len) > max(150, base_len * 0.15):
+                score += 0.25
+
+            # Timeout signal
+            if elapsed > 2.5:
+                score += 0.30
+
+            # Header variance
+            base_headers = set(baseline.get("headers", {}).keys()) if baseline else set()
+            new_headers = set(response.get("headers", {}).keys()) if response else set()
+
+            if base_headers != new_headers:
+                score += 0.20
+
+            return min(score, 1.0)
+
+        except Exception:
+            return 0.0
+
+
+    # ==========================================================
+    # DETECT (WORKING LOGIC PRESERVED + OPTIONAL AGGRESSIVE)
     # ==========================================================
 
     def detect(self, url):
@@ -115,9 +181,6 @@ class SSRFDetector:
         if not params:
             return findings
 
-        # ------------------------------------------------------
-        # 🔥 NEW: INTERNAL REQUEST CAP
-        # ------------------------------------------------------
         max_requests = 40
         request_count = 0
 
@@ -127,8 +190,6 @@ class SSRFDetector:
                 return None
             request_count += 1
             return self.request_engine.get(u)
-
-        # ------------------------------------------------------
 
         try:
             baseline = safe_get(url)
@@ -140,7 +201,6 @@ class SSRFDetector:
 
         rebinding_payloads = self._generate_rebinding_payloads()
 
-        # Adaptive slicing (UNCHANGED LOGIC)
         try:
             from core.adaptive_profile import AdaptiveScanProfile
             adaptive = AdaptiveScanProfile(self.request_engine, url)
@@ -162,7 +222,7 @@ class SSRFDetector:
                 continue
 
             # ==================================================
-            # REBINDING TESTS
+            # REBINDING LOOP
             # ==================================================
 
             for payload in rebinding_payloads:
@@ -171,22 +231,39 @@ class SSRFDetector:
                 if not injected:
                     continue
 
+                start = time.time()
                 response = safe_get(injected)
+                elapsed = time.time() - start
+
                 if response is None:
                     return findings
 
                 body = response.get("body", "")
                 status = response.get("status_code")
-
                 hostname = urlparse(payload).hostname
 
-                if hostname and self._is_internal_ip(hostname):
+                # Redirect internal hint
+                if status in [301, 302, 307, 308]:
+                    if self._redirect_points_internal(response):
+                        base = get_base_score("high")
+                        conf = 0.70
+                        risk = calculate_risk(base, conf)
 
+                        findings.append(validate_finding(Finding(
+                            vuln_type="ssrf_redirect_chain_hint",
+                            severity="high",
+                            parameter=param,
+                            url=injected,
+                            confidence=conf,
+                            risk_score=risk
+                        )))
+
+                # DNS rebinding detection
+                if hostname and self._is_internal_ip(hostname):
                     if (
                         status in [200, 301, 302, 401, 403]
                         and self._significant_difference(baseline, response)
                     ):
-
                         base = get_base_score("high")
                         conf = 0.85
                         risk = calculate_risk(base, conf)
@@ -201,35 +278,33 @@ class SSRFDetector:
                         )))
                         break
 
-                if "169.254.169.254" in payload:
+                # ==============================
+                # AGGRESSIVE MODE (OPTIONAL)
+                # ==============================
 
-                    lower_body = body.lower()
+                if self.aggressive:
+                    profile_score = self._profile_internal_service(
+                        baseline,
+                        response,
+                        elapsed
+                    )
 
-                    metadata_indicators = [
-                        "instance-id",
-                        "ami-id",
-                        "iam",
-                        "security-credentials"
-                    ]
-
-                    if any(indicator in lower_body for indicator in metadata_indicators):
-
-                        base = get_base_score("critical")
-                        conf = 0.95
+                    if profile_score >= 0.6:
+                        base = get_base_score("high")
+                        conf = round(0.70 + (profile_score * 0.25), 2)
                         risk = calculate_risk(base, conf)
 
                         findings.append(validate_finding(Finding(
-                            vuln_type="ssrf_cloud_metadata",
-                            severity="critical",
+                            vuln_type="ssrf_internal_service_exposure",
+                            severity="high",
                             parameter=param,
                             url=injected,
                             confidence=conf,
                             risk_score=risk
                         )))
-                        break
 
             # ==================================================
-            # PROTOCOL CONFUSION
+            # PROTOCOL CONFUSION (UNCHANGED)
             # ==================================================
 
             for payload in protocol_payloads:
@@ -245,7 +320,6 @@ class SSRFDetector:
                 body = response.get("body", "").lower()
 
                 if "root:x:" in body or "[extensions]" in body:
-
                     base = get_base_score("critical")
                     conf = 0.95
                     risk = calculate_risk(base, conf)

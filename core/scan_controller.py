@@ -18,11 +18,19 @@ from core.stages.enrichment_stage import EnrichmentStage
 
 class ScanController:
 
-    def __init__(self, target, profile=None, mode="quick", no_crawl=False):
+    def __init__(
+        self,
+        target,
+        profile=None,
+        mode="quick",
+        no_crawl=False,
+        aggressive_ssrf=False  # ✅ SAFE ADDITION (won’t break old code)
+    ):
         self.target = target
         self.profile = profile
         self.mode = mode.lower()
         self.no_crawl = no_crawl
+        self.aggressive_ssrf = aggressive_ssrf  # stored but optional
 
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
@@ -124,8 +132,6 @@ class ScanController:
             rps = 2
             retries = 0
 
-        # -----------------------------------------------------
-        # Main RequestEngine (FIXED INDENTATION)
         # -----------------------------------------------------
 
         request_engine = RequestEngine(
@@ -236,10 +242,13 @@ class ScanController:
     def _build_stages(self):
 
         passive = PassiveStage(mode=self.mode)
+
         active = ActiveStage(
             attacker_host="test.loopteck.com",
-            mode=self.mode
+            mode=self.mode,
+            aggressive_ssrf=self.aggressive_ssrf  # ✅ passed safely
         )
+
         enrichment = EnrichmentStage()
 
         return [

@@ -54,10 +54,12 @@ def decode_base64(data):
 
 class ActiveStage:
 
-    def __init__(self, attacker_host, mode="quick"):
+    def __init__(self, attacker_host, mode="quick", aggressive_ssrf=False):
         self.attacker_host = attacker_host
-        self.lock = threading.Lock()
-        self.mode = mode.lower()
+        self.mode = mode
+        self.aggressive_ssrf = aggressive_ssrf
+
+        # 🔥 FIX: ensure attribute always exists
         self.detected_os = None
 
     # ==========================================================
@@ -188,7 +190,7 @@ class ActiveStage:
         rce_detector = RCEDetector(request_engine)
 
         findings.extend(ssrf_detector.detect(target))
-        # findings.extend(rce_detector.detect(target))
+        findings.extend(rce_detector.detect(target))
 
         
         # ================================
