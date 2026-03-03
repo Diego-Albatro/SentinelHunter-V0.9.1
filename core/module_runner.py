@@ -2,27 +2,47 @@
 
 from core.logger import log_info
 
+from core.modules.security_headers import SecurityHeadersModule
 from core.modules.cors_module import CORSModule
 from core.modules.idor_module import IDORModule
 from core.modules.idor_v2 import IDORv2Module
+from core.modules.cookie_flags import CookieFlagsModule
+from core.modules.hsts_policy import HSTSModule
+from core.modules.https_enforcement import HTTPSEnforcementModule
+from core.modules.directory_listing import DirectoryListingModule
+from core.modules.http_methods import HTTPMethodsModule
+from core.modules.csp_analysis import CSPAnalysisModule
+from core.modules.sensitive_files import SensitiveFilesModule
+from core.modules.open_redirect import OpenRedirectModule
 
 
 class ModuleRunner:
     def __init__(self, request_engine):
         self.request_engine = request_engine
+        self._current_findings = []
 
     def _safe_extend(self, findings, new_items, module_name):
-        if not new_items:
-            log_info(f"[ModuleRunner] {module_name} returned no findings")
+        """
+        Logging only. Logic unchanged.
+        """
+        if new_items is None:
+            log_info(f"[ModuleRunner] {module_name} returned None")
             return
+
         if not isinstance(new_items, list):
             log_info(f"[ModuleRunner] {module_name} returned non-list ({type(new_items)}), skipping")
             return
+
+        log_info(f"[ModuleRunner] {module_name} returned {len(new_items)} findings")
+
+        if not new_items:
+            return
+
         findings.extend(new_items)
 
     def _run_module(self, module_obj, url, name):
         """
-        Supports modules exposing any of: detect(url), run(url), execute(url), scan(url)
+        Supports detect/run/execute/scan entrypoints.
         """
         entrypoints = ["detect", "run", "execute", "scan"]
 
@@ -30,7 +50,11 @@ class ModuleRunner:
             if hasattr(module_obj, fn) and callable(getattr(module_obj, fn)):
                 log_info(f"[ModuleRunner] Running {name}.{fn}()")
                 result = getattr(module_obj, fn)(url)
-                self._safe_extend(findings=self._current_findings, new_items=result, module_name=name)
+                self._safe_extend(
+                    findings=self._current_findings,
+                    new_items=result,
+                    module_name=name
+                )
                 log_info(f"[ModuleRunner] Finished {name}.{fn}()")
                 return
 
@@ -63,5 +87,80 @@ class ModuleRunner:
             self._run_module(idor_v2, url, "IDORv2Module")
         except Exception as e:
             log_info(f"[ModuleRunner] IDORv2Module failed: {e}")
+
+        # ---- Security Headers Module ----
+        try:
+            log_info("[ModuleRunner] Running SecurityHeadersModule")
+            sh = SecurityHeadersModule(self.request_engine)
+            self._run_module(sh, url, "SecurityHeadersModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] SecurityHeadersModule failed: {e}")
+
+        # ---- HTTP Methods Module ----
+        try:
+            log_info("[ModuleRunner] Running HTTPMethodsModule")
+            hm = HTTPMethodsModule(self.request_engine)
+            self._run_module(hm, url, "HTTPMethodsModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] HTTPMethodsModule failed: {e}")
+
+        # ---- Directory Listing Module ----
+        try:
+            log_info("[ModuleRunner] Running DirectoryListingModule")
+            dl = DirectoryListingModule(self.request_engine)
+            self._run_module(dl, url, "DirectoryListingModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] DirectoryListingModule failed: {e}")
+
+        # ---- Cookie Flags Module ----
+        try:
+            log_info("[ModuleRunner] Running CookieFlagsModule")
+            cf = CookieFlagsModule(self.request_engine)
+            self._run_module(cf, url, "CookieFlagsModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] CookieFlagsModule failed: {e}")
+
+        # ---- HSTS Module ----
+        try:
+            log_info("[ModuleRunner] Running HSTSModule")
+            hsts = HSTSModule(self.request_engine)
+            self._run_module(hsts, url, "HSTSModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] HSTSModule failed: {e}")
+
+        # ---- HTTPS Enforcement Module ----
+        try:
+            log_info("[ModuleRunner] Running HTTPSEnforcementModule")
+            https_enforce = HTTPSEnforcementModule(self.request_engine)
+            self._run_module(https_enforce, url, "HTTPSEnforcementModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] HTTPSEnforcementModule failed: {e}")
+
+        # ---- CSP Analysis Module ----
+        try:
+            log_info("[ModuleRunner] Running CSPAnalysisModule")
+            csp = CSPAnalysisModule(self.request_engine)
+            self._run_module(csp, url, "CSPAnalysisModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] CSPAnalysisModule failed: {e}")
+
+        # ---- Sensitive Files Module ----
+        try:
+            log_info("[ModuleRunner] Running SensitiveFilesModule")
+            sf = SensitiveFilesModule(self.request_engine)
+            self._run_module(sf, url, "SensitiveFilesModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] SensitiveFilesModule failed: {e}")
+
+        # ---- Open Redirect Module ----
+        try:
+            log_info("[ModuleRunner] Running OpenRedirectModule")
+            or_mod = OpenRedirectModule(self.request_engine)
+            self._run_module(or_mod, url, "OpenRedirectModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] OpenRedirectModule failed: {e}")
+
+        # 🔥 CRITICAL FIX — ALWAYS RETURN FINDINGS
+        log_info(f"[ModuleRunner] Total module findings aggregated: {len(findings)}")
 
         return findings

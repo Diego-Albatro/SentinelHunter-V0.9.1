@@ -9,7 +9,6 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 class RateLimiter:
     def __init__(self, requests_per_second=5):
-        # Prevent division by zero
         if requests_per_second <= 0:
             requests_per_second = 1
 
@@ -26,6 +25,7 @@ class RateLimiter:
                 time.sleep(self.delay - elapsed)
 
             self.last_request_time = time.time()
+            return None
 
 
 class RequestEngine:
@@ -65,7 +65,7 @@ class RequestEngine:
         attempt = 0
 
         while attempt <= self.retries:
-            start_time = time.time()  # moved inside loop (accurate timing per attempt)
+            start_time = time.time()  # accurate timing per attempt
 
             try:
                 response = self.session.request(
@@ -83,9 +83,23 @@ class RequestEngine:
 
                 elapsed = round(time.time() - start_time, 3)
 
+                # NEW (ADDITIVE): preserve multi Set-Cookie headers reliably
+                set_cookie_list = []
+                try:
+                    raw_obj = getattr(response, "raw", None)
+                    rh = getattr(raw_obj, "headers", None) if raw_obj is not None else None
+                    if rh is not None:
+                        if hasattr(rh, "get_all"):
+                            set_cookie_list = rh.get_all("Set-Cookie") or []
+                        elif hasattr(rh, "getlist"):
+                            set_cookie_list = rh.getlist("Set-Cookie") or []
+                except Exception:
+                    set_cookie_list = []
+
                 return {
                     "status_code": response.status_code,
                     "headers": dict(response.headers),
+                    "set_cookie": set_cookie_list,  # NEW (ADDITIVE)
                     "body": response.text,
                     "elapsed": elapsed,
                     "url": response.url
@@ -99,6 +113,7 @@ class RequestEngine:
                         "error": str(e),
                         "status_code": None,
                         "headers": {},
+                        "set_cookie": [],  # NEW (ADDITIVE)
                         "body": "",
                         "elapsed": None,
                         "url": url

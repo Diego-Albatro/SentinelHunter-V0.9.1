@@ -59,8 +59,19 @@ class ActiveStage:
         self.mode = mode
         self.aggressive_ssrf = aggressive_ssrf
 
-        # 🔥 FIX: ensure attribute always exists
+        # Ensure attribute always exists
         self.detected_os = None
+
+        # 🔥 Thread-safe finding aggregation
+        self.lock = threading.Lock()
+
+        # 🔥 Optional: precompute worker scaling (used later)
+        if self.mode == "quick":
+            self.max_workers = 3
+        elif self.mode == "balanced":
+            self.max_workers = 4
+        else:  # deep
+            self.max_workers = 6
 
     # ==========================================================
     # HEADER INJECTION DETECTION
@@ -516,18 +527,21 @@ class ActiveStage:
 
                 def measure_response_time(url, attempts=5):
                     times = []
+
                     for _ in range(attempts):
 
-                        # ==============================
-                        # UPDATED: Guarded request
-                        # ==============================
-                        response = safe_get(url)
-                        if response is None:
-                            return times  # exit early if budget exhausted
-
                         start = time.time()
-                        # request already executed via safe_get
-                        times.append(time.time() - start)
+                        response = safe_get(url)
+                        end = time.time()
+
+                        if response is None:
+                            return times
+
+                        duration = end - start
+
+                        print(f"[DEBUG] {url} -> {duration:.3f}s")
+
+                        times.append(duration)
 
                     return times
 
@@ -800,9 +814,16 @@ class ActiveStage:
         # Proper concurrent execution (RESTORE THIS)
         # ======================================================
 
-        worker_count = 3 if self.mode != "deep" else 5
+        param_list = list(params.keys())
+
+        if self.mode == "quick":
+            worker_count = 3
+        elif self.mode == "balanced":
+            worker_count = min(4, len(param_list))
+        else:  # deep
+            worker_count = min(6, len(param_list))
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            executor.map(process_param, params.keys())
+            list(executor.map(process_param, param_list))
 
         return findings

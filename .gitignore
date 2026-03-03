@@ -1,8 +1,6 @@
 # Python
 __pycache__/
 *.pyc
-venv/
-.env
 
 # Logs
 *.log
@@ -19,3 +17,10 @@ certs/
 # IDE
 .vscode/
 .idea/
+
+# Database
+*.db
+
+# Virtual env
+venv/
+.env
