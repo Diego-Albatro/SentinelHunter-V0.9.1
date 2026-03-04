@@ -18,6 +18,9 @@ from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
 from core.fingerprint import ResponseFingerprint
+from core.adaptive_diff import AdaptiveResponseDiff
+from core.response_cluster import ResponseFingerprint as ClusterFP
+from core.logger import log_info
 
 
 # ==========================================================
@@ -194,9 +197,6 @@ class ActiveStage:
         # SSRF & RCE Professional Modules
         # ==========================================
 
-        from core.oob.ssrf import SSRFDetector
-        from core.oob.rce import RCEDetector
-
         ssrf_detector = SSRFDetector(request_engine)
         rce_detector = RCEDetector(request_engine)
 
@@ -307,6 +307,8 @@ class ActiveStage:
 
             local_findings = []
 
+            log_info(f"[Active] Testing parameter: {param}")
+
             # ======================================================
             # PATH TRAVERSAL
             # ======================================================
@@ -368,9 +370,10 @@ class ActiveStage:
                                     risk_score=risk
                                 )))
                                 break
+            log_info("[Active] Running SQL injection tests")
 
             # ======================================================
-            # SQL ERROR-BASED
+            # SQL ERROR-BASED (B2 HARDENED - DIFFERENTIAL VALIDATION)
             # ======================================================
 
             error_payload = "'"
@@ -382,9 +385,6 @@ class ActiveStage:
                 query=urlencode(test_params, doseq=True)
             ))
 
-            # ==============================
-            # UPDATED: Guarded request
-            # ==============================
             response = safe_get(test_url)
             if response is None:
                 return
@@ -398,17 +398,23 @@ class ActiveStage:
                     query=urlencode(retry_params, doseq=True)
                 ))
 
-                # ==============================
-                # UPDATED: Guarded retry request
-                # ==============================
                 response = safe_get(retry_url)
                 if response is None:
                     return
 
                 test_url = retry_url
 
-            if any(keyword in response.get("body", "").lower()
-                for keyword in SQL_ERROR_KEYWORDS):
+            baseline_lower = baseline_body.lower()
+            response_lower = response.get("body", "").lower()
+
+            error_triggered = False
+
+            for keyword in SQL_ERROR_KEYWORDS:
+                if keyword in response_lower and keyword not in baseline_lower:
+                    error_triggered = True
+                    break
+
+            if error_triggered:
 
                 base = get_base_score("sql injection")
                 conf = 0.9
@@ -425,10 +431,8 @@ class ActiveStage:
 
 
             # ======================================================
-            # SQL BOOLEAN-BASED (ADAPTIVE DIFF UPGRADE)
+            # SQL BOOLEAN-BASED (B1 HARDENED - CONFIRMATION LOGIC)
             # ======================================================
-
-            from core.adaptive_diff import AdaptiveResponseDiff
 
             true_payload = "1 AND 1=1"
             false_payload = "1 AND 1=2"
@@ -447,9 +451,6 @@ class ActiveStage:
                 query=urlencode(false_params, doseq=True)
             ))
 
-            # ==============================
-            # UPDATED: Guarded requests
-            # ==============================
             resp_true = safe_get(true_url)
             if resp_true is None:
                 return
@@ -461,23 +462,38 @@ class ActiveStage:
             body_true = resp_true.get("body", "")
             body_false = resp_false.get("body", "")
 
-            # Adaptive diff comparison against baseline
             diff_engine = AdaptiveResponseDiff(
                 baseline_status,
                 baseline_body
             )
 
-            comparison = diff_engine.compare(
+            true_diff = diff_engine.compare(
+                resp_true.get("status_code"),
+                body_true
+            )
+
+            false_diff = diff_engine.compare(
                 resp_false.get("status_code"),
                 body_false
             )
 
-            if comparison["significant"]:
+            # HARDENED REQUIREMENTS:
+            # 1. FALSE significantly differs from baseline
+            # 2. TRUE does NOT significantly differ from baseline
+            # 3. TRUE and FALSE significantly differ from each other
+
+            if (
+                false_diff["significant"] and
+                not true_diff["significant"] and
+                ResponseCluster.is_significantly_different(
+                    ClusterFP(resp_true.get("status_code"), body_true),
+                    ClusterFP(resp_false.get("status_code"), body_false)
+                )
+            ):
 
                 base = get_base_score("sql injection")
 
-                # Slight confidence scaling based on diff score
-                conf = 0.9 + (comparison["score"] * 0.1)
+                conf = 0.9 + (false_diff["score"] * 0.1)
 
                 risk = calculate_risk(base, conf)
 
@@ -494,7 +510,6 @@ class ActiveStage:
             # PHASE E — BOOLEAN CLUSTER REINFORCEMENT
             # ================================
             try:
-                from core.response_cluster import ResponseFingerprint as ClusterFP
 
                 base_fp = ClusterFP(baseline_status, baseline_body)
                 true_fp = ClusterFP(resp_true.get("status_code"), body_true)
@@ -603,6 +618,8 @@ class ActiveStage:
                         risk_score=risk
                     )))
 
+            log_info("[Active] Running XSS tests")
+            
             # ======================================================
             # CONTEXT-AWARE REFLECTED XSS (HARDENED – NO LOGIC REMOVED)
             # ======================================================
@@ -714,6 +731,8 @@ class ActiveStage:
             except Exception:
                 pass
 
+            log_info("[Active] Running SSTI tests")
+
             # ======================================================
             # SSTI
             # ======================================================
@@ -738,6 +757,7 @@ class ActiveStage:
                     # UPDATED: Guarded request
                     # ==============================
                     response = safe_get(test_url)
+
                     if response is None:
                         continue
 
@@ -757,6 +777,7 @@ class ActiveStage:
                         )))
                         break
 
+            log_info("[Active] Running header injection tests")
 
             # ======================================================
             # HEADER INJECTION
@@ -807,8 +828,6 @@ class ActiveStage:
                     if f.fingerprint not in seen_fingerprints:
                         seen_fingerprints.add(f.fingerprint)
                         findings.append(f)
-
-            
 
         # ======================================================
         # Proper concurrent execution (RESTORE THIS)

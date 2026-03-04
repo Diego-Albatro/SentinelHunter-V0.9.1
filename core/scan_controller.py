@@ -24,13 +24,13 @@ class ScanController:
         profile=None,
         mode="quick",
         no_crawl=False,
-        aggressive_ssrf=False  # ✅ SAFE ADDITION (won’t break old code)
+        aggressive_ssrf=False
     ):
         self.target = target
         self.profile = profile
         self.mode = mode.lower()
         self.no_crawl = no_crawl
-        self.aggressive_ssrf = aggressive_ssrf  # stored but optional
+        self.aggressive_ssrf = aggressive_ssrf
 
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
@@ -44,9 +44,11 @@ class ScanController:
         self._lock = threading.Lock()
         self._thread = None
 
-        # Adaptive timeout storage
         self._adaptive_passive_timeout = 30
         self._adaptive_active_timeout = 180
+
+        # Scan timer
+        self._scan_start = None
 
     # ---------------------------------------------------------
 
@@ -70,6 +72,7 @@ class ScanController:
     def cancel(self):
         log_info(f"[ScanController] Cancelling scan {self.scan_id}")
         self.cancel_token.cancel()
+
         with self._lock:
             self.status = "cancelled"
 
@@ -88,8 +91,14 @@ class ScanController:
 
     def run(self):
 
+        self._scan_start = time.time()
+
         with self._lock:
             self.status = "running"
+
+        log_info(f"[ScanController] Starting scan {self.scan_id}")
+        log_info(f"[ScanController] Target: {self.target}")
+        log_info(f"[ScanController] Mode: {self.mode}")
 
         # -----------------------------------------------------
         # Baseline latency measurement
@@ -104,13 +113,18 @@ class ScanController:
         )
 
         try:
+
             samples = []
+            log_info("[ScanController] Measuring baseline latency")
+
             for _ in range(3):
                 start = time.time()
                 temp_engine.get(self.target)
                 samples.append(time.time() - start)
 
             avg_latency = sum(samples) / len(samples) if samples else 1.0
+
+            log_info(f"[ScanController] Average latency: {round(avg_latency,3)}s")
 
         except Exception:
             avg_latency = 1.0
@@ -132,6 +146,8 @@ class ScanController:
             rps = 2
             retries = 0
 
+        log_info(f"[ScanController] Request scaling -> {rps} rps | retries={retries}")
+
         # -----------------------------------------------------
 
         request_engine = RequestEngine(
@@ -143,11 +159,13 @@ class ScanController:
         )
 
         # -----------------------------------------------------
-        # Second latency measurement for timeout scaling
+        # Second latency measurement
         # -----------------------------------------------------
 
         try:
+
             samples = []
+
             for _ in range(3):
                 start = time.time()
                 request_engine.get(self.target)
@@ -175,6 +193,10 @@ class ScanController:
             self._adaptive_passive_timeout = 90
             self._adaptive_active_timeout = 600
 
+        log_info(
+            f"[ScanController] Stage timeouts -> passive:{self._adaptive_passive_timeout}s active:{self._adaptive_active_timeout}s"
+        )
+
         # -----------------------------------------------------
 
         crawl_depth = self._resolve_depth()
@@ -185,8 +207,13 @@ class ScanController:
         )
 
         if self.no_crawl:
+            log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
+
         else:
+
+            log_info(f"[Crawler] Starting crawl (depth={crawl_depth})")
+
             discovered_urls = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
@@ -197,12 +224,15 @@ class ScanController:
             if not discovered_urls:
                 discovered_urls = [self.target]
 
+        log_info(f"[Crawler] URLs discovered: {len(discovered_urls)}")
+
         stages = self._build_stages()
         engine = StageEngine(stages)
 
         all_findings = []
 
         try:
+
             for url in discovered_urls:
 
                 log_info(f"[ScanController] Scanning: {url}")
@@ -226,44 +256,57 @@ class ScanController:
             if self.status != "cancelled":
                 self.status = "completed"
 
+        duration = round(time.time() - self._scan_start, 2)
+
         log_info(f"Scan completed: {self.scan_id}")
+        log_info(f"[ScanController] Duration: {duration}s")
+        log_info(f"[ScanController] Findings: {len(self.results)}")
 
         return self.scan_id, self.results
 
     # ---------------------------------------------------------
 
     def _resolve_depth(self):
+
         if self.mode == "deep":
             return 4
         elif self.mode == "balanced":
             return 2
+
         return 1
 
+    # ---------------------------------------------------------
+
     def _build_stages(self):
+
+        log_info("[ScanController] Initializing scan stages")
 
         passive = PassiveStage(mode=self.mode)
 
         active = ActiveStage(
             attacker_host="test.loopteck.com",
             mode=self.mode,
-            aggressive_ssrf=self.aggressive_ssrf  # ✅ passed safely
+            aggressive_ssrf=self.aggressive_ssrf
         )
 
         enrichment = EnrichmentStage()
 
         return [
+
             Stage(
                 "Passive Analysis",
                 30,
                 passive.execute,
                 timeout=self._adaptive_passive_timeout
             ),
+
             Stage(
                 "Active Scanning",
                 50,
                 active.execute,
                 timeout=self._adaptive_active_timeout
             ),
+
             Stage(
                 "Enrichment",
                 20,
@@ -271,10 +314,16 @@ class ScanController:
             )
         ]
 
+    # ---------------------------------------------------------
+
     def _progress_callback(self, stage_name, total_percent):
+
         with self._lock:
             self.progress = total_percent
+
         log_info(f"[Progress] {stage_name} -> {total_percent}%")
+
+    # ---------------------------------------------------------
 
     def _finalize(self, findings):
 
@@ -282,7 +331,9 @@ class ScanController:
         seen = set()
 
         for f in findings:
+
             key = getattr(f, "fingerprint", (f.vuln_type, f.parameter, f.url))
+
             if key not in seen:
                 seen.add(key)
                 deduplicated.append(f)
@@ -293,7 +344,9 @@ class ScanController:
         formatted = []
 
         for f in deduplicated:
+
             formatted.append({
+
                 "type": f.vuln_type,
                 "severity": f.severity,
                 "parameter": f.parameter,

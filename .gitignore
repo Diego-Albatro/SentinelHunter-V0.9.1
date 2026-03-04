@@ -1,9 +1,12 @@
 # Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 
 # Logs
 *.log
+logs/
 
 # Certificates & Keys
 certs/
@@ -12,6 +15,7 @@ certs/
 *.pem
 
 # Reports
+reports/
 *.pdf
 
 # IDE
@@ -24,3 +28,7 @@ certs/
 # Virtual env
 venv/
 .env
+
+# Runtime folders
+logs/
+reports/

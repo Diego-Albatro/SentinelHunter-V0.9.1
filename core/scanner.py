@@ -3,6 +3,23 @@ import inspect
 
 from core.scan_controller import ScanController
 from core.logger import log_info
+from core.cli_gui import select_mode
+
+
+# --------------------------------
+# VERSION INFORMATION (ADDITIVE)
+# --------------------------------
+VERSION = "0.9.0-beta"
+
+BANNER = f"""
+========================================
+   SentinelHunter v{VERSION}
+   Enterprise Web Security Scanner
+----------------------------------------
+Authorized security testing only.
+The author is not responsible for misuse.
+========================================
+"""
 
 
 def run_scan(target, profile=None, mode="quick", no_crawl=False):
@@ -16,16 +33,9 @@ def run_scan(target, profile=None, mode="quick", no_crawl=False):
 
 
 def _extract_findings_container(results_obj):
-    """
-    Normalizes ScanController output to a mutable list we can extend/print.
 
-    Supported:
-    - list[Finding]
-    - dict with findings list under common keys
-    - None -> []
-    """
     if results_obj is None:
-        return [], None, None  # findings_list, parent_dict, key
+        return [], None, None
 
     if isinstance(results_obj, list):
         return results_obj, None, None
@@ -43,9 +53,13 @@ def _extract_findings_container(results_obj):
 
 
 def main():
-    # 🔥 DEBUG: prove which file is running
-    log_info(f"[DEBUG] Running scanner from: {__file__}")
 
+    # --------------------------------
+    # BANNER DISPLAY
+    # --------------------------------
+    print(BANNER)
+
+    log_info(f"[DEBUG] Running scanner from: {__file__}")
     log_info("HARDENED SSRF DETECTOR ACTIVE")
 
     parser = argparse.ArgumentParser(description="SentinelHunter Scanner")
@@ -54,7 +68,6 @@ def main():
 
     parser.add_argument(
         "-m", "--mode",
-        default="quick",
         choices=["quick", "balanced", "deep"],
         help="Scan mode"
     )
@@ -77,10 +90,28 @@ def main():
         help="Print findings summary to console"
     )
 
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Generate JSON + HTML report files"
+    )
+
+    parser.add_argument(
+        "--out-dir",
+        default="reports",
+        help="Output directory for reports (default: reports)"
+    )
+
     args = parser.parse_args()
 
+    # --------------------------------
+    # CLI GUI MODE SELECTOR
+    # --------------------------------
+    if not args.mode:
+        args.mode = select_mode()
+
     # -----------------------------
-    # CORE SCAN (UNCHANGED)
+    # CORE SCAN
     # -----------------------------
     scan_id, results = run_scan(
         target=args.url,
@@ -91,7 +122,6 @@ def main():
 
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
-    # 🔥 DEBUG: show core count
     log_info(f"[DEBUG] Core findings before modules: {len(findings_list)}")
 
     # -----------------------------
@@ -104,7 +134,7 @@ def main():
 
             log_info("[ModuleRunner] Running external modules")
 
-            engine = RequestEngine(timeout=6, retries=0, requests_per_second=5, verify_ssl=False)
+            engine = RequestEngine(timeout=5, retries=0, requests_per_second=20)
 
             engine.set_cookie(
                 name="PHPSESSID",
@@ -114,26 +144,24 @@ def main():
 
             runner = ModuleRunner(engine)
 
-            # ✅ Backward-compatible call:
-            # If ModuleRunner.run_modules supports "mode", pass it. Otherwise call normally.
             extra_findings = []
+
             try:
                 sig = inspect.signature(runner.run_modules)
+
                 if "mode" in sig.parameters:
                     extra_findings = runner.run_modules(args.url, mode=args.mode) or []
                 else:
                     extra_findings = runner.run_modules(args.url) or []
+
             except Exception:
-                # safest fallback
                 extra_findings = runner.run_modules(args.url) or []
 
-            # 🔥 DEBUG: prove module count
             log_info(f"[DEBUG] ModuleRunner returned: {len(extra_findings)} findings")
 
             if extra_findings:
                 findings_list.extend(extra_findings)
 
-            # 🔥 DEBUG: prove merged count
             log_info(f"[DEBUG] Total after merge: {len(findings_list)}")
 
             if parent_dict is not None and parent_key is not None:
@@ -143,21 +171,55 @@ def main():
             log_info(f"[ModuleRunner] Error: {e}")
 
     # -----------------------------
+    # OPTIONAL REPORT OUTPUT
+    # -----------------------------
+    if args.report:
+        try:
+            from core.reporting.report_writer import write_json_report, write_html_report
+
+            json_path = write_json_report(
+                out_dir=args.out_dir,
+                scan_id=scan_id,
+                target=args.url,
+                mode=args.mode,
+                findings=findings_list
+            )
+
+            html_path = write_html_report(
+                out_dir=args.out_dir,
+                scan_id=scan_id,
+                target=args.url,
+                mode=args.mode,
+                findings=findings_list
+            )
+
+            log_info(f"[Report] JSON saved: {json_path}")
+            log_info(f"[Report] HTML saved: {html_path}")
+
+        except Exception as e:
+            log_info(f"[Report] Failed to generate report: {e}")
+
+    # -----------------------------
     # OPTIONAL OUTPUT
     # -----------------------------
     if args.print_findings:
         try:
+
             log_info(f"[Results] ScanID={scan_id} | Total findings: {len(findings_list)}")
 
             for f in findings_list:
+
                 if isinstance(f, dict):
+
                     vuln_type = f.get("vuln_type") or f.get("type") or "unknown"
                     severity = f.get("severity") or ""
                     url = f.get("url") or ""
                     parameter = f.get("parameter") or ""
                     risk = f.get("risk_score") or ""
                     conf = f.get("confidence") or ""
+
                 else:
+
                     vuln_type = getattr(f, "vuln_type", None) or getattr(f, "type", None) or "unknown"
                     severity = getattr(f, "severity", "") or ""
                     url = getattr(f, "url", "") or ""
@@ -165,7 +227,9 @@ def main():
                     risk = getattr(f, "risk_score", "") or ""
                     conf = getattr(f, "confidence", "") or ""
 
-                log_info(f"[Finding] {vuln_type} | {severity} | {url} | {parameter} | risk={risk} conf={conf}")
+                log_info(
+                    f"[Finding] {vuln_type} | {severity} | {url} | {parameter} | risk={risk} conf={conf}"
+                )
 
         except Exception as e:
             log_info(f"[Results] Failed to print findings: {e}")

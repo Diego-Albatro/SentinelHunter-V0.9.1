@@ -10,6 +10,9 @@ os.makedirs(LOG_DIR, exist_ok=True)
 _logger = logging.getLogger("sentinelhunter")
 _logger.setLevel(logging.INFO)
 
+# Prevent duplicate logs from root logger
+_logger.propagate = False
+
 if not _logger.handlers:
 
     formatter = logging.Formatter(

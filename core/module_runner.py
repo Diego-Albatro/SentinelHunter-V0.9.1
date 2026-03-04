@@ -14,6 +14,8 @@ from core.modules.http_methods import HTTPMethodsModule
 from core.modules.csp_analysis import CSPAnalysisModule
 from core.modules.sensitive_files import SensitiveFilesModule
 from core.modules.open_redirect import OpenRedirectModule
+from core.modules.idor_v3 import IDORv3Module
+from core.modules.privilege_engine import PrivilegeEngineModule
 
 
 class ModuleRunner:
@@ -87,6 +89,14 @@ class ModuleRunner:
             self._run_module(idor_v2, url, "IDORv2Module")
         except Exception as e:
             log_info(f"[ModuleRunner] IDORv2Module failed: {e}")
+
+        # ---- IDOR v3 Module ----
+        try:
+            log_info("[ModuleRunner] Running IDORv3Module")
+            idor_v3 = IDORv3Module(self.request_engine)
+            self._run_module(idor_v3, url, "IDORv3Module")
+        except Exception as e:
+            log_info(f"[ModuleRunner] IDORv3Module failed: {e}")
 
         # ---- Security Headers Module ----
         try:
@@ -163,4 +173,12 @@ class ModuleRunner:
         # 🔥 CRITICAL FIX — ALWAYS RETURN FINDINGS
         log_info(f"[ModuleRunner] Total module findings aggregated: {len(findings)}")
 
+        # ---- Privilege Engine ----
+        try:
+            log_info("[ModuleRunner] Running PrivilegeEngineModule")
+            pe = PrivilegeEngineModule(self.request_engine)
+            self._run_module(pe, url, "PrivilegeEngineModule")
+        except Exception as e:
+            log_info(f"[ModuleRunner] PrivilegeEngineModule failed: {e}")
+            
         return findings

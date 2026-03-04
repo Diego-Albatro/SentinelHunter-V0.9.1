@@ -34,7 +34,7 @@ class RequestEngine:
         self,
         timeout=10,
         retries=2,
-        requests_per_second=5,
+        requests_per_second=20,
         proxies=None,
         verify_ssl=False
     ):
@@ -43,7 +43,11 @@ class RequestEngine:
         self.retries = retries
         self.proxies = proxies
         self.verify_ssl = verify_ssl
+        self.requests_per_second = requests_per_second
         self.rate_limiter = RateLimiter(requests_per_second)
+
+        # 🔥 NEW: Global in-memory response cache
+        self._response_cache = {}
 
         self.session.headers.update({
             "User-Agent": "SentinelHunter/1.0",
@@ -60,12 +64,28 @@ class RequestEngine:
         headers=None,
         allow_redirects=True
     ):
+
+        # 🔥 NEW: Cache key generation (safe + deterministic)
+        cache_key = (
+            method.upper(),
+            url,
+            str(params),
+            str(data),
+            str(json),
+            str(headers),
+            allow_redirects
+        )
+
+        # 🔥 NEW: Return cached response if exists
+        if cache_key in self._response_cache:
+            return self._response_cache[cache_key]
+
         self.rate_limiter.wait()
 
         attempt = 0
 
         while attempt <= self.retries:
-            start_time = time.time()  # accurate timing per attempt
+            start_time = time.time()
 
             try:
                 response = self.session.request(
@@ -83,7 +103,7 @@ class RequestEngine:
 
                 elapsed = round(time.time() - start_time, 3)
 
-                # NEW (ADDITIVE): preserve multi Set-Cookie headers reliably
+                # Preserve multi Set-Cookie headers reliably
                 set_cookie_list = []
                 try:
                     raw_obj = getattr(response, "raw", None)
@@ -96,28 +116,38 @@ class RequestEngine:
                 except Exception:
                     set_cookie_list = []
 
-                return {
+                result = {
                     "status_code": response.status_code,
                     "headers": dict(response.headers),
-                    "set_cookie": set_cookie_list,  # NEW (ADDITIVE)
+                    "set_cookie": set_cookie_list,
                     "body": response.text,
                     "elapsed": elapsed,
                     "url": response.url
                 }
 
+                # 🔥 NEW: Store in cache
+                self._response_cache[cache_key] = result
+
+                return result
+
             except requests.RequestException as e:
                 attempt += 1
 
                 if attempt > self.retries:
-                    return {
+                    result = {
                         "error": str(e),
                         "status_code": None,
                         "headers": {},
-                        "set_cookie": [],  # NEW (ADDITIVE)
+                        "set_cookie": [],
                         "body": "",
                         "elapsed": None,
                         "url": url
                     }
+
+                    # 🔥 NEW: Cache failed result too (prevents retry storms)
+                    self._response_cache[cache_key] = result
+
+                    return result
 
     def get(self, url, **kwargs):
         return self.send("GET", url, **kwargs)
@@ -139,3 +169,21 @@ class RequestEngine:
 
     def update_headers(self, headers: dict):
         self.session.headers.update(headers)
+
+    def clone(self):
+        new_engine = RequestEngine(
+            timeout=self.timeout,
+            retries=self.retries,
+            requests_per_second=self.requests_per_second,
+            verify_ssl=self.verify_ssl
+        )
+
+        # Copy cookies
+        for cookie in self.session.cookies:
+            new_engine.session.cookies.set(
+                cookie.name,
+                cookie.value,
+                domain=cookie.domain
+            )
+
+        return new_engine
