@@ -14,7 +14,7 @@ from core.logger import log_info
 from core.stages.passive_stage import PassiveStage
 from core.stages.active_stage import ActiveStage
 from core.stages.enrichment_stage import EnrichmentStage
-
+from concurrent.futures import ThreadPoolExecutor
 
 class ScanController:
 
@@ -197,11 +197,12 @@ class ScanController:
         all_findings = []
 
         try:
-            for url in discovered_urls:
+
+            def scan_url(url):
 
                 log_info(f"[ScanController] Scanning: {url}")
 
-                findings = engine.run(
+                return engine.run(
                     url,
                     self.profile,
                     request_engine,
@@ -209,7 +210,13 @@ class ScanController:
                     cancel_token=self.cancel_token
                 )
 
-                all_findings.extend(findings)
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(scan_url, url) for url in discovered_urls]
+
+                for future in futures:
+                    findings = future.result()
+                    if findings:
+                        all_findings.extend(findings)
 
         except Exception as e:
             log_info(f"[ScanController] Scan error: {e}")
