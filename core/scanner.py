@@ -1,16 +1,22 @@
 import argparse
 from core.scan_controller import ScanController
 from core.logger import log_info
+from core.cli_menu import main as menu_main
 
 
-def run_scan(target, profile=None, mode="quick", no_crawl=False):
+def run_scan(target, profile=None, mode="quick", no_crawl=False, verify_ssl=False):
+
     controller = ScanController(
         target=target,
         profile=profile,
         mode=mode,
-        no_crawl=no_crawl  # NEW
+        no_crawl=no_crawl,
+        verify_ssl=verify_ssl
     )
+
     return controller.run()
+
+
 def show_banner():
 
     print(r"""
@@ -23,6 +29,7 @@ def show_banner():
 
                 SentinelHunter v2
     """)
+
 
 def show_warning():
 
@@ -41,7 +48,6 @@ def show_warning():
         exit(0)
 
 
-
 def main():
 
     log_info("HARDENED SSRF DETECTOR ACTIVE")
@@ -54,7 +60,9 @@ def main():
     parser.add_argument("-u", "--url", help="Target URL")
 
     parser.add_argument(
-        "-m", "--mode",
+        "-m",
+        "--mode",
+        default="quick",
         choices=["quick", "balanced", "deep"],
         help="Scan mode"
     )
@@ -62,7 +70,19 @@ def main():
     parser.add_argument(
         "--no-crawl",
         action="store_true",
-        help="Disable crawling"
+        help="Disable crawling and scan only the provided URL"
+    )
+
+    parser.add_argument(
+        "--verify-ssl",
+        action="store_true",
+        help="Enable SSL certificate verification for HTTPS scans"
+    )
+
+    parser.add_argument(
+        "--menu",
+        action="store_true",
+        help="Launch interactive SentinelHunter CLI menu"
     )
 
     args = parser.parse_args()
@@ -71,68 +91,31 @@ def main():
     # If arguments are provided → normal CLI
     # -----------------------------------
 
+    if args.menu:
+        return menu_main()
+
     if args.url:
+
         scan_id, _ = run_scan(
             target=args.url,
             profile=None,
-            mode=args.mode or "quick",
-            no_crawl=args.no_crawl
+            mode=args.mode,
+            no_crawl=args.no_crawl,
+            verify_ssl=args.verify_ssl
         )
+
         return 0
 
     # -----------------------------------
-    # Interactive CLI Menu
+    # Interactive CLI Menu (original logic kept)
     # -----------------------------------
 
-    while True:
+    # -----------------------------------
+    # Launch real CLI menu
+    # -----------------------------------
 
-        print("\nSentinelHunter CLI")
-        print("-------------------")
-        print("1) Scan Website")
-        print("2) Crawl Target (coming soon)")
-        print("3) Fuzz Parameters (coming soon)")
-        print("4) View Reports (coming soon)")
-        print("5) Exit\n")
+    return menu_main()
 
-        choice = input("Select option: ").strip()
-
-        if choice == "1":
-
-            target = input("\nEnter target URL: ").strip()
-
-            print("\nSelect Scan Mode:")
-            print("1) Quick")
-            print("2) Balanced")
-            print("3) Deep")
-
-            mode_choice = input("Enter choice: ").strip()
-
-            if mode_choice == "1":
-                mode = "quick"
-            elif mode_choice == "2":
-                mode = "balanced"
-            elif mode_choice == "3":
-                mode = "deep"
-            else:
-                print("Invalid mode.")
-                continue
-
-            run_scan(
-                target=target,
-                profile=None,
-                mode=mode,
-                no_crawl=False
-            )
-
-        elif choice == "5":
-            print("Exiting SentinelHunter.")
-            break
-
-        else:
-            print("Feature coming soon.")
-
-    return 0
-
-
+    
 if __name__ == "__main__":
     raise SystemExit(main())

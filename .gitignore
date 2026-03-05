@@ -21,3 +21,22 @@ certs/
 .idea/
 
 sentinelhunter.db
+
+# runtime
+sentinelhunter.db
+reports/
+__pycache__/
+*.pyc
+
+# accidental files created by printing progress
+30%
+80%
+git
+sentinelhunter
+
+
+
+
+*.egg-info/
+build/
+dist/

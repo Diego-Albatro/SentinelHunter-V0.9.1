@@ -1,7 +1,8 @@
 import time
 import threading
 import requests
-
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 class RateLimiter:
     def __init__(self, requests_per_second=5):
