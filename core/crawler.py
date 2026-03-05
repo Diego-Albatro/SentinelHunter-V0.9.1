@@ -72,7 +72,7 @@ class Crawler:
         logging.info(f"Crawling started: {self.base_url}")
         self.crawl(self.base_url, depth=0)
         logging.info(f"Crawling finished: {len(self.discovered_urls)} URLs found")
-        return list(self.parameterized_urls)
+        return list(self.discovered_urls)
 
 
 def run_crawler(base_url, depth=2, session=None, scope_controller=None):

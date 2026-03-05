@@ -19,3 +19,5 @@ certs/
 # IDE
 .vscode/
 .idea/
+
+sentinelhunter.db
