@@ -10,6 +10,7 @@ from core.crawler import run_crawler
 from core.scope import ScopeController
 from core.result_store import ResultStore
 from core.logger import log_info
+from queue import Queue
 
 from core.stages.passive_stage import PassiveStage
 from core.stages.active_stage import ActiveStage
@@ -23,7 +24,8 @@ class ScanController:
         self.profile = profile
         self.mode = mode.lower()
         self.no_crawl = no_crawl
-
+        self._completed_urls = 0
+        self._total_urls = 0
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
 
@@ -82,7 +84,6 @@ class ScanController:
 
         with self._lock:
             self.status = "running"
-
         # -----------------------------------------------------
         # Baseline latency measurement
         # -----------------------------------------------------
@@ -190,6 +191,8 @@ class ScanController:
 
             if not discovered_urls:
                 discovered_urls = [self.target]
+        self._total_urls = len(discovered_urls)
+
 
         stages = self._build_stages()
         engine = StageEngine(stages)
@@ -210,7 +213,9 @@ class ScanController:
                     cancel_token=self.cancel_token
                 )
 
-            with ThreadPoolExecutor(max_workers=4) as executor:
+            worker_count = min(8, max(2, len(discovered_urls) // 2))
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 futures = [executor.submit(scan_url, url) for url in discovered_urls]
 
                 for future in futures:
@@ -271,7 +276,10 @@ class ScanController:
 
     def _progress_callback(self, stage_name, total_percent):
         with self._lock:
-            self.progress = total_percent
+            if total_percent == 100:
+                self._completed_urls += 1
+
+        self.progress = int((self._completed_urls / self._total_urls) * 100)
         log_info(f"[Progress] {stage_name} -> {total_percent}%")
 
     def _finalize(self, findings):
