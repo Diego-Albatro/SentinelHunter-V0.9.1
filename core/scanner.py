@@ -11,20 +11,28 @@ def run_scan(target, profile=None, mode="quick", no_crawl=False):
         no_crawl=no_crawl  # NEW
     )
     return controller.run()
+def show_banner():
 
+    print(r"""
+        ┏┓┏┓┳┓┳┳┓┏┓┓ 
+        ┗┓┣ ┃┃┃┃┃┣ ┃ 
+        ┗┛┗┛┛┗┻┛┗┗┛┗┛
+        ┓┏┳┳┳┓┏┳┓┏┓┳┓
+        ┣┫┃┃┃┃ ┃ ┣ ┣┫
+        ┛┗┗┛┛┗ ┻ ┗┛┛┗
+
+                SentinelHunter v2
+    """)
 
 def show_warning():
 
-    print("\n" + "="*60)
-    print("⚠️  SENTINELHUNTER SECURITY WARNING")
     print("="*60)
-    print("This tool is intended for authorized security testing only.")
-    print("")
+    print("⚠️  WARNING")
+    print("="*60)
+    print("SentinelHunter is for authorized security testing only.")
     print("Do NOT scan systems without explicit permission.")
-    print("Unauthorized scanning may be illegal in your country.")
-    print("")
-    print("Use this tool responsibly and ethically.")
-    print("="*60 + "\n")
+    print("Unauthorized scanning may violate laws in your country.")
+    print("="*60)
 
     confirm = input("Type 'I AGREE' to continue: ").strip()
 
@@ -38,6 +46,7 @@ def main():
 
     log_info("HARDENED SSRF DETECTOR ACTIVE")
 
+    show_banner()
     show_warning()
 
     parser = argparse.ArgumentParser(description="SentinelHunter Scanner")

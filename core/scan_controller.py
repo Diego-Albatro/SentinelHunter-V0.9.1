@@ -16,6 +16,8 @@ from core.stages.passive_stage import PassiveStage
 from core.stages.active_stage import ActiveStage
 from core.stages.enrichment_stage import EnrichmentStage
 from concurrent.futures import ThreadPoolExecutor
+from tqdm import tqdm
+
 
 class ScanController:
 
@@ -216,13 +218,18 @@ class ScanController:
             worker_count = min(8, max(2, len(discovered_urls) // 2))
 
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
+
                 futures = [executor.submit(scan_url, url) for url in discovered_urls]
 
-                for future in futures:
+                for future in tqdm(futures, desc="Scanning URLs", unit="url"):
+
                     findings = future.result()
+
                     if findings:
                         all_findings.extend(findings)
-
+                        print(f"[+] Vulnerabilities found: {len(all_findings)}")
+        
+        
         except Exception as e:
             log_info(f"[ScanController] Scan error: {e}")
 
