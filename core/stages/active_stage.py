@@ -698,7 +698,7 @@ class ActiveStage:
                         seen_fingerprints.add(f.fingerprint)
                         findings.append(f)
 
-        worker_count = 3 if self.mode != "deep" else 5
+        worker_count = 3 if self.mode != "deep" else 4
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             executor.map(process_param, params.keys())
