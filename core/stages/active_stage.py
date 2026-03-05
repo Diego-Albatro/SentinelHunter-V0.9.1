@@ -210,25 +210,24 @@ class ActiveStage:
 
         try:
             discovery = ParamDiscovery(request_engine)
+            discovered_params = discovery.discover(target) or []
 
-            discovered_params = discovery.discover(target)
-
-            # Merge discovered parameters with existing ones
-            # only add discovered params in deep mode
+            # deep mode: add discovered params but limit noise
             if self.mode == "deep":
-
-                MAX_PARAMS = 3
+                MAX_PARAMS = 6
                 filtered = discovered_params[:MAX_PARAMS]
+            else:
+                filtered = discovered_params
 
-                for p in filtered:
-                    if p not in params:
-                        params[p] = ["1"]
+            for p in filtered:
+                if p not in params:
+                    params[p] = ["1"]
 
-                if filtered:
-                    log_info(f"[Active] Param discovery found: {filtered}")
+            if filtered:
+                log_info(f"[Active] Param discovery found: {filtered}")
 
         except Exception as e:
-            log_info(f"[Active] Param discovery failed: {e}")
+                log_info(f"[Active] Param discovery failed: {e}")
 
         # ==========================================
         # NEW: Initialize Request Budget (ADDITIVE)
@@ -405,7 +404,7 @@ class ActiveStage:
 
                         for payload in payloads:
 
-                            test_params = isolate_params(params, param, payload)
+                            test_params = isolate_params(base_params, param, payload)
 
                             test_url = urlunparse(parsed._replace(
                                 query=urlencode(test_params, doseq=True)
@@ -600,7 +599,7 @@ class ActiveStage:
 
                 delay_payload = "' OR SLEEP(5)--"
 
-                def measure_response_time(url, attempts=2):
+                def measure_response_time(url, attempts=3):
 
                     times = []
 
@@ -615,10 +614,10 @@ class ActiveStage:
 
                         duration = end - start
 
-                        print(f"[DEBUG] {url} -> {duration:.3f}s")
+                        log_info(f"[Timing] {duration:.3f}s")
 
                         # store valid timings
-                        if duration > 0.01 and duration < 9:
+                        if duration > 0:
                             times.append(duration)
 
                     return times
@@ -657,7 +656,7 @@ class ActiveStage:
                 delay_times = measure_response_time(delay_url)
 
                 if len(delay_times) < 3:
-                    pass  # not enough samples
+                    return
 
                 # Detect strongest delay instead of median (more reliable)
 
@@ -672,13 +671,13 @@ class ActiveStage:
                     confirm_times = measure_response_time(delay_url, attempts=3)
 
                     if len(confirm_times) < 3:
-                        pass
+                        return
 
                     confirm_max = max(confirm_times)
                     confirm_diff = confirm_max - baseline_max
 
                     if confirm_diff <= TIME_DELAY_THRESHOLD:
-                        pass
+                        return
 
                     base = get_base_score("sql injection")
                     conf = 0.98
@@ -909,14 +908,14 @@ class ActiveStage:
         # Proper concurrent execution (RESTORE THIS)
         # ======================================================
 
-        param_list = list(params.keys())[:3]
+        param_list = list(params.keys())
 
         if self.mode == "quick":
             worker_count = 3
         elif self.mode == "balanced":
             worker_count = min(4, len(param_list))
         else:  # deep
-            worker_count = min(3, len(param_list))
+            worker_count = min(self.max_workers, len(param_list))
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             list(executor.map(process_param, param_list))
