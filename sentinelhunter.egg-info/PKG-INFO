@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: sentinelhunter
+Version: 0.9.0
+Summary: Enterprise Web Security Scanner
+Author: Your Name
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+Requires-Dist: requests
+Requires-Dist: urllib3
+Requires-Dist: rich

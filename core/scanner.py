@@ -62,47 +62,77 @@ def main():
     log_info(f"[DEBUG] Running scanner from: {__file__}")
     log_info("HARDENED SSRF DETECTOR ACTIVE")
 
-    parser = argparse.ArgumentParser(description="SentinelHunter Scanner")
+    parser = argparse.ArgumentParser(
+        prog="sentinelhunter",
+        description="SentinelHunter Enterprise Web Security Scanner"
+    )
 
-    parser.add_argument("-u", "--url", required=True, help="Target URL")
-
+    # --------------------------------
+    # VERSION
+    # --------------------------------
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"SentinelHunter {VERSION}"
+    )
+
+    # --------------------------------
+    # SUBCOMMANDS
+    # --------------------------------
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan_parser = subparsers.add_parser("scan", help="Run a security scan")
+
+    scan_parser.add_argument(
+        "-u", "--url",
+        required=True,
+        help="Target URL"
+    )
+
+    scan_parser.add_argument(
         "-m", "--mode",
         choices=["quick", "balanced", "deep"],
         help="Scan mode"
     )
 
-    parser.add_argument(
+    scan_parser.add_argument(
         "--no-crawl",
         action="store_true",
         help="Disable crawling and scan only the provided URL"
     )
 
-    parser.add_argument(
+    scan_parser.add_argument(
         "--enable-modules",
         action="store_true",
         help="Enable external modular checks (safe extension layer)"
     )
 
-    parser.add_argument(
+    scan_parser.add_argument(
         "--print-findings",
         action="store_true",
         help="Print findings summary to console"
     )
 
-    parser.add_argument(
+    scan_parser.add_argument(
         "--report",
         action="store_true",
         help="Generate JSON + HTML report files"
     )
 
-    parser.add_argument(
+    scan_parser.add_argument(
         "--out-dir",
         default="reports",
         help="Output directory for reports (default: reports)"
     )
 
     args = parser.parse_args()
+
+    # --------------------------------
+    # COMMAND CHECK
+    # --------------------------------
+    if args.command != "scan":
+        parser.print_help()
+        return 0
 
     # --------------------------------
     # CLI GUI MODE SELECTOR
@@ -217,6 +247,8 @@ def main():
                     parameter = f.get("parameter") or ""
                     risk = f.get("risk_score") or ""
                     conf = f.get("confidence") or ""
+                    payload = f.get("payload")
+                    evidence = f.get("evidence")
 
                 else:
 
@@ -226,10 +258,24 @@ def main():
                     parameter = getattr(f, "parameter", "") or ""
                     risk = getattr(f, "risk_score", "") or ""
                     conf = getattr(f, "confidence", "") or ""
+                    payload = getattr(f, "payload", None)
+                    evidence = getattr(f, "evidence", None)
 
                 log_info(
                     f"[Finding] {vuln_type} | {severity} | {url} | {parameter} | risk={risk} conf={conf}"
                 )
+
+                # -----------------------------
+                # NEW (PoC Output – additive)
+                # -----------------------------
+                if payload:
+                    log_info(f"[PoC] Payload: {payload}")
+
+                if evidence:
+                    log_info(f"[Evidence] {str(evidence)[:120]}")
+
+                if payload and url:
+                    log_info(f"[Reproduce] curl \"{url}\"")
 
         except Exception as e:
             log_info(f"[Results] Failed to print findings: {e}")

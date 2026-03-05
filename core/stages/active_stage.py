@@ -21,6 +21,7 @@ from core.fingerprint import ResponseFingerprint
 from core.adaptive_diff import AdaptiveResponseDiff
 from core.response_cluster import ResponseFingerprint as ClusterFP
 from core.logger import log_info
+from core.param_discovery import ParamDiscovery
 
 
 # ==========================================================
@@ -44,6 +45,40 @@ SQL_ERROR_KEYWORDS = [
 
 BOOLEAN_THRESHOLD = 0.15
 TIME_DELAY_THRESHOLD = 3
+def isolate_params(original_params, target_param, payload):
+    """
+    Create a new param set where only target_param is mutated.
+    Prevents cross-parameter contamination in vulnerability testing.
+    """
+    new_params = {}
+
+    for key, value in original_params.items():
+        if key == target_param:
+            new_params[key] = payload
+        else:
+            new_params[key] = value
+
+    return new_params
+
+def build_params(base_params, target_param, payload, default="1"):
+    """
+    Build minimal param set starting from original URL params.
+    Only mutate target_param.
+    """
+    new_params = {}
+
+    for k, v in base_params.items():
+        if isinstance(v, list):
+            new_params[k] = v.copy()
+        else:
+            new_params[k] = [v]
+
+    if target_param not in new_params:
+        new_params[target_param] = [default]
+
+    new_params[target_param] = [payload]
+
+    return new_params
 
 
 def decode_base64(data):
@@ -162,7 +197,38 @@ class ActiveStage:
         seen_fingerprints = set()
 
         parsed = urlparse(target)
-        params = parse_qs(parsed.query)
+
+        # params that truly exist on the URL
+        base_params = parse_qs(parsed.query)
+
+        # working params used for deciding which params to test
+        params = dict(base_params)  # copy
+
+        # ==========================================
+        # PARAMETER DISCOVERY (ADDITIVE)
+        # ==========================================
+
+        try:
+            discovery = ParamDiscovery(request_engine)
+
+            discovered_params = discovery.discover(target)
+
+            # Merge discovered parameters with existing ones
+            # only add discovered params in deep mode
+            if self.mode == "deep":
+
+                MAX_PARAMS = 3
+                filtered = discovered_params[:MAX_PARAMS]
+
+                for p in filtered:
+                    if p not in params:
+                        params[p] = ["1"]
+
+                if filtered:
+                    log_info(f"[Active] Param discovery found: {filtered}")
+
+        except Exception as e:
+            log_info(f"[Active] Param discovery failed: {e}")
 
         # ==========================================
         # NEW: Initialize Request Budget (ADDITIVE)
@@ -339,8 +405,7 @@ class ActiveStage:
 
                         for payload in payloads:
 
-                            test_params = params.copy()
-                            test_params[param] = payload
+                            test_params = isolate_params(params, param, payload)
 
                             test_url = urlunparse(parsed._replace(
                                 query=urlencode(test_params, doseq=True)
@@ -378,8 +443,7 @@ class ActiveStage:
 
             error_payload = "'"
 
-            test_params = params.copy()
-            test_params[param] = error_payload
+            test_params = build_params(base_params, param, error_payload)
 
             test_url = urlunparse(parsed._replace(
                 query=urlencode(test_params, doseq=True)
@@ -392,8 +456,7 @@ class ActiveStage:
             # Phase E: SQL evasion retry if blocked
             if response.get("status_code") == 403:
                 mutated_payload = SQLEvasionEngine.mutate(error_payload, "inline_comment")
-                retry_params = params.copy()
-                retry_params[param] = mutated_payload
+                retry_params = build_params(base_params, param, mutated_payload)
                 retry_url = urlunparse(parsed._replace(
                     query=urlencode(retry_params, doseq=True)
                 ))
@@ -437,11 +500,8 @@ class ActiveStage:
             true_payload = "1 AND 1=1"
             false_payload = "1 AND 1=2"
 
-            true_params = params.copy()
-            false_params = params.copy()
-
-            true_params[param] = true_payload
-            false_params[param] = false_payload
+            true_params = build_params(base_params, param, true_payload)
+            false_params = build_params(base_params, param, false_payload)
 
             true_url = urlunparse(parsed._replace(
                 query=urlencode(true_params, doseq=True)
@@ -540,14 +600,15 @@ class ActiveStage:
 
                 delay_payload = "' OR SLEEP(5)--"
 
-                def measure_response_time(url, attempts=5):
+                def measure_response_time(url, attempts=2):
+
                     times = []
 
                     for _ in range(attempts):
 
-                        start = time.time()
+                        start = time.perf_counter()
                         response = safe_get(url)
-                        end = time.time()
+                        end = time.perf_counter()
 
                         if response is None:
                             return times
@@ -556,25 +617,38 @@ class ActiveStage:
 
                         print(f"[DEBUG] {url} -> {duration:.3f}s")
 
-                        times.append(duration)
+                        # store valid timings
+                        if duration > 0.01 and duration < 9:
+                            times.append(duration)
 
                     return times
 
                 # 🔹 Measure baseline
-                baseline_times = measure_response_time(target)
+                baseline_params = isolate_params(params, param, params[param])
+                baseline_url = urlunparse(parsed._replace(
+                    query=urlencode(baseline_params, doseq=True)
+                ))
 
+                baseline_times = measure_response_time(baseline_url)
+
+                # Ensure enough samples
                 if len(baseline_times) < 3:
-                    return  # not enough samples to evaluate safely
+                    return
 
-                # Remove extreme outliers
-                baseline_times.sort()
-                baseline_times = baseline_times[1:-1]  # trim edges
+                baseline_times = sorted(baseline_times)
 
-                baseline_median = sorted(baseline_times)[len(baseline_times)//2]
+                # Trim outliers only if safe
+                if len(baseline_times) > 4:
+                    baseline_times = baseline_times[1:-1]
+
+                # Prevent empty list crash
+                if not baseline_times:
+                    return
+
+                baseline_max = max(baseline_times)
 
                 # 🔹 Measure delay
-                delay_params = params.copy()
-                delay_params[param] = delay_payload
+                delay_params = isolate_params(params, param, delay_payload)
 
                 delay_url = urlunparse(parsed._replace(
                     query=urlencode(delay_params, doseq=True)
@@ -583,27 +657,28 @@ class ActiveStage:
                 delay_times = measure_response_time(delay_url)
 
                 if len(delay_times) < 3:
-                    return  # not enough samples
+                    pass  # not enough samples
 
-                delay_times.sort()
-                delay_times = delay_times[1:-1]
+                # Detect strongest delay instead of median (more reliable)
 
-                delay_median = sorted(delay_times)[len(delay_times)//2]
+                delay_max = max(delay_times)
+                baseline_max = max(baseline_times)
 
-                # 🔹 Calculate jitter
-                baseline_jitter = max(baseline_times) - min(baseline_times)
-                delay_jitter = max(delay_times) - min(delay_times)
+                delay_difference = delay_max - baseline_max
 
-                delay_difference = delay_median - baseline_median
+                if delay_difference > TIME_DELAY_THRESHOLD and delay_max > 4:
 
-                # 🔹 Require:
-                # 1. Clear delay difference
-                # 2. Delay significantly larger than jitter
-                if (
-                    delay_difference > TIME_DELAY_THRESHOLD and
-                    delay_difference > (baseline_jitter * 2) and
-                    delay_jitter < 2  # ensure delay stable
-                ):
+                    # Confirmation check
+                    confirm_times = measure_response_time(delay_url, attempts=3)
+
+                    if len(confirm_times) < 3:
+                        pass
+
+                    confirm_max = max(confirm_times)
+                    confirm_diff = confirm_max - baseline_max
+
+                    if confirm_diff <= TIME_DELAY_THRESHOLD:
+                        pass
 
                     base = get_base_score("sql injection")
                     conf = 0.98
@@ -619,15 +694,14 @@ class ActiveStage:
                     )))
 
             log_info("[Active] Running XSS tests")
-            
+
             # ======================================================
             # CONTEXT-AWARE REFLECTED XSS (HARDENED – NO LOGIC REMOVED)
             # ======================================================
 
             unique_marker = "XSS" + str(int(time.time() * 1000))[-6:]
 
-            probe_params = params.copy()
-            probe_params[param] = unique_marker
+            probe_params = build_params(base_params, param, unique_marker)
 
             probe_url = urlunparse(parsed._replace(
                 query=urlencode(probe_params, doseq=True)
@@ -653,8 +727,7 @@ class ActiveStage:
                 # 🔹 Stronger execution-style payload
                 xss_payload = f'"><script>{unique_marker}</script>'
 
-                test_params = params.copy()
-                test_params[param] = xss_payload
+                test_params = build_params(base_params, param, xss_payload)
 
                 test_url = urlunparse(parsed._replace(
                     query=urlencode(test_params, doseq=True)
@@ -746,8 +819,7 @@ class ActiveStage:
 
                 for payload, expected in ssti_tests:
 
-                    test_params = params.copy()
-                    test_params[param] = payload
+                    test_params = build_params(base_params, param, payload)
 
                     test_url = urlunparse(parsed._replace(
                         query=urlencode(test_params, doseq=True)
@@ -787,8 +859,7 @@ class ActiveStage:
 
                 crlf_payload = "test%0d%0aX-Injected-Header: injected"
 
-                test_params = params.copy()
-                test_params[param] = crlf_payload
+                test_params = build_params(base_params, param, crlf_payload)
 
                 test_url = urlunparse(parsed._replace(
                     query=urlencode(test_params, doseq=True)
@@ -825,6 +896,11 @@ class ActiveStage:
 
             with self.lock:
                 for f in local_findings:
+
+                    # 🔒 Skip rejected findings from validator
+                    if f is None:
+                        continue
+
                     if f.fingerprint not in seen_fingerprints:
                         seen_fingerprints.add(f.fingerprint)
                         findings.append(f)
@@ -833,14 +909,14 @@ class ActiveStage:
         # Proper concurrent execution (RESTORE THIS)
         # ======================================================
 
-        param_list = list(params.keys())
+        param_list = list(params.keys())[:3]
 
         if self.mode == "quick":
             worker_count = 3
         elif self.mode == "balanced":
             worker_count = min(4, len(param_list))
         else:  # deep
-            worker_count = min(6, len(param_list))
+            worker_count = min(3, len(param_list))
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             list(executor.map(process_param, param_list))

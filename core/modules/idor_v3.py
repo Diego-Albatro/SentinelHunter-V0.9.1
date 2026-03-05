@@ -6,17 +6,19 @@ import re
 from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
+from core.logger import log_info
 
 
 class IDORv3Module:
     """
     IDOR v3 (DIFF-BASED) — hardened version.
 
-    ADDITIONS:
-    - Stronger body normalization
-    - Length delta threshold (reduces cosmetic diff false positives)
-    - Safer horizontal comparison
-    - Keeps ALL previous logic intact
+    ADDITIONS (non-logic):
+    - Debug logging
+    - Defensive guards
+    - Better trace visibility
+
+    Detection logic remains unchanged.
     """
 
     COMMON_ID_PARAMS = {
@@ -28,10 +30,14 @@ class IDORv3Module:
     LENGTH_DIFF_THRESHOLD = 0.25  # 25% body size change required
 
     def __init__(self, request_engine):
+
+        log_info("[IDORv3] Initializing module")
+
         self.auth_engine = request_engine
 
-        # Guest engine = same config, but NO cookies (unauth simulation)
+        # Guest engine = same config, but NO cookies
         self.guest_engine = request_engine.clone()
+
         try:
             self.guest_engine.clear_cookies()
         except Exception:
@@ -40,7 +46,9 @@ class IDORv3Module:
     # -----------------------------
     # Helpers
     # -----------------------------
+
     def _set_param(self, url, param, value):
+
         parsed = urlparse(url)
         q = parse_qs(parsed.query)
 
@@ -60,6 +68,7 @@ class IDORv3Module:
         ))
 
     def _normalize_body(self, body):
+
         if not body:
             return ""
 
@@ -69,7 +78,7 @@ class IDORv3Module:
         # remove long hex tokens (csrf/session)
         body = re.sub(r"[a-f0-9]{32,}", "", body, flags=re.IGNORECASE)
 
-        # remove timestamps (basic heuristic)
+        # remove timestamps
         body = re.sub(r"\d{10,}", "", body)
 
         return body
@@ -78,11 +87,14 @@ class IDORv3Module:
         """
         Stable signature for diffing responses.
         """
+
         if not resp:
             return ("NO_RESP", 0, 0)
 
         status = int(resp.get("status_code") or 0)
+
         body = resp.get("body") or ""
+
         body_norm = self._normalize_body(body)
 
         length = len(body_norm)
@@ -93,6 +105,7 @@ class IDORv3Module:
         return (status, length, hash(head + "||" + tail))
 
     def _length_delta(self, resp_a, resp_b):
+
         a_len = self._resp_signature(resp_a)[1]
         b_len = self._resp_signature(resp_b)[1]
 
@@ -102,22 +115,29 @@ class IDORv3Module:
         return abs(a_len - b_len) / max(a_len, b_len)
 
     def _is_denied(self, resp):
+
         if not resp:
             return True
+
         status = int(resp.get("status_code") or 0)
+
         return status in (401, 403)
 
     def _is_ok(self, resp):
+
         if not resp:
             return False
+
         status = int(resp.get("status_code") or 0)
+
         return status in (200, 201, 202, 204)
 
     def _seems_authenticated_context(self, auth_base, guest_base):
         """
         HARD GATE:
-        We only run IDOR claims if auth vs guest differ.
+        Only run IDOR checks if authenticated context differs from guest.
         """
+
         a_sig = self._resp_signature(auth_base)
         g_sig = self._resp_signature(guest_base)
 
@@ -138,18 +158,27 @@ class IDORv3Module:
     # -----------------------------
     # Main
     # -----------------------------
+
     def detect(self, url):
+
+        log_info(f"[IDORv3] Scanning URL: {url}")
+
         findings = []
 
         parsed = urlparse(url)
         q = parse_qs(parsed.query)
+
         if not q:
+            log_info("[IDORv3] No query parameters detected")
             return findings
 
         candidates = []
+
         for k, v in q.items():
+
             if not v:
                 continue
+
             val = v[0]
 
             if k in self.COMMON_ID_PARAMS:
@@ -160,16 +189,24 @@ class IDORv3Module:
                 candidates.append(k)
 
         if not candidates:
+            log_info("[IDORv3] No candidate ID parameters")
             return findings
+
+        log_info(f"[IDORv3] Candidate parameters: {candidates}")
 
         MAX_REQUESTS = 18
         req_count = 0
 
         def safe_get(engine, u, **kwargs):
+
             nonlocal req_count
+
             if req_count >= MAX_REQUESTS:
+                log_info("[IDORv3] Request budget exhausted")
                 return None
+
             req_count += 1
+
             return engine.get(u, **kwargs)
 
         # Baseline auth vs guest
@@ -177,26 +214,47 @@ class IDORv3Module:
         guest_base = safe_get(self.guest_engine, url, allow_redirects=True)
 
         if not self._seems_authenticated_context(auth_base, guest_base):
+
+            log_info("[IDORv3] Not an authenticated context, skipping")
+
             return findings
 
         for param in candidates:
+
             original_val = q.get(param, [""])[0]
 
             if not str(original_val).isdigit():
                 continue
 
             base_int = int(original_val)
-            test_values = [base_int + 1, base_int + 2, max(1, base_int - 1)]
+
+            test_values = [
+                base_int + 1,
+                base_int + 2,
+                max(1, base_int - 1)
+            ]
 
             for tv in test_values:
+
                 test_url = self._set_param(url, param, tv)
+
                 if not test_url:
                     continue
 
-                auth_test = safe_get(self.auth_engine, test_url, allow_redirects=True)
-                guest_test = safe_get(self.guest_engine, test_url, allow_redirects=True)
+                auth_test = safe_get(
+                    self.auth_engine,
+                    test_url,
+                    allow_redirects=True
+                )
+
+                guest_test = safe_get(
+                    self.guest_engine,
+                    test_url,
+                    allow_redirects=True
+                )
 
                 # ---------- Unauthenticated IDOR ----------
+
                 if self._is_denied(guest_base) and self._is_ok(guest_test):
 
                     base = get_base_score("critical")
@@ -211,12 +269,15 @@ class IDORv3Module:
                         confidence=confidence,
                         risk_score=risk
                     )))
+
+                    log_info("[IDORv3] Unauthenticated IDOR detected")
+
                     break
 
-                # ---------- Horizontal IDOR (hardened) ----------
+                # ---------- Horizontal IDOR ----------
+
                 if self._is_ok(auth_test):
 
-                    # Require both signature change AND meaningful size change
                     sig_changed = (
                         self._resp_signature(auth_test)
                         != self._resp_signature(auth_base)
@@ -238,6 +299,11 @@ class IDORv3Module:
                             confidence=confidence,
                             risk_score=risk
                         )))
+
+                        log_info("[IDORv3] Horizontal IDOR detected")
+
                         break
+
+        log_info(f"[IDORv3] Total findings: {len(findings)}")
 
         return findings

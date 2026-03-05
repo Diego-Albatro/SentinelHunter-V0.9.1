@@ -191,7 +191,7 @@ class ScanController:
             self._adaptive_active_timeout = 300
         else:
             self._adaptive_passive_timeout = 90
-            self._adaptive_active_timeout = 600
+            self._adaptive_active_timeout = 1800
 
         log_info(
             f"[ScanController] Stage timeouts -> passive:{self._adaptive_passive_timeout}s active:{self._adaptive_active_timeout}s"
@@ -199,7 +199,7 @@ class ScanController:
 
         # -----------------------------------------------------
 
-        crawl_depth = self._resolve_depth()
+        crawl_depth = min(self._resolve_depth(), 2)
 
         scope_controller = ScopeController(
             base_target=self.target,
@@ -217,6 +217,7 @@ class ScanController:
             discovered_urls = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
+                max_urls=100,
                 session=request_engine.session,
                 scope_controller=scope_controller
             )

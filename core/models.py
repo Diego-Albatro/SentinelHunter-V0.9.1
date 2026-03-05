@@ -1,7 +1,7 @@
 import uuid
 import hashlib
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, Optional
 
 
 VALID_SEVERITIES = {"critical", "high", "medium", "low", "info"}
@@ -15,6 +15,10 @@ class Finding:
     url: str
     confidence: float
     risk_score: float
+
+    # NEW (optional PoC support – additive only)
+    payload: Optional[str] = None
+    evidence: Optional[str] = None
 
     id: str = field(init=False)
     fingerprint: str = field(init=False)
@@ -41,4 +45,8 @@ class Finding:
             "url": self.url,
             "confidence": self.confidence,
             "risk_score": self.risk_score,
+
+            # NEW (additive)
+            "payload": self.payload,
+            "evidence": self.evidence,
         }

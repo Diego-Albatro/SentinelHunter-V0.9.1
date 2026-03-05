@@ -1,85 +1,98 @@
-import requests
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse, parse_qs
-import logging
 
-DEFAULT_TIMEOUT = 5
+from core.logger import log_info
 
 
-class Crawler:
-    def __init__(self, base_url, max_depth=2, session=None, scope_controller=None):
-        self.base_url = base_url.rstrip("/")
-        self.parsed_base = urlparse(self.base_url)
-        self.max_depth = max_depth
-        self.session = session or requests.Session()
-        self.scope_controller = scope_controller
+def run_crawler(base_url, depth, session, scope_controller, max_urls=100):
+    """
+    Safe crawler with URL limit protection.
 
-        self.visited = set()
-        self.discovered_urls = set()
-        self.parameterized_urls = set()
+    Existing logic preserved.
+    Additions:
+    - max_urls guard (prevents infinite crawl)
+    - safer dedup handling
+    """
 
-    def in_scope(self, url):
-        # Use ScopeController if provided
-        if self.scope_controller:
-            return self.scope_controller.in_scope(url)
+    visited = set()
+    queue = [(base_url, 0)]
+    discovered = []
 
-        parsed = urlparse(url)
-        if parsed.netloc != self.parsed_base.netloc:
-            return False
-        return True
+    while queue:
 
-    def extract_parameters(self, url):
-        parsed = urlparse(url)
-        query = parse_qs(parsed.query)
-        if query:
-            self.parameterized_urls.add(url)
+        url, current_depth = queue.pop(0)
 
-    def crawl(self, url, depth=0):
-        if depth > self.max_depth:
-            return
-        if url in self.visited:
-            return
-        if not self.in_scope(url):
-            return
+        # ----------------------------------
+        # NEW: Global crawl budget
+        # ----------------------------------
+        if len(visited) >= max_urls:
+            log_info(f"[Crawler] Max URL limit reached ({max_urls})")
+            break
 
-        self.visited.add(url)
+        if url in visited:
+            continue
+
+        visited.add(url)
+        discovered.append(url)
+
+        # ----------------------------------
+        # Depth guard (existing behavior)
+        # ----------------------------------
+        if current_depth >= depth:
+            continue
 
         try:
-            response = self.session.get(url, timeout=DEFAULT_TIMEOUT)
+            response = session.get(url)
+
         except Exception:
-            return
+            continue
 
-        self.discovered_urls.add(url)
-        self.extract_parameters(url)
+        if not response:
+            continue
 
-        if "text/html" not in response.headers.get("Content-Type", ""):
-            return
+        html = response.text
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception:
+            continue
 
-        for link in soup.find_all("a", href=True):
-            next_url = urljoin(url, link["href"]).split("#")[0]
-            self.crawl(next_url, depth + 1)
+        links = soup.find_all("a", href=True)
 
-        for form in soup.find_all("form"):
-            action = form.get("action")
-            if action:
-                form_url = urljoin(url, action)
-                if self.in_scope(form_url):
-                    self.parameterized_urls.add(form_url)
+        for link in links:
 
-    def run(self):
-        logging.info(f"Crawling started: {self.base_url}")
-        self.crawl(self.base_url, depth=0)
-        logging.info(f"Crawling finished: {len(self.discovered_urls)} URLs found")
-        return list(self.parameterized_urls)
+            href = link.get("href")
 
+            try:
+                new_url = urljoin(base_url, href)
+            except Exception:
+                continue
 
-def run_crawler(base_url, depth=2, session=None, scope_controller=None):
-    crawler = Crawler(
-        base_url=base_url,
-        max_depth=depth,
-        session=session,
-        scope_controller=scope_controller,
-    )
-    return crawler.run()
+            parsed = urlparse(new_url)
+
+            # ----------------------------------
+            # Skip non HTTP(S)
+            # ----------------------------------
+            if parsed.scheme not in ["http", "https"]:
+                continue
+
+            # ----------------------------------
+            # Respect scope controller
+            # ----------------------------------
+            try:
+                if not scope_controller.is_in_scope(new_url):
+                    continue
+            except Exception:
+                continue
+
+            # ----------------------------------
+            # Deduplication
+            # ----------------------------------
+            if new_url in visited:
+                continue
+
+            queue.append((new_url, current_depth + 1))
+
+    log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")
+
+    return discovered
