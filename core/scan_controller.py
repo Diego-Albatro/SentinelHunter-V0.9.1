@@ -14,6 +14,7 @@ from core.logger import log_info
 from core.stages.passive_stage import PassiveStage
 from core.stages.active_stage import ActiveStage
 from core.stages.enrichment_stage import EnrichmentStage
+from core.adaptive_profile import AdaptiveScanProfile
 
 
 class ScanController:
@@ -159,6 +160,13 @@ class ScanController:
         )
 
         # -----------------------------------------------------
+        # Initialize Adaptive Scan Profile (ONCE PER SCAN)
+        # -----------------------------------------------------
+
+        if self.profile is None:
+            self.profile = AdaptiveScanProfile(self.mode, self.target)
+
+        # -----------------------------------------------------
         # Second latency measurement
         # -----------------------------------------------------
 
@@ -217,7 +225,7 @@ class ScanController:
             discovered_urls = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
-                max_urls=100,
+                max_urls=120,
                 session=request_engine.session,
                 scope_controller=scope_controller
             )
@@ -226,6 +234,23 @@ class ScanController:
                 discovered_urls = [self.target]
 
         log_info(f"[Crawler] URLs discovered: {len(discovered_urls)}")
+
+        # --------------------------------
+        # MODE BASED URL LIMIT
+        # --------------------------------
+
+        if self.mode == "quick":
+            discovered_urls = discovered_urls[:10]
+
+        elif self.mode == "balanced":
+            discovered_urls = discovered_urls[:30]
+
+        elif self.mode == "deep":
+            discovered_urls = discovered_urls[:80]
+
+        log_info(f"[ScanController] URLs selected for scan: {len(discovered_urls)}")
+
+        # -----------------------------------------------------
 
         stages = self._build_stages()
         engine = StageEngine(stages)

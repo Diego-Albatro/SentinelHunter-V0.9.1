@@ -3,7 +3,7 @@ import sqlite3
 
 class VulnerabilityDatabase:
     def __init__(self, db_name="sentinelhunter.db"):
-        self.conn = sqlite3.connect(db_name)
+        self.conn = sqlite3.connect(db_name, check_same_thread=False)
         self.create_table()
 
     def create_table(self):

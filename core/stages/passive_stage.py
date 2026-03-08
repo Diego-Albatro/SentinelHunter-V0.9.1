@@ -5,7 +5,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
-
+from core.form_parser import FormParser
 
 class PassiveStage:
 
@@ -76,7 +76,7 @@ class PassiveStage:
                 continue
 
             # FIXED argument order
-            contexts = self.detect_xss_context(body, marker)
+            contexts = self.detect_xss_context(marker, body)
 
             if not contexts:
                 continue

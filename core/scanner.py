@@ -1,5 +1,6 @@
 import argparse
 import inspect
+import sys
 
 from core.scan_controller import ScanController
 from core.logger import log_info
@@ -141,6 +142,14 @@ def main():
         args.mode = select_mode()
 
     # -----------------------------
+    # URL VALIDATION (add this)
+    # -----------------------------
+    if not args.url.startswith(("http://", "https://")):
+        print("Invalid URL. Example: https://target.com")
+        return 1
+
+
+    # -----------------------------
     # CORE SCAN
     # -----------------------------
     scan_id, results = run_scan(
@@ -149,7 +158,6 @@ def main():
         mode=args.mode,
         no_crawl=args.no_crawl
     )
-
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
     log_info(f"[DEBUG] Core findings before modules: {len(findings_list)}")

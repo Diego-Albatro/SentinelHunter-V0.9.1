@@ -11,18 +11,20 @@ from core.utils.response_normalizer import normalize_body
 from core.oob.ssrf import SSRFDetector
 from core.oob.rce import RCEDetector
 from core.os_detector import OSDetector
-from core.response_cluster import ResponseCluster, ResponseFingerprint
 from core.sql_evasion import SQLEvasionEngine
 from core.dom_xss import DOMXSSDetector
 from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
-from core.fingerprint import ResponseFingerprint
 from core.adaptive_diff import AdaptiveResponseDiff
-from core.response_cluster import ResponseFingerprint as ClusterFP
 from core.logger import log_info
 from core.param_discovery import ParamDiscovery
-
+from concurrent.futures import as_completed
+from core.response_cluster import ResponseCluster, ResponseFingerprint as ClusterFP
+from core.fingerprint import ResponseFingerprint as BodyFingerprint
+from core.form_parser import FormParser
+from core.js_secret_extractor import JSSecretExtractor
+from core.param_risk_ranker import ParamRiskRanker
 
 # ==========================================================
 # CONSTANTS
@@ -45,18 +47,11 @@ SQL_ERROR_KEYWORDS = [
 
 BOOLEAN_THRESHOLD = 0.15
 TIME_DELAY_THRESHOLD = 3
-def isolate_params(original_params, target_param, payload):
-    """
-    Create a new param set where only target_param is mutated.
-    Prevents cross-parameter contamination in vulnerability testing.
-    """
-    new_params = {}
 
-    for key, value in original_params.items():
-        if key == target_param:
-            new_params[key] = payload
-        else:
-            new_params[key] = value
+def isolate_params(original_params, target_param, payload):
+
+    new_params = dict(original_params)
+    new_params[target_param] = payload
 
     return new_params
 
@@ -100,15 +95,15 @@ class ActiveStage:
         # Ensure attribute always exists
         self.detected_os = None
 
-        # 🔥 Thread-safe finding aggregation
+        # Thread-safe finding aggregation
         self.lock = threading.Lock()
 
-        # 🔥 Optional: precompute worker scaling (used later)
+        # Worker limits per mode
         if self.mode == "quick":
             self.max_workers = 3
         elif self.mode == "balanced":
             self.max_workers = 4
-        else:  # deep
+        else:
             self.max_workers = 6
 
     # ==========================================================
@@ -209,15 +204,58 @@ class ActiveStage:
         # ==========================================
 
         try:
-            discovery = ParamDiscovery(request_engine)
-            discovered_params = discovery.discover(target) or []
 
-            # deep mode: add discovered params but limit noise
-            if self.mode == "deep":
-                MAX_PARAMS = 6
-                filtered = discovered_params[:MAX_PARAMS]
+            # ==========================================
+            # PARAMETER DISCOVERY CACHE (PER DOMAIN)
+            # ==========================================
+
+            domain = parsed.netloc
+
+            if not hasattr(ActiveStage, "_domain_param_cache"):
+                ActiveStage._domain_param_cache = {}
+
+            # Discover params only once per domain
+            if domain not in ActiveStage._domain_param_cache:
+
+                discovery = ParamDiscovery(request_engine)
+                discovered = discovery.discover(target) or []
+
+                ActiveStage._domain_param_cache[domain] = discovered
+
+            discovered_params = ActiveStage._domain_param_cache[domain]
+
+            real_params = set(base_params.keys())
+
+            # ------------------------------------------
+            # PARAMETER SELECTION
+            # ------------------------------------------
+
+            # If the URL already contains parameters
+            if real_params:
+
+                filtered = list(real_params)
+
+                if self.mode == "quick":
+                    filtered = filtered[:3]
+
+                elif self.mode == "balanced":
+                    filtered = filtered[:2]
+
+            # If URL has no parameters
             else:
-                filtered = discovered_params
+
+                if self.mode == "quick":
+                    filtered = discovered_params[:3]
+
+                elif self.mode == "balanced":
+                    filtered = discovered_params[:3]
+
+                else:
+                    filtered = discovered_params[:5]
+
+            # ------------------------------------------
+            # Inject parameters into testing set
+            # ------------------------------------------
 
             for p in filtered:
                 if p not in params:
@@ -227,7 +265,7 @@ class ActiveStage:
                 log_info(f"[Active] Param discovery found: {filtered}")
 
         except Exception as e:
-                log_info(f"[Active] Param discovery failed: {e}")
+            log_info(f"[Active] Param discovery failed: {e}")
 
         # ==========================================
         # NEW: Initialize Request Budget (ADDITIVE)
@@ -246,6 +284,7 @@ class ActiveStage:
         # Baseline request (NOW GUARDED)
         # ==========================================
         baseline_response = safe_get(target)
+
         if baseline_response is None:
             return findings
 
@@ -253,11 +292,342 @@ class ActiveStage:
         baseline_headers = baseline_response.get("headers", {})
         baseline_status = baseline_response.get("status_code")
 
+        # ==========================================
+        # JavaScript Secret Discovery
+        # ==========================================
+
+        try:
+
+            secrets = JSSecretExtractor.extract(baseline_body)
+
+            if secrets:
+
+                log_info(f"[Passive] Secrets discovered: {len(secrets)}")
+
+                for secret in secrets:
+
+                    findings.append(validate_finding(Finding(
+                        vuln_type="exposed_secret",
+                        severity="high",
+                        parameter=secret["type"],
+                        url=target,
+                        confidence=0.9,
+                        risk_score=calculate_risk(
+                            get_base_score("sensitive data exposure"),
+                            0.9
+                        )
+                    )))
+
+        except Exception:
+            pass
+
+        # ================================
+        # PHASE 0 — PATH INJECTION
+        # ================================
+
+        try:
+
+            parsed_path = urlparse(target)
+            base_path = parsed_path.path.rstrip("/")
+
+            if base_path == "":
+                base_path = "/"
+
+            path_payloads = [
+                "'",
+                "%27",
+                "../",
+                "..%2f",
+                "../../etc/passwd",
+                ";curl http://test.loopteck.com",
+            ]
+
+            for payload in path_payloads:
+
+                injected_path = base_path + payload
+
+                injected_url = parsed_path._replace(path=injected_path).geturl()
+
+                resp = safe_get(injected_url)
+                if resp is None:
+                    continue
+
+                body = resp.get("body", "")
+                status = resp.get("status_code", 0)
+
+                if status >= 500 or "root:x:" in body or "syntax" in body.lower():
+
+                    base = get_base_score("high")
+                    conf = 0.8
+                    risk = calculate_risk(base, conf)
+
+                    findings.append(validate_finding(Finding(
+                        vuln_type="path_injection",
+                        severity="high",
+                        parameter="URL_PATH",
+                        url=injected_url,
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+        except Exception:
+            pass
+        
+
+        # ------------------------------------------------
+        # PARAMETER AVAILABILITY GUARD
+        # ------------------------------------------------
+        if not params:
+            log_info("[Active] No parameters available for injection testing")
+            return findings
+
+        # ==========================================
+        # Parameter Risk Ranking
+        # ==========================================
+
+        try:
+
+            params = ParamRiskRanker.rank(params)
+
+            log_info(f"[Active] Parameters ranked (high-risk first): {params}")
+
+        except Exception:
+            pass
+
+        
+        # ==========================================
+        # COOKIE DISCOVERY
+        # ==========================================
+
+        cookies = baseline_response.get("set_cookie", [])
+
+        if cookies:
+            log_info(f"[Active] Cookies discovered: {len(cookies)}")
+
+        # ==========================================
+        # COOKIE INJECTION TESTING
+        # ==========================================
+
+        for raw_cookie in cookies:
+
+            try:
+                cookie_name = raw_cookie.split("=")[0]
+            except Exception:
+                continue
+
+            payload = "XSSCOOKIE"
+
+            request_engine.set_cookie(
+                cookie_name,
+                payload,
+                domain=urlparse(target).hostname
+            )
+
+            response = request_engine.get(target, use_cache=False)
+
+            if not response:
+                continue
+
+            body = response.get("body", "")
+
+            if payload in body:
+
+                findings.append(validate_finding(Finding(
+                    vuln_type="cookie_reflection",
+                    severity="medium",
+                    parameter=cookie_name,
+                    url=target,
+                    confidence=0.85,
+                    risk_score=calculate_risk(
+                        get_base_score("xss"),
+                        0.85
+                    )
+                )))
+       
+        # ==========================================
+        # JSON API DISCOVERY
+        # ==========================================
+
+        content_type = baseline_response.get("headers", {}).get("Content-Type", "").lower()
+
+        json_payload = None
+
+        if "application/json" in content_type:
+
+            try:
+                json_payload = json.loads(baseline_body)
+            except Exception:
+                json_payload = None
+
+        # ==========================================
+        # JSON API INJECTION
+        # ==========================================
+
+        if isinstance(json_payload, dict):
+
+            log_info("[Active] JSON API detected")
+
+            for key in json_payload.keys():
+
+                test_payload = json_payload.copy()
+                test_payload[key] = "'"
+
+                response = request_engine.post(
+                    target,
+                    json=test_payload,
+                    headers={"Content-Type": "application/json"}
+                )
+
+                if not response:
+                    continue
+
+                body = response.get("body", "").lower()
+
+                for keyword in [
+                    "sql syntax",
+                    "mysql_fetch",
+                    "sqlite error",
+                    "syntax error",
+                    "postgresql"
+                ]:
+
+                    if keyword in body:
+
+                        findings.append(validate_finding(Finding(
+                            vuln_type="json_sql_injection",
+                            severity="critical",
+                            parameter=key,
+                            url=target,
+                            confidence=0.9,
+                            risk_score=calculate_risk(
+                                get_base_score("sql injection"),
+                                0.9
+                            )
+                        )))
+
+                        break
+
+        # ==========================================
+        # FORM DISCOVERY
+        # ==========================================
+
+        forms = FormParser.extract_forms(baseline_body, target)
+
+        if forms:
+            log_info(f"[Active] Forms discovered: {len(forms)}")
+
+        # ==========================================
+        # POST FORM TESTING
+        # ==========================================
+
+        for form in forms:
+
+            if form["method"] != "post":
+                continue
+
+            action = form["action"]
+            form_params = form["params"]
+
+            if not form_params:
+                continue
+
+            log_info(f"[Active] Testing POST form: {action}")
+
+            base_data = {p: "1" for p in form_params}
+
+            for param in form_params:
+
+                test_data = base_data.copy()
+                test_data[param] = "'"
+
+                response = request_engine.post(action, data=test_data)
+
+                if not response:
+                    continue
+
+                body = response.get("body", "").lower()
+
+                for err in [
+                    "sql syntax",
+                    "mysql_fetch",
+                    "sqlite error",
+                    "syntax error",
+                    "postgresql"
+                ]:
+
+                    if err in body:
+
+                        findings.append(validate_finding(Finding(
+                            vuln_type="sql_injection_post",
+                            severity="critical",
+                            parameter=param,
+                            url=action,
+                            confidence=0.9,
+                            risk_score=calculate_risk(
+                                get_base_score("sql injection"),
+                                0.9
+                            )
+                        )))
+
+                        break
+        # ==========================================
+        # HEADER FUZZING
+        # ==========================================
+        
+        original_headers = dict(request_engine.session.headers)
+
+        header_payloads = {
+            "X-Forwarded-Host": "evil.com",
+            "X-Original-URL": "/admin",
+            "X-Rewrite-URL": "/admin",
+            "X-Host": "evil.com",
+            "X-Forwarded-For": "127.0.0.1"
+        }
+        
+        for header, payload in header_payloads.items():
+
+            try:
+
+                request_engine.update_headers({
+                    header: payload
+                })
+
+                response = safe_get(target)
+
+                if response is None:
+                    continue
+
+                body = response.get("body", "")
+                status = response.get("status_code", 0)
+
+                if status != baseline_status or len(body) != len(baseline_body):
+
+                    base = get_base_score("medium")
+                    conf = 0.7
+                    risk = calculate_risk(base, conf)
+
+                    finding = validate_finding(Finding(
+                        vuln_type="header_injection_behavior_change",
+                        severity="medium",
+                        parameter=header,
+                        url=target,
+                        confidence=conf,
+                        risk_score=risk
+                    ))
+
+                    if finding and finding.fingerprint not in seen_fingerprints:
+                        seen_fingerprints.add(finding.fingerprint)
+                        findings.append(finding)
+
+            except Exception:
+                pass
+
+        request_engine.session.headers.update(original_headers)
+
         # ----------------------------------------------------------
         # Adaptive response-speed profiling (additive, safe)
         # ----------------------------------------------------------
-        adaptive = AdaptiveScanProfile(request_engine, target)
-
+        adaptive = profile or AdaptiveScanProfile(target, self.mode)
         # ==========================================
         # SSRF & RCE Professional Modules
         # ==========================================
@@ -282,7 +652,7 @@ class ActiveStage:
             except Exception:
                 self.detected_os = "unknown"
 
-        fingerprint = ResponseFingerprint(baseline_body)
+        # fingerprint = BodyFingerprint(baseline_body)
 
         # ==========================================================
         # JWT DETECTION
@@ -317,7 +687,7 @@ class ActiveStage:
                                 risk_score=risk
                             ))
 
-                            if finding.fingerprint not in seen_fingerprints:
+                            if finding is not None and finding.fingerprint not in seen_fingerprints:
                                 seen_fingerprints.add(finding.fingerprint)
                                 findings.append(finding)
 
@@ -337,9 +707,9 @@ class ActiveStage:
                         # ==============================
                         test_response = safe_get(target)
                         if test_response is None:
-                            return findings
+                            pass
 
-                        if test_response.get("status_code") == baseline_status:
+                        if test_response and test_response.get("status_code") == baseline_status:
 
                             base = get_base_score("high")
                             conf = 0.95
@@ -354,15 +724,12 @@ class ActiveStage:
                                 risk_score=risk
                             ))
 
-                            if finding.fingerprint not in seen_fingerprints:
+                            if finding is not None and finding.fingerprint not in seen_fingerprints:
                                 seen_fingerprints.add(finding.fingerprint)
                                 findings.append(finding)
 
                     except Exception:
                         pass
-
-        if not params:
-            return findings
 
         # ==========================================================
         # PARAMETER TESTING
@@ -386,8 +753,9 @@ class ActiveStage:
                     max_depth = 5
                 else:
                     max_depth = 8
-                    
+
                 target_files = ["etc/passwd", "windows/win.ini"]
+                found_traversal = False
 
                 for depth in range(1, max_depth + 1):
 
@@ -404,7 +772,7 @@ class ActiveStage:
 
                         for payload in payloads:
 
-                            test_params = isolate_params(base_params, param, payload)
+                            test_params = build_params(base_params, param, payload)
 
                             test_url = urlunparse(parsed._replace(
                                 query=urlencode(test_params, doseq=True)
@@ -415,7 +783,7 @@ class ActiveStage:
                             # ==============================
                             response = safe_get(test_url)
                             if response is None:
-                                return
+                                continue
 
                             body = response.get("body", "")
 
@@ -433,7 +801,15 @@ class ActiveStage:
                                     confidence=conf,
                                     risk_score=risk
                                 )))
+                                found_traversal = True
                                 break
+
+                        if found_traversal:
+                            break
+
+                    if found_traversal:
+                        break
+
             log_info("[Active] Running SQL injection tests")
 
             # ======================================================
@@ -518,12 +894,13 @@ class ActiveStage:
             if resp_false is None:
                 return
 
-            body_true = resp_true.get("body", "")
-            body_false = resp_false.get("body", "")
+            body_true = normalize_body(resp_true.get("body", ""))
+            body_false = normalize_body(resp_false.get("body", ""))
+            normalized_baseline_body = normalize_body(baseline_body)
 
             diff_engine = AdaptiveResponseDiff(
                 baseline_status,
-                baseline_body
+                normalized_baseline_body
             )
 
             true_diff = diff_engine.compare(
@@ -565,31 +942,35 @@ class ActiveStage:
                     risk_score=risk
                 )))
 
-            # ================================
-            # PHASE E — BOOLEAN CLUSTER REINFORCEMENT
-            # ================================
-            try:
+                # ================================
+                # PHASE E — BOOLEAN CLUSTER REINFORCEMENT
+                # ================================
+                try:
 
-                base_fp = ClusterFP(baseline_status, baseline_body)
-                true_fp = ClusterFP(resp_true.get("status_code"), body_true)
-                false_fp = ClusterFP(resp_false.get("status_code"), body_false)
+                    base_fp = ClusterFP(baseline_status, normalized_baseline_body)
+                    true_fp = ClusterFP(resp_true.get("status_code"), body_true)
+                    false_fp = ClusterFP(resp_false.get("status_code"), body_false)
 
-                if adaptive.allow_boolean_cluster() and \
-                    ResponseCluster.is_significantly_different(true_fp, false_fp):
-                    base = get_base_score("sql injection")
-                    conf = 0.85
-                    risk = calculate_risk(base, conf)
+                    if (
+                        adaptive.allow_boolean_cluster()
+                        and not ResponseCluster.is_significantly_different(base_fp, true_fp)
+                        and ResponseCluster.is_significantly_different(base_fp, false_fp)
+                        and ResponseCluster.is_significantly_different(true_fp, false_fp)
+                    ):
+                        base = get_base_score("sql injection")
+                        conf = 0.85
+                        risk = calculate_risk(base, conf)
 
-                    local_findings.append(validate_finding(Finding(
-                        vuln_type="sql_injection_boolean_clustered",
-                        severity="critical",
-                        parameter=param,
-                        url=true_url,
-                        confidence=conf,
-                        risk_score=risk
-                    )))
-            except Exception:
-                pass
+                        local_findings.append(validate_finding(Finding(
+                            vuln_type="sql_injection_boolean_clustered",
+                            severity="critical",
+                            parameter=param,
+                            url=true_url,
+                            confidence=conf,
+                            risk_score=risk
+                        )))
+                except Exception:
+                    pass
 
             # ======================================================
             # SQL TIME-BASED (HARDENED WITH JITTER CONTROL)
@@ -605,20 +986,23 @@ class ActiveStage:
 
                     for _ in range(attempts):
 
+                        if not budget.allow():
+                            return times
+
                         start = time.perf_counter()
-                        response = safe_get(url)
+
+                        response = request_engine.get(url, use_cache=False)
+
                         end = time.perf_counter()
 
                         if response is None:
-                            return times
+                            continue
 
                         duration = end - start
 
                         log_info(f"[Timing] {duration:.3f}s")
 
-                        # store valid timings
-                        if duration > 0:
-                            times.append(duration)
+                        times.append(duration)
 
                     return times
 
@@ -715,15 +1099,16 @@ class ActiveStage:
 
             probe_body = probe_response.get("body", "")
 
+            test_body = None
+            test_url = None
+
             if unique_marker in probe_body:
 
                 context, escaped = self.detect_xss_context(probe_body, unique_marker)
 
-                # 🔹 Reject fully escaped reflections
                 if escaped:
-                    return
+                    pass
 
-                # 🔹 Stronger execution-style payload
                 xss_payload = f'"><script>{unique_marker}</script>'
 
                 test_params = build_params(base_params, param, xss_payload)
@@ -732,32 +1117,25 @@ class ActiveStage:
                     query=urlencode(test_params, doseq=True)
                 ))
 
-                # ==============================
-                # UPDATED: Guarded test request
-                # ==============================
                 test_response = safe_get(test_url)
                 if test_response is None:
-                    return
+                    pass
 
                 test_body = test_response.get("body", "")
 
                 if unique_marker in test_body:
 
-                    # 🔹 Reflection integrity check (count consistency)
                     if test_body.count(unique_marker) != probe_body.count(unique_marker):
                         return
 
                     lower_test_body = test_body.lower()
 
-                    # 🔹 Reject HTML-escaped script tags
                     if "&lt;script&gt;" in lower_test_body:
                         return
 
-                    # 🔹 Reject if entirely inside comment
                     if "<!--" in lower_test_body and unique_marker in lower_test_body:
                         return
 
-                    # 🔹 Context-weighted confidence (original logic preserved)
                     if context == "script":
                         conf = 0.99
                     elif context == "attribute":
@@ -781,27 +1159,34 @@ class ActiveStage:
                         risk_score=risk
                     )))
 
-            # ================================
-            # PHASE E — DOM-BASED XSS
-            # ================================
-            try:
-                dom_result = DOMXSSDetector.scan(test_body, unique_marker)
+                    # ================================
+                    # PHASE E — DOM-BASED XSS
+                    # ================================
+                    try:
+                        if test_body:
 
-                if dom_result.vulnerable:
-                    base = get_base_score("high")
-                    conf = 0.8
-                    risk = calculate_risk(base, conf)
+                            dom_detector = DOMXSSDetector()
+                            signals = dom_detector.scan(test_body)
 
-                    local_findings.append(validate_finding(Finding(
-                        vuln_type="xss_dom_based",
-                        severity="high",
-                        parameter=param,
-                        url=test_url,
-                        confidence=conf,
-                        risk_score=risk
-                    )))
-            except Exception:
-                pass
+                            if signals:
+
+                                signal = signals[0]
+
+                                base = get_base_score("high")
+                                conf = round(signal.confidence, 2)
+                                risk = calculate_risk(base, conf)
+
+                                local_findings.append(validate_finding(Finding(
+                                    vuln_type="xss_dom_based",
+                                    severity="high",
+                                    parameter=param,
+                                    url=test_url,
+                                    confidence=conf,
+                                    risk_score=risk,
+                                    evidence=signal.snippet
+                                )))
+                    except Exception:
+                        pass
 
             log_info("[Active] Running SSTI tests")
 
@@ -832,7 +1217,12 @@ class ActiveStage:
                     if response is None:
                         continue
 
-                    if expected in response.get("body", ""):
+                    body = response.get("body", "")
+
+                    if (
+                        expected in body
+                        and expected not in baseline_body
+                    ):
 
                         base = get_base_score("high")
                         conf = 0.98
@@ -895,9 +1285,8 @@ class ActiveStage:
 
             with self.lock:
                 for f in local_findings:
-
-                    # 🔒 Skip rejected findings from validator
                     if f is None:
+                        log_info(f"[Validator] Rejected finding for parameter: {param}")
                         continue
 
                     if f.fingerprint not in seen_fingerprints:
@@ -905,19 +1294,86 @@ class ActiveStage:
                         findings.append(f)
 
         # ======================================================
-        # Proper concurrent execution (RESTORE THIS)
+        # Proper concurrent execution
         # ======================================================
 
         param_list = list(params.keys())
 
+        if not param_list:
+            return findings
+
         if self.mode == "quick":
-            worker_count = 3
+            worker_count = min(3, len(param_list))
         elif self.mode == "balanced":
             worker_count = min(4, len(param_list))
-        else:  # deep
+        else:
             worker_count = min(self.max_workers, len(param_list))
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            list(executor.map(process_param, param_list))
+
+            futures  = []
+
+            for param in param_list:
+                futures.append(executor.submit(process_param, param))
+
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    log_info(f"[Active] Worker error: {e}")
+        
+        # ==========================================
+        # FORM POST SCANNING
+        # ==========================================
+
+        for form in forms:
+
+            if form["method"] != "post":
+                continue
+
+            for param in form["params"]:
+
+                payload = "'"
+
+                data = {}
+
+                for p in form["params"]:
+                    data[p] = "1"
+
+                data[param] = payload
+
+                try:
+
+                    response = request_engine.post(
+                        form["action"],
+                        data=data
+                    )
+
+                    if response is None:
+                        continue
+
+                    body = response.get("body", "").lower()
+
+                    for keyword in SQL_ERROR_KEYWORDS:
+
+                        if keyword in body:
+
+                            base = get_base_score("sql injection")
+                            conf = 0.9
+                            risk = calculate_risk(base, conf)
+
+                            findings.append(validate_finding(Finding(
+                                vuln_type="sql_injection_post",
+                                severity="critical",
+                                parameter=param,
+                                url=form["action"],
+                                confidence=conf,
+                                risk_score=risk
+                            )))
+
+                            break
+
+                except Exception:
+                    pass
 
         return findings

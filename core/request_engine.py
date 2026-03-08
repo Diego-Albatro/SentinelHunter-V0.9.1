@@ -3,7 +3,6 @@ import threading
 import requests
 import urllib3
 
-# Optional: silence SSL warnings if verify_ssl=False
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -45,8 +44,6 @@ class RequestEngine:
         self.verify_ssl = verify_ssl
         self.requests_per_second = requests_per_second
         self.rate_limiter = RateLimiter(requests_per_second)
-
-        # 🔥 NEW: Global in-memory response cache
         self._response_cache = {}
 
         self.session.headers.update({
@@ -54,7 +51,7 @@ class RequestEngine:
             "Accept": "*/*"
         })
 
-    def send(
+    def _build_cache_key(
         self,
         method,
         url,
@@ -64,24 +61,49 @@ class RequestEngine:
         headers=None,
         allow_redirects=True
     ):
+        session_header_state = tuple(sorted((str(k), str(v)) for k, v in self.session.headers.items()))
+        cookie_state = tuple(sorted(
+            (str(c.name), str(c.value), str(c.domain))
+            for c in self.session.cookies
+        ))
 
-        # 🔥 NEW: Cache key generation (safe + deterministic)
-        cache_key = (
+        return (
             method.upper(),
             url,
             str(params),
             str(data),
             str(json),
             str(headers),
-            allow_redirects
+            allow_redirects,
+            session_header_state,
+            cookie_state,
         )
 
-        # 🔥 NEW: Return cached response if exists
-        if cache_key in self._response_cache:
+    def send(
+        self,
+        method,
+        url,
+        params=None,
+        data=None,
+        json=None,
+        headers=None,
+        allow_redirects=True,
+        use_cache=True
+    ):
+        cache_key = self._build_cache_key(
+            method=method,
+            url=url,
+            params=params,
+            data=data,
+            json=json,
+            headers=headers,
+            allow_redirects=allow_redirects
+        )
+
+        if use_cache and cache_key in self._response_cache:
             return self._response_cache[cache_key]
 
         self.rate_limiter.wait()
-
         attempt = 0
 
         while attempt <= self.retries:
@@ -103,7 +125,6 @@ class RequestEngine:
 
                 elapsed = round(time.time() - start_time, 3)
 
-                # Preserve multi Set-Cookie headers reliably
                 set_cookie_list = []
                 try:
                     raw_obj = getattr(response, "raw", None)
@@ -125,8 +146,8 @@ class RequestEngine:
                     "url": response.url
                 }
 
-                # 🔥 NEW: Store in cache
-                self._response_cache[cache_key] = result
+                if use_cache:
+                    self._response_cache[cache_key] = result
 
                 return result
 
@@ -144,16 +165,24 @@ class RequestEngine:
                         "url": url
                     }
 
-                    # 🔥 NEW: Cache failed result too (prevents retry storms)
-                    self._response_cache[cache_key] = result
+                    if use_cache:
+                        self._response_cache[cache_key] = result
 
                     return result
+
+    # ---------------------------------------------------------
+    # Convenience HTTP methods
+    # ---------------------------------------------------------
 
     def get(self, url, **kwargs):
         return self.send("GET", url, **kwargs)
 
     def post(self, url, **kwargs):
         return self.send("POST", url, **kwargs)
+
+    # ---------------------------------------------------------
+    # Cookie / proxy helpers
+    # ---------------------------------------------------------
 
     def set_cookie(self, name, value, domain):
         self.session.cookies.set(name, value, domain=domain)
@@ -170,6 +199,10 @@ class RequestEngine:
     def update_headers(self, headers: dict):
         self.session.headers.update(headers)
 
+    # ---------------------------------------------------------
+    # Engine cloning
+    # ---------------------------------------------------------
+
     def clone(self):
         new_engine = RequestEngine(
             timeout=self.timeout,
@@ -178,7 +211,6 @@ class RequestEngine:
             verify_ssl=self.verify_ssl
         )
 
-        # Copy cookies
         for cookie in self.session.cookies:
             new_engine.session.cookies.set(
                 cookie.name,
@@ -186,4 +218,5 @@ class RequestEngine:
                 domain=cookie.domain
             )
 
+        new_engine.session.headers.update(dict(self.session.headers))
         return new_engine
