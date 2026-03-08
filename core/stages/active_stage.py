@@ -25,6 +25,7 @@ from core.fingerprint import ResponseFingerprint as BodyFingerprint
 from core.form_parser import FormParser
 from core.js_secret_extractor import JSSecretExtractor
 from core.param_risk_ranker import ParamRiskRanker
+from core.idor_detector import IDORDetector
 
 # ==========================================================
 # CONSTANTS
@@ -278,7 +279,12 @@ class ActiveStage:
         def safe_get(url):
             if not budget.allow():
                 return None
-            return request_engine.get(url)
+
+            response = request_engine.get(url)
+
+            time.sleep(0.02)
+
+            return response
 
         # ==========================================
         # Baseline request (NOW GUARDED)
@@ -330,7 +336,7 @@ class ActiveStage:
             parsed_path = urlparse(target)
             base_path = parsed_path.path.rstrip("/")
 
-            if base_path == "":
+            if not base_path:
                 base_path = "/"
 
             path_payloads = [
@@ -621,7 +627,8 @@ class ActiveStage:
 
             except Exception:
                 pass
-
+            
+        request_engine.session.headers.clear()
         request_engine.session.headers.update(original_headers)
 
         # ----------------------------------------------------------
@@ -811,7 +818,7 @@ class ActiveStage:
                         break
 
             log_info("[Active] Running SQL injection tests")
-
+            
             # ======================================================
             # SQL ERROR-BASED (B2 HARDENED - DIFFERENTIAL VALIDATION)
             # ======================================================
@@ -1076,6 +1083,38 @@ class ActiveStage:
                         risk_score=risk
                     )))
 
+            # ======================================================
+            # IDOR DETECTION
+            # ======================================================
+
+            try:
+
+                idor_result = IDORDetector.test(
+                    target,
+                    parsed,
+                    dict(base_params),
+                    param,
+                    request_engine
+                )
+
+                if idor_result:
+
+                    base = get_base_score("medium")
+                    conf = 0.7
+                    risk = calculate_risk(base, conf)
+
+                    local_findings.append(validate_finding(Finding(
+                        vuln_type="idor",
+                        severity="medium",
+                        parameter=param,
+                        url=idor_result["url"],
+                        confidence=conf,
+                        risk_score=risk
+                    )))
+
+            except Exception:
+                pass
+
             log_info("[Active] Running XSS tests")
 
             # ======================================================
@@ -1326,12 +1365,12 @@ class ActiveStage:
         # FORM POST SCANNING
         # ==========================================
 
-        for form in forms:
+        #for form in forms:
 
-            if form["method"] != "post":
+            #if form["method"] != "post":
                 continue
 
-            for param in form["params"]:
+            #for param in form["params"]:
 
                 payload = "'"
 
