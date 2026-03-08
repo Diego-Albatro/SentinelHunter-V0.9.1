@@ -6,58 +6,35 @@ class ParamRiskRanker:
         "user_id",
         "account",
         "account_id",
-        "redirect",
-        "url",
-        "callback",
-        "next",
-        "file",
-        "path",
-        "dest",
-        "destination",
-        "data",
+        "uid",
         "token",
-        "auth",
-        "api_key",
-        "key",
-        "cmd",
-        "exec",
-        "query",
-        "search",
-        "debug"
-    }
-
-    MEDIUM_RISK = {
-        "page",
-        "category",
-        "type",
-        "view",
-        "item",
-        "product",
-        "order"
+        "auth"
     }
 
     @classmethod
-    def rank(cls, params):
+    def rank(cls, params_dict):
 
-        if not params:
-            return []
+        if not isinstance(params_dict, dict):
+            return params_dict
+
+        params = list(params_dict.keys())
 
         high = []
-        medium = []
-        low = []
+        normal = []
 
         for p in params:
 
-            name = p.lower()
-
-            if name in cls.HIGH_RISK:
+            if p.lower() in cls.HIGH_RISK:
                 high.append(p)
-
-            elif name in cls.MEDIUM_RISK:
-                medium.append(p)
-
             else:
-                low.append(p)
+                normal.append(p)
 
-        # High risk first
-        return high + medium + low
+        ranked = high + normal
+
+        # rebuild dictionary preserving values
+        new_params = {}
+
+        for p in ranked:
+            new_params[p] = params_dict[p]
+
+        return new_params

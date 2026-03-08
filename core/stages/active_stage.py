@@ -389,7 +389,7 @@ class ActiveStage:
 
             params = ParamRiskRanker.rank(params)
 
-            log_info(f"[Active] Parameters ranked (high-risk first): {params}")
+            log_info(f"[Active] Parameters ranked (high-risk first): {list(params.keys())}")
 
         except Exception:
             pass
