@@ -43,6 +43,10 @@ class ParamDiscovery:
 
         for param in params:
 
+            # Stop early once enough params found
+            if len(discovered) >= 6:
+                break
+
             try:
 
                 marker = f"PDISC_{param}_12345"

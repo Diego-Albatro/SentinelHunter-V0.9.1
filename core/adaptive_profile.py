@@ -9,13 +9,30 @@ class AdaptiveScanProfile:
         self.request_engine = request_engine
         self.target = target
 
+        self._initialized = False
+
         self.avg_latency = 0
         self.tier = "normal"
 
+        # Ensure profiling runs only once
+        self._initialize_profile()
+
+    # ---------------------------------------------------------
+    # Initialization guard
+    # ---------------------------------------------------------
+
+    def _initialize_profile(self):
+
+        if self._initialized:
+            return
+
+        self._initialized = True
+
         self._measure_latency()
         self._classify()
+
         print("Adaptive profiling triggered")
-        
+
     # ---------------------------------------------------------
     # Baseline latency measurement (safe, minimal impact)
     # ---------------------------------------------------------

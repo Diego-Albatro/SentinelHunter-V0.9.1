@@ -2,6 +2,7 @@ import uuid
 import threading
 from datetime import datetime, timezone
 import time
+from urllib.parse import urljoin
 
 from core.cancel import CancellationToken
 from core.stage_engine import Stage, StageEngine
@@ -15,7 +16,7 @@ from core.stages.passive_stage import PassiveStage
 from core.stages.active_stage import ActiveStage
 from core.stages.enrichment_stage import EnrichmentStage
 from core.adaptive_profile import AdaptiveScanProfile
-
+from core.finding_normalizer import normalize_finding
 
 class ScanController:
 
@@ -235,6 +236,35 @@ class ScanController:
 
         log_info(f"[Crawler] URLs discovered: {len(discovered_urls)}")
 
+        # =====================================================
+        # JS ENDPOINT EXPANSION (SAFE ADDITIVE UPGRADE)
+        # =====================================================
+
+        try:
+
+            if hasattr(PassiveStage, "_endpoint_cache"):
+
+                endpoint_urls = []
+
+                for ep in PassiveStage._endpoint_cache:
+
+                    try:
+                        full_url = urljoin(self.target, ep)
+                        endpoint_urls.append(full_url)
+                    except Exception:
+                        pass
+
+                if endpoint_urls:
+
+                    log_info(f"[ScanController] JS endpoints added: {len(endpoint_urls)}")
+
+                    discovered_urls.extend(endpoint_urls)
+
+        except Exception:
+            pass
+
+        # =====================================================
+
         # --------------------------------
         # MODE BASED URL LIMIT
         # --------------------------------
@@ -358,7 +388,16 @@ class ScanController:
 
         for f in findings:
 
-            key = getattr(f, "fingerprint", (f.vuln_type, f.parameter, f.url))
+            f = normalize_finding(f)
+
+            if f is None:
+                continue
+
+            key = getattr(
+                f,
+                "fingerprint",
+                (f.vuln_type, f.parameter, f.url)
+            )
 
             if key not in seen:
                 seen.add(key)
@@ -371,17 +410,31 @@ class ScanController:
 
         for f in deduplicated:
 
-            formatted.append({
+            if isinstance(f, dict):
 
-                "type": f.vuln_type,
-                "severity": f.severity,
-                "parameter": f.parameter,
-                "url": f.url,
-                "confidence": f.confidence,
-                "risk_score": f.risk_score,
-                "scan_id": self.scan_id,
-                "timestamp": self.timestamp
-            })
+                formatted.append({
+                    "type": f.get("type"),
+                    "severity": f.get("severity", "info"),
+                    "parameter": f.get("parameter"),
+                    "url": f.get("url"),
+                    "confidence": f.get("confidence", 0.5),
+                    "risk_score": f.get("risk_score", 0),
+                    "scan_id": self.scan_id,
+                    "timestamp": self.timestamp
+                })
+
+            else:
+
+                formatted.append({
+                    "type": f.vuln_type,
+                    "severity": f.severity,
+                    "parameter": f.parameter,
+                    "url": f.url,
+                    "confidence": f.confidence,
+                    "risk_score": f.risk_score,
+                    "scan_id": self.scan_id,
+                    "timestamp": self.timestamp
+                })
 
         store.close()
 

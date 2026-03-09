@@ -282,6 +282,7 @@ class ActiveStage:
 
             response = request_engine.get(url)
 
+            # small delay to prevent thread bursts
             time.sleep(0.02)
 
             return response
@@ -634,7 +635,7 @@ class ActiveStage:
         # ----------------------------------------------------------
         # Adaptive response-speed profiling (additive, safe)
         # ----------------------------------------------------------
-        adaptive = profile or AdaptiveScanProfile(target, self.mode)
+        adaptive = profile
         # ==========================================
         # SSRF & RCE Professional Modules
         # ==========================================

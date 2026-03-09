@@ -27,6 +27,8 @@ reports/
 
 # Database
 *.db
+*.sqlite
+
 
 # Virtual env
 venv/
@@ -35,3 +37,11 @@ venv/
 # Runtime folders
 logs/
 reports/
+
+# Scanner runtime files
+results/
+cache/
+
+# OS
+.DS_Store
+Thumbs.db

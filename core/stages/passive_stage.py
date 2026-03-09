@@ -6,6 +6,9 @@ from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
 from core.form_parser import FormParser
+from core.js_endpoint_extractor import JSEndpointExtractor
+from core.logger import log_info
+
 
 class PassiveStage:
 
@@ -33,7 +36,7 @@ class PassiveStage:
 
         return contexts
 
-    
+
     # ---------------------------------------------------------
     # Execute
     # ---------------------------------------------------------
@@ -66,11 +69,52 @@ class PassiveStage:
                 response = request_engine.get(test_url)
 
                 print("← Response received")
-                
+
             except Exception:
                 continue
 
             body = response.get("body", "")
+
+            # =====================================================
+            # JS ENDPOINT DISCOVERY (ADDITIVE - SAFE)
+            # =====================================================
+            try:
+
+                endpoints = JSEndpointExtractor.extract(body)
+
+                if endpoints:
+
+                    log_info(f"[Passive] JS endpoints discovered: {len(endpoints)}")
+
+                    if not hasattr(PassiveStage, "_endpoint_cache"):
+                        PassiveStage._endpoint_cache = set()
+
+                    for ep in endpoints:
+                        PassiveStage._endpoint_cache.add(ep)
+
+            except Exception:
+                pass
+            # =====================================================
+
+
+            forms = []
+
+            try:
+
+                forms = FormParser.extract_forms(body, target)
+
+                for form in forms:
+
+                    findings.append({
+                        "type": "form_discovered",
+                        "url": form["action"],
+                        "method": form["method"],
+                        "params": form["params"]
+                    })
+
+            except Exception:
+                pass
+
 
             if marker not in body:
                 continue
