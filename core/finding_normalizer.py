@@ -31,5 +31,7 @@ def normalize_finding(obj):
         parameter=obj.get("parameter"),
         url=obj.get("url"),
         confidence=obj.get("confidence", 0.5),
-        risk_score=obj.get("risk_score", 0)
+        risk_score=obj.get("risk_score", 0),
+        payload=obj.get("payload"),
+        evidence=obj.get("evidence")
     )

@@ -5,12 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sentinelhunter"
 version = "0.9.0"
-description = "Enterprise Web Security Scanner"
+description = "Terminal-first web security scanner with an interactive launcher and validated core scan pipeline"
 readme = "README.md"
 requires-python = ">=3.9"
-
-authors = [
-    {name = "Your Name"}
+keywords = ["security", "scanner", "cli", "web"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
 ]
 
 dependencies = [
@@ -20,10 +26,10 @@ dependencies = [
 ]
 
 [project.scripts]
-sentinelhunter = "core.scanner:main"
+sentinelhunter = "sentinelhunter.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*"]
+include = ["core*", "sentinelhunter*"]
 exclude = [
     "logs*",
     "reports*",

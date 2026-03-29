@@ -8,6 +8,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
+from core.logger import log_info
 
 
 class SSRFDetector:
@@ -15,6 +16,7 @@ class SSRFDetector:
     def __init__(self, request_engine, aggressive=False):
         self.request_engine = request_engine
         self.aggressive = aggressive  # NEW (safe default)
+        self.internal_service_signals = []
 
 
     # ==========================================================
@@ -171,12 +173,14 @@ class SSRFDetector:
     # DETECT (WORKING LOGIC PRESERVED + OPTIONAL AGGRESSIVE)
     # ==========================================================
 
-    def detect(self, url):
+    def detect(self, url, candidate_params=None):
 
         findings = []
+        self.internal_service_signals = []
 
         parsed = urlparse(url)
         params = parse_qs(parsed.query)
+        candidate_params = set(candidate_params or [])
 
         if not params:
             return findings
@@ -216,6 +220,9 @@ class SSRFDetector:
 
         for param in params:
 
+            if candidate_params and param not in candidate_params:
+                continue
+
             original_value = params[param][0]
 
             if original_value.isdigit():
@@ -242,26 +249,19 @@ class SSRFDetector:
                 status = response.get("status_code")
                 hostname = urlparse(payload).hostname
 
+                internal_redirect_hint = False
+
                 # Redirect internal hint
                 if status in [301, 302, 307, 308]:
                     if self._redirect_points_internal(response):
-                        base = get_base_score("high")
-                        conf = 0.70
-                        risk = calculate_risk(base, conf)
-
-                        findings.append(validate_finding(Finding(
-                            vuln_type="ssrf_redirect_chain_hint",
-                            severity="high",
-                            parameter=param,
-                            url=injected,
-                            confidence=conf,
-                            risk_score=risk
-                        )))
+                        internal_redirect_hint = True
+                        log_info(f"[SSRF] Internal redirect hint observed: param={param}")
 
                 # DNS rebinding detection
                 if hostname and self._is_internal_ip(hostname):
                     if (
                         status in [200, 301, 302, 401, 403]
+                        and not internal_redirect_hint
                         and self._significant_difference(baseline, response)
                     ):
                         base = get_base_score("high")
@@ -274,7 +274,9 @@ class SSRFDetector:
                             parameter=param,
                             url=injected,
                             confidence=conf,
-                            risk_score=risk
+                            risk_score=risk,
+                            payload=payload,
+                            evidence=f"status={status} internal fetch behavior changed"
                         )))
                         break
 
@@ -290,18 +292,15 @@ class SSRFDetector:
                     )
 
                     if profile_score >= 0.6:
-                        base = get_base_score("high")
-                        conf = round(0.70 + (profile_score * 0.25), 2)
-                        risk = calculate_risk(base, conf)
+                        evidence = f"profile_score={profile_score:.2f} elapsed={elapsed:.2f}s"
+                        log_info(f"[SSRF] Internal service signal observed: param={param} {evidence}")
 
-                        findings.append(validate_finding(Finding(
-                            vuln_type="ssrf_internal_service_exposure",
-                            severity="high",
-                            parameter=param,
-                            url=injected,
-                            confidence=conf,
-                            risk_score=risk
-                        )))
+                        self.internal_service_signals.append({
+                            "parameter": param,
+                            "url": injected,
+                            "payload": payload,
+                            "evidence": evidence
+                        })
 
             # ==================================================
             # PROTOCOL CONFUSION (UNCHANGED)
@@ -320,6 +319,7 @@ class SSRFDetector:
                 body = response.get("body", "").lower()
 
                 if "root:x:" in body or "[extensions]" in body:
+                    indicator = "root:x:" if "root:x:" in body else "[extensions]"
                     base = get_base_score("critical")
                     conf = 0.95
                     risk = calculate_risk(base, conf)
@@ -330,7 +330,9 @@ class SSRFDetector:
                         parameter=param,
                         url=injected,
                         confidence=conf,
-                        risk_score=risk
+                        risk_score=risk,
+                        payload=payload,
+                        evidence=f"file disclosure indicator: {indicator}"
                     )))
                     break
 

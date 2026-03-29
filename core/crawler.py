@@ -12,6 +12,13 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
     visited = set()
     queue = [(base_url, 0)]
     discovered = []
+    html_pages = 0
+    fetch_failures = 0
+    non_html_responses = 0
+    html_link_candidates = 0
+    js_url_candidates = 0
+    js_endpoint_candidates = 0
+    script_file_candidates = 0
 
     while queue:
 
@@ -30,7 +37,9 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
             continue
 
         visited.add(url)
-        discovered.append(url)
+
+        if url not in discovered:
+            discovered.append(url)
 
         if current_depth >= depth:
             continue
@@ -41,28 +50,31 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
         try:
             response = session.get(url)
         except Exception:
+            fetch_failures += 1
             continue
 
         if not response:
+            fetch_failures += 1
             continue
 
         # ----------------------------------
         # Normalize response structure
         # ----------------------------------
         try:
-
             if hasattr(response, "headers"):
                 content_type = response.headers.get("Content-Type", "")
                 html = response.text
             else:
                 content_type = response.get("headers", {}).get("Content-Type", "")
                 html = response.get("body", "")
-
         except Exception:
             continue
 
         if "html" not in content_type.lower():
+            non_html_responses += 1
             continue
+
+        html_pages += 1
 
         # ----------------------------------
         # Parse HTML
@@ -87,7 +99,6 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             new_url, _ = urldefrag(new_url)
-
             parsed = urlparse(new_url)
 
             if parsed.scheme not in ["http", "https"]:
@@ -103,10 +114,11 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             if not any(q[0] == new_url for q in queue):
+                html_link_candidates += 1
                 queue.append((new_url, current_depth + 1))
 
         # ----------------------------------
-        # JavaScript endpoint discovery from inline HTML (existing logic)
+        # JavaScript endpoint discovery from inline HTML
         # ----------------------------------
         js_urls = re.findall(
             r'["\'](\/[a-zA-Z0-9_\-\/\.]+\?(?:[a-zA-Z0-9_\-]+=)?)',
@@ -121,7 +133,6 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             new_url, _ = urldefrag(new_url)
-
             parsed = urlparse(new_url)
 
             if parsed.scheme not in ["http", "https"]:
@@ -137,6 +148,7 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             if not any(q[0] == new_url for q in queue):
+                js_url_candidates += 1
                 queue.append((new_url, current_depth + 1))
 
         # ----------------------------------
@@ -165,7 +177,6 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                     continue
 
                 endpoint_url, _ = urldefrag(endpoint_url)
-
                 parsed = urlparse(endpoint_url)
 
                 if parsed.scheme not in ["http", "https"]:
@@ -181,6 +192,7 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                     continue
 
                 if not any(q[0] == endpoint_url for q in queue):
+                    js_endpoint_candidates += 1
                     queue.append((endpoint_url, current_depth + 1))
 
         # ----------------------------------
@@ -198,7 +210,6 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             js_file_url, _ = urldefrag(js_file_url)
-
             parsed = urlparse(js_file_url)
 
             if parsed.scheme not in ["http", "https"]:
@@ -211,6 +222,7 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                 continue
 
             if js_file_url not in visited and not any(q[0] == js_file_url for q in queue):
+                script_file_candidates += 1
                 queue.append((js_file_url, current_depth + 1))
 
             # ----------------------------------
@@ -248,7 +260,6 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                     continue
 
                 endpoint_url, _ = urldefrag(endpoint_url)
-
                 parsed = urlparse(endpoint_url)
 
                 if parsed.scheme not in ["http", "https"]:
@@ -264,21 +275,30 @@ def run_crawler(base_url, depth, session, scope_controller, max_urls=10):
                     continue
 
                 if not any(q[0] == endpoint_url for q in queue):
+                    js_endpoint_candidates += 1
                     queue.append((endpoint_url, current_depth + 1))
 
             # ----------------------------------
-            # JS Parameter Mining (SAFE ADDITION)
+            # JS Parameter Mining
             # ----------------------------------
             try:
-
                 js_params = JSParamMiner.extract(js_content)
 
                 if js_params:
                     log_info(f"[Crawler] JS parameters discovered: {len(js_params)}")
-
             except Exception:
                 pass
 
     log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")
+    log_info(
+        f"[Crawler] Discovery summary: visited={len(visited)} "
+        f"html_pages={html_pages} link_candidates={html_link_candidates} "
+        f"js_url_candidates={js_url_candidates} js_endpoint_candidates={js_endpoint_candidates} "
+        f"script_file_candidates={script_file_candidates} non_html={non_html_responses} "
+        f"fetch_failures={fetch_failures}"
+    )
+
+    if len(discovered) <= 1:
+        log_info("[Crawler] Discovery yielded only the seed URL")
 
     return discovered

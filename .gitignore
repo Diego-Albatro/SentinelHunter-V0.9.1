@@ -1,47 +1,46 @@
-# Python
+# Python cache
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 
-# Logs
+# Build and packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+.env
+.env.*
+
+# Logs and runtime output
 *.log
 logs/
+reports/
+results/
+cache/
 
-# Local license
-.sentinelhunter/
+# Databases
+*.db
+*.sqlite
 
-# Certificates & Keys
+# Certificates and keys
 certs/
 *.key
 *.crt
 *.pem
 
-# Reports
-reports/
-*.pdf
+# Local SentinelHunter state
+.sentinelhunter/
 
-# IDE
+# Editor settings
 .vscode/
 .idea/
 
-# Database
-*.db
-*.sqlite
-
-
-# Virtual env
-venv/
-.env
-
-# Runtime folders
-logs/
-reports/
-
-# Scanner runtime files
-results/
-cache/
-
-# OS
+# OS files
 .DS_Store
 Thumbs.db

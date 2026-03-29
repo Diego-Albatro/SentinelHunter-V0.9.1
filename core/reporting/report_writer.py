@@ -6,6 +6,36 @@ import html
 from datetime import datetime
 
 
+SEVERITY_ORDER = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+    "informational": 4,
+    "unknown": 5,
+}
+
+
+def _severity_sort_key(severity):
+    sev = str(severity or "unknown").lower()
+    return (SEVERITY_ORDER.get(sev, 99), sev)
+
+
+def _format_display_value(value):
+    if value in (None, ""):
+        return ""
+
+    if isinstance(value, str):
+        return value
+
+    return json.dumps(value, indent=2, ensure_ascii=False)
+
+
+def _finding_location(finding_dict):
+    return finding_dict.get("parameter") or ""
+
+
 def _finding_to_dict(f):
     """
     Normalizes either:
@@ -26,7 +56,7 @@ def _finding_to_dict(f):
         payload = f.get("payload")
         evidence = f.get("evidence") or {}
 
-        return {
+        finding_dict = {
             "vuln_type": vuln_type,
             "severity": severity,
             "url": url,
@@ -36,6 +66,9 @@ def _finding_to_dict(f):
             "payload": payload,
             "evidence": evidence,
         }
+        finding_dict["location"] = _finding_location(finding_dict)
+        finding_dict["evidence_text"] = _format_display_value(evidence)
+        return finding_dict
 
     vuln_type = getattr(f, "vuln_type", None) or getattr(f, "type", None) or "unknown"
     severity = getattr(f, "severity", "unknown") or "unknown"
@@ -49,7 +82,7 @@ def _finding_to_dict(f):
     if not isinstance(evidence, dict):
         evidence = {"raw": str(evidence)}
 
-    return {
+    finding_dict = {
         "vuln_type": vuln_type,
         "severity": severity,
         "url": url,
@@ -59,6 +92,9 @@ def _finding_to_dict(f):
         "payload": payload,
         "evidence": evidence,
     }
+    finding_dict["location"] = _finding_location(finding_dict)
+    finding_dict["evidence_text"] = _format_display_value(evidence)
+    return finding_dict
 
 
 def normalize_findings(findings):
@@ -91,12 +127,45 @@ def build_summary(findings_dicts):
     }
 
 
+def build_group_indexes(findings_dicts):
+    by_severity = {}
+    by_type = {}
+
+    for f in findings_dicts:
+        finding_index = f.get("index")
+        sev = (f.get("severity") or "unknown").lower()
+        typ = (f.get("vuln_type") or "unknown").lower()
+
+        by_severity.setdefault(sev, []).append(finding_index)
+        by_type.setdefault(typ, []).append(finding_index)
+
+    return {
+        "by_severity": dict(sorted(by_severity.items(), key=lambda item: _severity_sort_key(item[0]))),
+        "by_type": dict(sorted(by_type.items(), key=lambda item: item[0])),
+    }
+
+
+def _group_findings_by_severity(findings_dicts):
+    grouped = {}
+    for finding in findings_dicts:
+        sev = (finding.get("severity") or "unknown").lower()
+        grouped.setdefault(sev, []).append(finding)
+
+    return [
+        (severity, grouped[severity])
+        for severity in sorted(grouped.keys(), key=_severity_sort_key)
+    ]
+
+
 def write_json_report(out_dir, scan_id, target, mode, findings):
 
     os.makedirs(out_dir, exist_ok=True)
 
     findings_dicts = normalize_findings(findings)
+    for index, finding in enumerate(findings_dicts, start=1):
+        finding["index"] = index
     summary = build_summary(findings_dicts)
+    finding_groups = build_group_indexes(findings_dicts)
 
     payload = {
         "scan_id": scan_id,
@@ -104,6 +173,7 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
         "mode": mode,
         "generated_at": datetime.utcnow().isoformat() + "Z",
         "summary": summary,
+        "finding_groups": finding_groups,
         "findings": findings_dicts,
     }
 
@@ -120,30 +190,14 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
     os.makedirs(out_dir, exist_ok=True)
 
     findings_dicts = normalize_findings(findings)
+    for index, finding in enumerate(findings_dicts, start=1):
+        finding["index"] = index
     summary = build_summary(findings_dicts)
+    grouped_findings = _group_findings_by_severity(findings_dicts)
+    generated_at = datetime.utcnow().isoformat() + "Z"
 
     def esc(x):
         return html.escape("" if x is None else str(x))
-
-    rows = []
-
-    for f in findings_dicts:
-
-        payload = esc(f.get("payload"))
-        evidence = esc(json.dumps(f.get("evidence"), indent=2))
-
-        rows.append(
-            "<tr>"
-            f"<td>{esc(f.get('severity'))}</td>"
-            f"<td>{esc(f.get('vuln_type'))}</td>"
-            f"<td style='word-break:break-all'>{esc(f.get('url'))}</td>"
-            f"<td>{esc(f.get('parameter'))}</td>"
-            f"<td>{esc(f.get('risk_score'))}</td>"
-            f"<td>{esc(f.get('confidence'))}</td>"
-            f"<td>{payload}</td>"
-            f"<td><pre>{evidence}</pre></td>"
-            "</tr>"
-        )
 
     sev_lines = "".join(
         f"<li><b>{esc(k)}</b>: {esc(v)}</li>"
@@ -154,6 +208,58 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
         f"<li><b>{esc(k)}</b>: {esc(v)}</li>"
         for k, v in (summary.get("by_type") or {}).items()
     )
+
+    finding_sections = []
+
+    for severity, severity_findings in grouped_findings:
+        cards = []
+
+        for finding in severity_findings:
+            payload_block = ""
+            evidence_block = ""
+
+            payload_text = _format_display_value(finding.get("payload"))
+            if payload_text:
+                payload_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Payload</div>"
+                    f"<pre>{esc(payload_text)}</pre>"
+                    "</div>"
+                )
+
+            evidence_text = finding.get("evidence_text") or _format_display_value(finding.get("evidence"))
+            if evidence_text:
+                evidence_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Evidence</div>"
+                    f"<pre>{esc(evidence_text)}</pre>"
+                    "</div>"
+                )
+
+            cards.append(
+                "<article class='finding-card'>"
+                "<div class='finding-header'>"
+                f"<div><span class='finding-index'>#{esc(finding.get('index'))}</span> "
+                f"<span class='severity-badge severity-{esc(severity)}'>{esc(finding.get('severity'))}</span></div>"
+                f"<h4>{esc(finding.get('vuln_type'))}</h4>"
+                "</div>"
+                "<div class='finding-grid'>"
+                f"<div><div class='label'>URL</div><div class='value break'>{esc(finding.get('url')) or '-'}</div></div>"
+                f"<div><div class='label'>Parameter / location</div><div class='value'>{esc(finding.get('location')) or '-'}</div></div>"
+                f"<div><div class='label'>Risk score</div><div class='value'>{esc(finding.get('risk_score')) or '-'}</div></div>"
+                f"<div><div class='label'>Confidence</div><div class='value'>{esc(finding.get('confidence')) or '-'}</div></div>"
+                "</div>"
+                f"{payload_block}"
+                f"{evidence_block}"
+                "</article>"
+            )
+
+        finding_sections.append(
+            "<section class='severity-group'>"
+            f"<h3>{esc(severity.title())} ({esc(len(severity_findings))})</h3>"
+            f"{''.join(cards)}"
+            "</section>"
+        )
 
     html_doc = f"""<!doctype html>
 <html>
@@ -166,44 +272,130 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
 body {{
 font-family: Arial, sans-serif;
 margin: 20px;
+color: #222;
+line-height: 1.5;
+background: #fff;
 }}
 
 .meta {{
-margin-bottom: 12px;
+margin-bottom: 16px;
+display: grid;
+grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+gap: 8px 16px;
 }}
 
 .box {{
 border: 1px solid #ddd;
-padding: 12px;
+padding: 16px;
 border-radius: 8px;
-margin-bottom: 12px;
+margin-bottom: 16px;
+background: #fafafa;
 }}
 
-table {{
-width: 100%;
-border-collapse: collapse;
+h1, h2, h3, h4 {{
+margin-top: 0;
 }}
 
-th, td {{
-border: 1px solid #ddd;
-padding: 8px;
-font-size: 13px;
-vertical-align: top;
+.summary-grid {{
+display: grid;
+grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+gap: 16px;
 }}
 
-th {{
-background: #f5f5f5;
-text-align: left;
+.summary-list {{
+margin: 0;
+padding-left: 18px;
 }}
 
 pre {{
 white-space: pre-wrap;
 word-break: break-all;
+margin: 0;
+font-family: Consolas, "Courier New", monospace;
+font-size: 12px;
+background: #f4f4f4;
+border: 1px solid #e1e1e1;
+border-radius: 6px;
+padding: 10px;
 }}
 
 .muted {{
 color: #666;
 font-size: 12px;
+}}
+
+.severity-group {{
+margin-bottom: 20px;
+}}
+
+.finding-card {{
+border: 1px solid #ddd;
+border-radius: 8px;
+padding: 14px;
+margin-bottom: 12px;
+background: #fff;
+}}
+
+.finding-header {{
+display: flex;
+justify-content: space-between;
+align-items: flex-start;
+gap: 12px;
+margin-bottom: 10px;
+}}
+
+.finding-index {{
+font-weight: bold;
+margin-right: 8px;
+}}
+
+.severity-badge {{
+display: inline-block;
+padding: 2px 8px;
+border-radius: 999px;
+font-size: 12px;
+font-weight: bold;
+background: #ececec;
+}}
+
+.severity-critical, .severity-high {{
+background: #f8d7da;
+}}
+
+.severity-medium {{
+background: #fff3cd;
+}}
+
+.severity-low, .severity-info, .severity-informational {{
+background: #d1ecf1;
+}}
+
+.finding-grid {{
+display: grid;
+grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+gap: 12px 16px;
+margin-bottom: 12px;
+}}
+
+.label {{
+font-size: 12px;
+font-weight: bold;
+color: #555;
+margin-bottom: 4px;
+text-transform: uppercase;
+letter-spacing: 0.04em;
+}}
+
+.value {{
+font-size: 14px;
+}}
+
+.break {{
+word-break: break-all;
+}}
+
+.finding-block {{
+margin-top: 10px;
 }}
 
 </style>
@@ -212,31 +404,31 @@ font-size: 12px;
 
 <body>
 
-<h2>SentinelHunter Report</h2>
+<h1>SentinelHunter Report</h1>
 
 <div class="meta muted">
 <div><b>Scan ID:</b> {esc(scan_id)}</div>
 <div><b>Target:</b> {esc(target)}</div>
 <div><b>Mode:</b> {esc(mode)}</div>
-<div><b>Generated:</b> {esc(datetime.utcnow().isoformat() + "Z")}</div>
+<div><b>Generated:</b> {esc(generated_at)}</div>
 </div>
 
 <div class="box">
 
-<h3>Summary</h3>
+<h2>Summary</h2>
 
 <p><b>Total findings:</b> {esc(summary.get("total"))}</p>
 
-<div style="display:flex; gap:40px; flex-wrap:wrap;">
+<div class="summary-grid">
 
 <div>
-<h4>By severity</h4>
-<ul>{sev_lines}</ul>
+<h3>By severity</h3>
+<ul class="summary-list">{sev_lines}</ul>
 </div>
 
 <div>
-<h4>By type</h4>
-<ul>{type_lines}</ul>
+<h3>By type</h3>
+<ul class="summary-list">{type_lines}</ul>
 </div>
 
 </div>
@@ -244,32 +436,9 @@ font-size: 12px;
 
 <div class="box">
 
-<h3>Findings</h3>
+<h2>Findings By Severity</h2>
 
-<table>
-
-<thead>
-
-<tr>
-<th>Severity</th>
-<th>Type</th>
-<th>URL</th>
-<th>Parameter</th>
-<th>Risk</th>
-<th>Confidence</th>
-<th>Payload</th>
-<th>Evidence</th>
-</tr>
-
-</thead>
-
-<tbody>
-
-{''.join(rows) if rows else '<tr><td colspan="8">No findings</td></tr>'}
-
-</tbody>
-
-</table>
+{''.join(finding_sections) if finding_sections else '<p class="muted">No findings.</p>'}
 
 </div>
 

@@ -3,6 +3,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 from core.models import Finding
 from core.validator import validate_finding
 from core.scoring import get_base_score, calculate_risk
+from core.logger import log_info
 
 
 class OpenRedirectModule:
@@ -24,6 +25,7 @@ class OpenRedirectModule:
 
     def __init__(self, request_engine):
         self.request_engine = request_engine
+        self.client_side_signals = []
 
     def _inject_param(self, url, param, value):
         parsed = urlparse(url)
@@ -90,6 +92,7 @@ class OpenRedirectModule:
 
     def detect(self, target):
         findings = []
+        self.client_side_signals = []
 
         parsed = urlparse(target)
 
@@ -147,24 +150,23 @@ class OpenRedirectModule:
                             parameter=param,
                             url=test_url,
                             confidence=confidence,
-                            risk_score=risk
+                            risk_score=risk,
+                            payload=payload,
+                            evidence=f"status={status} location={location}"
                         )))
                         break  # stop payloads for this param
 
                 # Client-side redirect (meta/js)
                 if int(status) == 200 and self._body_has_client_redirect(body):
-                    base = get_base_score("high")
-                    confidence = 0.85
-                    risk = calculate_risk(base, confidence)
+                    evidence = f"client-side redirect markers reference {self.TEST_HOST}"
+                    log_info(f"[OpenRedirect] Client-side redirect signal observed for param={param}")
 
-                    findings.append(validate_finding(Finding(
-                        vuln_type="open_redirect_client_side",
-                        severity="high",
-                        parameter=param,
-                        url=test_url,
-                        confidence=confidence,
-                        risk_score=risk
-                    )))
+                    self.client_side_signals.append({
+                        "parameter": param,
+                        "url": test_url,
+                        "payload": payload,
+                        "evidence": evidence
+                    })
                     break  # stop payloads for this param
 
         return findings

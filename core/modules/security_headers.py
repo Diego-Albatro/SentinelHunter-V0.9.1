@@ -5,14 +5,12 @@ from core.scoring import get_base_score, calculate_risk
 
 class SecurityHeadersModule:
 
-    REQUIRED_HEADERS = {
-        "content-security-policy": "Content-Security-Policy",
-        "strict-transport-security": "Strict-Transport-Security",
-        "x-frame-options": "X-Frame-Options",
-        "x-content-type-options": "X-Content-Type-Options",
-        "referrer-policy": "Referrer-Policy",
-        "permissions-policy": "Permissions-Policy",
-    }
+    REQUIRED_HEADERS = [
+        ("x-frame-options", "X-Frame-Options", "medium"),
+        ("x-content-type-options", "X-Content-Type-Options", "medium"),
+        ("referrer-policy", "Referrer-Policy", "low"),
+        ("permissions-policy", "Permissions-Policy", "low"),
+    ]
 
     def __init__(self, request_engine):
         self.request_engine = request_engine
@@ -28,21 +26,22 @@ class SecurityHeadersModule:
             k.lower(): v for k, v in response.get("headers", {}).items()
         }
 
-        for header_key, header_name in self.REQUIRED_HEADERS.items():
+        for header_key, header_name, severity in self.REQUIRED_HEADERS:
 
             if header_key not in headers:
 
-                base = get_base_score("medium")
+                base = get_base_score(severity)
                 confidence = 0.95
                 risk = calculate_risk(base, confidence)
 
                 finding = validate_finding(Finding(
                     vuln_type="missing_security_header",
-                    severity="medium",
+                    severity=severity,
                     parameter=header_name,
                     url=target,
                     confidence=confidence,
-                    risk_score=risk
+                    risk_score=risk,
+                    evidence=f"{header_name} header absent from baseline response"
                 ))
 
                 findings.append(finding)

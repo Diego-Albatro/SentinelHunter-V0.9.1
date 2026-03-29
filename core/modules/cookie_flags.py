@@ -32,12 +32,13 @@ class CookieFlagsModule:
                     set_cookie_headers.append(v)
 
         if not set_cookie_headers:
-            print("[DEBUG] No Set-Cookie headers found")
             return findings
 
         for cookie_header in set_cookie_headers:
 
+            cookie_text = str(cookie_header)
             lower_cookie = str(cookie_header).lower()
+            cookie_name = cookie_text.split("=", 1)[0].strip() or "cookie"
 
             for flag in self.REQUIRED_FLAGS:
                 if flag not in lower_cookie:
@@ -52,7 +53,8 @@ class CookieFlagsModule:
                         parameter=flag.upper(),
                         url=target,
                         confidence=confidence,
-                        risk_score=risk
+                        risk_score=risk,
+                        evidence=f"{cookie_name} missing {flag}"
                     )))
 
         return findings

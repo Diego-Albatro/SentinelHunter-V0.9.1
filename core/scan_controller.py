@@ -2,7 +2,7 @@ import uuid
 import threading
 from datetime import datetime, timezone
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, urldefrag
 
 from core.cancel import CancellationToken
 from core.stage_engine import Stage, StageEngine
@@ -18,6 +18,7 @@ from core.stages.enrichment_stage import EnrichmentStage
 from core.adaptive_profile import AdaptiveScanProfile
 from core.finding_normalizer import normalize_finding
 
+
 class ScanController:
 
     def __init__(
@@ -26,12 +27,14 @@ class ScanController:
         profile=None,
         mode="quick",
         no_crawl=False,
+        feature_groups=None,
         aggressive_ssrf=False
     ):
         self.target = target
         self.profile = profile
         self.mode = mode.lower()
         self.no_crawl = no_crawl
+        self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
 
         self.scan_id = str(uuid.uuid4())
@@ -102,6 +105,9 @@ class ScanController:
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
 
+        PassiveStage._endpoint_cache = set()
+        ActiveStage._path_param_cache = {}
+
         # -----------------------------------------------------
         # Baseline latency measurement
         # -----------------------------------------------------
@@ -115,18 +121,17 @@ class ScanController:
         )
 
         try:
-
             samples = []
             log_info("[ScanController] Measuring baseline latency")
 
-            for _ in range(3):
+            for _ in range(1):
                 start = time.time()
                 temp_engine.get(self.target)
                 samples.append(time.time() - start)
 
             avg_latency = sum(samples) / len(samples) if samples else 1.0
 
-            log_info(f"[ScanController] Average latency: {round(avg_latency,3)}s")
+            log_info(f"[ScanController] Average latency: {round(avg_latency, 3)}s")
 
         except Exception:
             avg_latency = 1.0
@@ -165,25 +170,25 @@ class ScanController:
         # -----------------------------------------------------
 
         if self.profile is None:
-            self.profile = AdaptiveScanProfile(self.mode, self.target)
-
-        # -----------------------------------------------------
-        # Second latency measurement
-        # -----------------------------------------------------
+            self.profile = AdaptiveScanProfile(
+                request_engine,
+                self.target,
+                precomputed_avg_latency=avg_latency
+            )
 
         try:
-
-            samples = []
-
-            for _ in range(3):
-                start = time.time()
-                request_engine.get(self.target)
-                samples.append(time.time() - start)
-
-            avg_latency = sum(samples) / len(samples) if samples else 1.0
-
+            self.profile.selected_feature_groups = (
+                set(self.feature_groups) if self.feature_groups else None
+            )
         except Exception:
-            avg_latency = 1.0
+            pass
+
+        # -----------------------------------------------------
+        # Reuse baseline latency for timeout scaling
+        # -----------------------------------------------------
+
+        # avg_latency already measured above and also passed into
+        # AdaptiveScanProfile, so do not re-request the target here.
 
         # -----------------------------------------------------
         # Adaptive timeout scaling
@@ -191,16 +196,19 @@ class ScanController:
 
         if avg_latency < 0.5:
             self._adaptive_passive_timeout = 30
-            self._adaptive_active_timeout = 180
+            self._adaptive_active_timeout = 120
         elif avg_latency < 1.0:
             self._adaptive_passive_timeout = 45
-            self._adaptive_active_timeout = 240
+            self._adaptive_active_timeout = 180
         elif avg_latency < 2.0:
             self._adaptive_passive_timeout = 60
+            self._adaptive_active_timeout = 240
+        elif avg_latency < 5.0:
+            self._adaptive_passive_timeout = 75
             self._adaptive_active_timeout = 300
         else:
             self._adaptive_passive_timeout = 90
-            self._adaptive_active_timeout = 1800
+            self._adaptive_active_timeout = 360
 
         log_info(
             f"[ScanController] Stage timeouts -> passive:{self._adaptive_passive_timeout}s active:{self._adaptive_active_timeout}s"
@@ -208,7 +216,12 @@ class ScanController:
 
         # -----------------------------------------------------
 
-        crawl_depth = min(self._resolve_depth(), 2)
+        if self.mode == "quick":
+            crawl_depth = 1
+        elif self.mode == "balanced":
+            crawl_depth = 1
+        else:
+            crawl_depth = 1
 
         scope_controller = ScopeController(
             base_target=self.target,
@@ -218,15 +231,16 @@ class ScanController:
         if self.no_crawl:
             log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
+            log_info("[Crawler] URLs discovered by crawler: 0")
+            log_info("[Crawler] Effective URL list size: 1")
 
         else:
-
             log_info(f"[Crawler] Starting crawl (depth={crawl_depth})")
 
             discovered_urls = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
-                max_urls=120,
+                max_urls=20 if self.mode == "quick" else 35 if self.mode == "balanced" else 50,
                 session=request_engine.session,
                 scope_controller=scope_controller
             )
@@ -234,20 +248,18 @@ class ScanController:
             if not discovered_urls:
                 discovered_urls = [self.target]
 
-        log_info(f"[Crawler] URLs discovered: {len(discovered_urls)}")
+            log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")
+            log_info(f"[Crawler] Effective URL list size: {len(discovered_urls)}")
 
         # =====================================================
         # JS ENDPOINT EXPANSION (SAFE ADDITIVE UPGRADE)
         # =====================================================
 
         try:
-
             if hasattr(PassiveStage, "_endpoint_cache"):
-
                 endpoint_urls = []
 
                 for ep in PassiveStage._endpoint_cache:
-
                     try:
                         full_url = urljoin(self.target, ep)
                         endpoint_urls.append(full_url)
@@ -255,9 +267,7 @@ class ScanController:
                         pass
 
                 if endpoint_urls:
-
                     log_info(f"[ScanController] JS endpoints added: {len(endpoint_urls)}")
-
                     discovered_urls.extend(endpoint_urls)
 
         except Exception:
@@ -265,33 +275,67 @@ class ScanController:
 
         # =====================================================
 
+        filtered_urls = []
+        seen_urls = set()
+
+        for candidate_url in discovered_urls:
+            try:
+                normalized_url, _ = urldefrag(candidate_url)
+
+                if not normalized_url:
+                    continue
+
+                parsed_url = urlparse(normalized_url)
+
+                if parsed_url.scheme not in ("http", "https"):
+                    continue
+
+                if not scope_controller.in_scope(normalized_url):
+                    continue
+
+                if normalized_url in seen_urls:
+                    continue
+
+                seen_urls.add(normalized_url)
+                filtered_urls.append(normalized_url)
+
+            except Exception:
+                continue
+
+        discovered_urls = filtered_urls
+
         # --------------------------------
         # MODE BASED URL LIMIT
         # --------------------------------
 
+        total_discovered_before_trim = len(discovered_urls)
+
         if self.mode == "quick":
-            discovered_urls = discovered_urls[:10]
-
+            url_limit = 5
         elif self.mode == "balanced":
-            discovered_urls = discovered_urls[:30]
+            url_limit = 10
+        else:
+            url_limit = 15
 
-        elif self.mode == "deep":
-            discovered_urls = discovered_urls[:80]
+        discovered_urls = discovered_urls[:url_limit]
 
+        log_info(f"[ScanController] URLs discovered total: {total_discovered_before_trim}")
+        log_info(f"[ScanController] URL limit for mode '{self.mode}': {url_limit}")
         log_info(f"[ScanController] URLs selected for scan: {len(discovered_urls)}")
 
         # -----------------------------------------------------
 
         stages = self._build_stages()
+        log_info(f"[ScanController] Final URL batch size: {len(discovered_urls)}")
         engine = StageEngine(stages)
 
         all_findings = []
 
         try:
+            total_urls = len(discovered_urls)
 
-            for url in discovered_urls:
-
-                log_info(f"[ScanController] Scanning: {url}")
+            for index, url in enumerate(discovered_urls, start=1):
+                log_info(f"[ScanController] Scanning URL {index}/{total_urls}: {url}")
 
                 findings = engine.run(
                     url,
@@ -348,21 +392,18 @@ class ScanController:
         enrichment = EnrichmentStage()
 
         return [
-
             Stage(
                 "Passive Analysis",
                 30,
                 passive.execute,
                 timeout=self._adaptive_passive_timeout
             ),
-
             Stage(
                 "Active Scanning",
                 50,
                 active.execute,
                 timeout=self._adaptive_active_timeout
             ),
-
             Stage(
                 "Enrichment",
                 20,
@@ -387,7 +428,6 @@ class ScanController:
         seen = set()
 
         for f in findings:
-
             f = normalize_finding(f)
 
             if f is None:
@@ -409,9 +449,7 @@ class ScanController:
         formatted = []
 
         for f in deduplicated:
-
             if isinstance(f, dict):
-
                 formatted.append({
                     "type": f.get("type"),
                     "severity": f.get("severity", "info"),
@@ -419,12 +457,12 @@ class ScanController:
                     "url": f.get("url"),
                     "confidence": f.get("confidence", 0.5),
                     "risk_score": f.get("risk_score", 0),
+                    "payload": f.get("payload"),
+                    "evidence": f.get("evidence"),
                     "scan_id": self.scan_id,
                     "timestamp": self.timestamp
                 })
-
             else:
-
                 formatted.append({
                     "type": f.vuln_type,
                     "severity": f.severity,
@@ -432,6 +470,8 @@ class ScanController:
                     "url": f.url,
                     "confidence": f.confidence,
                     "risk_score": f.risk_score,
+                    "payload": getattr(f, "payload", None),
+                    "evidence": getattr(f, "evidence", None),
                     "scan_id": self.scan_id,
                     "timestamp": self.timestamp
                 })

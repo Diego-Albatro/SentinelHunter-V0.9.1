@@ -1,2 +1,2 @@
 [console_scripts]
-sentinelhunter = core.scanner:main
+sentinelhunter = sentinelhunter.cli:main

@@ -94,7 +94,9 @@ class CORSModule:
                     parameter="Origin",
                     url=url,
                     confidence=conf,
-                    risk_score=risk
+                    risk_score=risk,
+                    payload=origin,
+                    evidence="Access-Control-Allow-Origin=* with Access-Control-Allow-Credentials=true"
                 )))
                 continue
 
@@ -116,7 +118,9 @@ class CORSModule:
                         parameter="Origin",
                         url=url,
                         confidence=conf,
-                        risk_score=risk
+                        risk_score=risk,
+                        payload=origin,
+                        evidence=f"Access-Control-Allow-Origin reflected {origin} with credentials enabled"
                     )))
                 else:
                     base = get_base_score("medium")
@@ -129,7 +133,9 @@ class CORSModule:
                         parameter="Origin",
                         url=url,
                         confidence=conf,
-                        risk_score=risk
+                        risk_score=risk,
+                        payload=origin,
+                        evidence=f"Access-Control-Allow-Origin reflected {origin} without credentials"
                     )))
 
                 continue
@@ -149,7 +155,9 @@ class CORSModule:
                     parameter="Origin",
                     url=url,
                     confidence=conf,
-                    risk_score=risk
+                    risk_score=risk,
+                    payload=origin,
+                    evidence="Access-Control-Allow-Origin returned null for Origin: null"
                 )))
 
         return findings
