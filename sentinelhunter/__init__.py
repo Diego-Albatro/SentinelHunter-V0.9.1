@@ -1,5 +1,6 @@
 """SentinelHunter CLI entry package."""
 
+from ._version import __version__
 from .cli import main
 
-__all__ = ["main"]
+__all__ = ["main", "__version__"]

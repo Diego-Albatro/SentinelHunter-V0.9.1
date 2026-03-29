@@ -10,12 +10,24 @@ dist/
 *.egg-info/
 .eggs/
 pip-wheel-metadata/
+site/
 
 # Virtual environments
 .venv/
 venv/
 .env
 .env.*
+.pypirc
+
+# Test and coverage output
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
 
 # Logs and runtime output
 *.log
@@ -23,6 +35,7 @@ logs/
 reports/
 results/
 cache/
+diff_report.html
 
 # Databases
 *.db

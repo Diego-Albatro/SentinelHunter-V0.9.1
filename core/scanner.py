@@ -7,7 +7,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from core.scan_controller import ScanController
+from core.scan_controller import MODE_URL_LIMITS, ScanController
 from core.logger import log_info, set_verbose
 from core.cli_gui import launch_scan_wizard, select_mode
 
@@ -15,7 +15,7 @@ from core.cli_gui import launch_scan_wizard, select_mode
 # --------------------------------
 # VERSION INFORMATION (ADDITIVE)
 # --------------------------------
-VERSION = "0.9.0-beta"
+VERSION = "0.9.1-beta"
 
 BANNER = f"""
 ========================================
@@ -29,9 +29,9 @@ The author is not responsible for misuse.
 
 MODE_HELP = (
     "Scan mode. If omitted, the interactive selector is shown.\n"
-    "quick: quickest first-pass scan, crawl depth 1, scans up to 5 URLs.\n"
-    "balanced: recommended general-purpose scan, crawl depth 1, scans up to 10 URLs.\n"
-    "deep: broader active validation with additional payload paths, crawl depth 1, scans up to 15 URLs."
+    "quick: quickest first-pass scan, crawl depth 1, scans up to 10 URLs.\n"
+    "balanced: recommended general-purpose scan, crawl depth 1, scans up to 20 URLs.\n"
+    "deep: broader, slower scan with additional payload paths, crawl depth 1, scans up to 35 URLs."
 )
 FEATURE_HELP = (
     "Select built-in feature groups.\n"
@@ -144,13 +144,14 @@ def format_group_list(groups):
     return ",".join(ordered)
 
 
-def run_scan(target, profile=None, mode="quick", no_crawl=False, feature_groups=None):
+def run_scan(target, profile=None, mode="quick", no_crawl=False, feature_groups=None, max_urls_override=None):
     controller = ScanController(
         target=target,
         profile=profile,
         mode=mode,
         no_crawl=no_crawl,
-        feature_groups=feature_groups
+        feature_groups=feature_groups,
+        max_urls_override=max_urls_override
     )
     return controller.run()
 
@@ -279,6 +280,11 @@ def _render_terminal_findings(scan_id, findings_list):
         detail_table.add_column(style="bold cyan")
         detail_table.add_column()
 
+        detail_table.add_row("Affected URL", finding["url"] or "-")
+
+        if finding["parameter"]:
+            detail_table.add_row("Parameter / location", finding["parameter"])
+
         if finding["payload"]:
             detail_table.add_row("Payload", finding["payload"])
 
@@ -287,9 +293,6 @@ def _render_terminal_findings(scan_id, findings_list):
 
         if finding["payload"] and finding["url"]:
             detail_table.add_row("Reproduce", f'curl "{finding["url"]}"')
-
-        if detail_table.row_count == 0:
-            continue
 
         RESULTS_CONSOLE.print(
             Panel(
@@ -459,8 +462,17 @@ def main():
         selected_feature_groups is not None and "modules" in selected_feature_groups
     )
 
+    selected_url_limit = getattr(args, "max_urls", None) or MODE_URL_LIMITS.get(
+        args.mode,
+        MODE_URL_LIMITS["balanced"]
+    )
+
     log_info(
         f"[CLI] Crawl mode: {'disabled (--no-crawl)' if args.no_crawl else 'enabled (same-origin)'}"
+    )
+    log_info(
+        f"[CLI] URL limit: {selected_url_limit}"
+        f"{' (custom override)' if getattr(args, 'max_urls', None) else ' (mode default)'}"
     )
     log_info(f"[CLI] Log output: {'verbose' if args.verbose else 'normal'}")
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
@@ -475,7 +487,8 @@ def main():
         profile=None,
         mode=args.mode,
         no_crawl=args.no_crawl,
-        feature_groups=selected_feature_groups
+        feature_groups=selected_feature_groups,
+        max_urls_override=getattr(args, "max_urls", None)
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 

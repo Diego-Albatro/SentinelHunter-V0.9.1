@@ -60,6 +60,7 @@ def _finding_to_dict(f):
             "vuln_type": vuln_type,
             "severity": severity,
             "url": url,
+            "affected_url": url,
             "parameter": parameter,
             "confidence": confidence,
             "risk_score": risk_score,
@@ -86,6 +87,7 @@ def _finding_to_dict(f):
         "vuln_type": vuln_type,
         "severity": severity,
         "url": url,
+        "affected_url": url,
         "parameter": parameter,
         "confidence": confidence,
         "risk_score": risk_score,
@@ -217,6 +219,13 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
         for finding in severity_findings:
             payload_block = ""
             evidence_block = ""
+            affected_url = finding.get("affected_url") or finding.get("url") or ""
+            affected_url_block = (
+                "<div class='finding-block'>"
+                "<div class='label'>Affected URL</div>"
+                f"<div class='value break url-value'>{esc(affected_url) or '-'}</div>"
+                "</div>"
+            )
 
             payload_text = _format_display_value(finding.get("payload"))
             if payload_text:
@@ -243,8 +252,8 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 f"<span class='severity-badge severity-{esc(severity)}'>{esc(finding.get('severity'))}</span></div>"
                 f"<h4>{esc(finding.get('vuln_type'))}</h4>"
                 "</div>"
+                f"{affected_url_block}"
                 "<div class='finding-grid'>"
-                f"<div><div class='label'>URL</div><div class='value break'>{esc(finding.get('url')) or '-'}</div></div>"
                 f"<div><div class='label'>Parameter / location</div><div class='value'>{esc(finding.get('location')) or '-'}</div></div>"
                 f"<div><div class='label'>Risk score</div><div class='value'>{esc(finding.get('risk_score')) or '-'}</div></div>"
                 f"<div><div class='label'>Confidence</div><div class='value'>{esc(finding.get('confidence')) or '-'}</div></div>"
@@ -396,6 +405,10 @@ word-break: break-all;
 
 .finding-block {{
 margin-top: 10px;
+}}
+
+.url-value {{
+font-family: Consolas, "Courier New", monospace;
 }}
 
 </style>

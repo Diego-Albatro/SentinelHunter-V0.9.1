@@ -1,41 +1,91 @@
 # SentinelHunter
 
-Terminal-first web security scanner with an interactive launcher and a direct CLI command.
+Enterprise web security scanner focused on validated findings and low false positives.
 
-## Requirements
+## Key Features
 
-- Python 3.9 or newer
+- Passive, active, and enrichment scanning
+- Validation-first detection aimed at reducing false-positive noise
+- Interactive CLI launcher for guided scan setup
+- Direct CLI usage for scripting and repeatable workflows
+- Conservative WAF-aware adaptive retry on selected validation paths
+- Clean terminal findings output with JSON and HTML reporting
 
-## Install
+## Installation
 
-For local development, use an editable install:
+Requires Python 3.9 or newer.
+SentinelHunter is distributed for source installation or private package delivery; it is not published on public PyPI.
 
-```powershell
+### Option A: HTTPS
+
+```bash
+git clone https://github.com/Diego-Albatro/SentinelHunter-V0.9.1.git
+cd SentinelHunter-V0.9.1
 python -m pip install -e .
 ```
 
-For a normal local install, use:
+If prompted for a password, use a GitHub Personal Access Token instead of your account password.
 
-```powershell
-python -m pip install .
+### Option B: SSH (recommended)
+
+```bash
+git clone git@github.com:Diego-Albatro/SentinelHunter-V0.9.1.git
+cd SentinelHunter-V0.9.1
+python -m pip install -e .
 ```
 
-## Launch
+SSH avoids repeated authentication prompts and is recommended for regular use.
 
-After installation, the primary CLI command is `sentinelhunter`:
+## Usage
+
+### Interactive Mode
 
 ```powershell
 sentinelhunter
-sentinelhunter --help
-sentinelhunter scan --help
+```
+
+### CLI Mode
+
+```powershell
 sentinelhunter scan -u https://example.com -m balanced
 ```
 
-## Compatibility
+### Example Commands
 
-The direct module entry path remains available:
+Balanced scan:
 
 ```powershell
-python -m core.scanner
-python -m core.scanner --help
+sentinelhunter scan -u https://example.com -m balanced
 ```
+
+No-crawl scan:
+
+```powershell
+sentinelhunter scan -u https://example.com -m balanced --no-crawl --print-findings
+```
+
+Deep scan with reports:
+
+```powershell
+sentinelhunter scan -u https://example.com -m deep --report-formats json,html
+```
+
+Compatibility path:
+
+```powershell
+python -m core.scanner scan -u https://example.com -m balanced
+```
+
+## Output
+
+- Terminal findings are shown in a compact, readable format.
+- JSON and HTML reports can be generated with `--report-formats json,html`.
+- Use `--verbose` to show detailed validation logs and rejection reasons.
+
+## Safety Notice
+
+Only scan assets you are authorized to test.
+
+## Project Status
+
+SentinelHunter is currently in the `v0.9.1 beta` private distribution line and is actively evolving.

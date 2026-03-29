@@ -18,6 +18,12 @@ from core.stages.enrichment_stage import EnrichmentStage
 from core.adaptive_profile import AdaptiveScanProfile
 from core.finding_normalizer import normalize_finding
 
+MODE_URL_LIMITS = {
+    "quick": 10,
+    "balanced": 20,
+    "deep": 35,
+}
+
 
 class ScanController:
 
@@ -28,7 +34,8 @@ class ScanController:
         mode="quick",
         no_crawl=False,
         feature_groups=None,
-        aggressive_ssrf=False
+        aggressive_ssrf=False,
+        max_urls_override=None
     ):
         self.target = target
         self.profile = profile
@@ -36,6 +43,11 @@ class ScanController:
         self.no_crawl = no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
+        self.max_urls_override = (
+            int(max_urls_override)
+            if max_urls_override is not None and int(max_urls_override) > 0
+            else None
+        )
 
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
@@ -237,10 +249,15 @@ class ScanController:
         else:
             log_info(f"[Crawler] Starting crawl (depth={crawl_depth})")
 
+            mode_url_limit = self.max_urls_override or MODE_URL_LIMITS.get(
+                self.mode,
+                MODE_URL_LIMITS["balanced"]
+            )
+
             discovered_urls = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
-                max_urls=20 if self.mode == "quick" else 35 if self.mode == "balanced" else 50,
+                max_urls=mode_url_limit,
                 session=request_engine.session,
                 scope_controller=scope_controller
             )
@@ -309,13 +326,10 @@ class ScanController:
         # --------------------------------
 
         total_discovered_before_trim = len(discovered_urls)
-
-        if self.mode == "quick":
-            url_limit = 5
-        elif self.mode == "balanced":
-            url_limit = 10
-        else:
-            url_limit = 15
+        url_limit = self.max_urls_override or MODE_URL_LIMITS.get(
+            self.mode,
+            MODE_URL_LIMITS["balanced"]
+        )
 
         discovered_urls = discovered_urls[:url_limit]
 

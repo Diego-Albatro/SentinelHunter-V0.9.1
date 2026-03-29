@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinelhunter"
-version = "0.9.0"
-description = "Terminal-first web security scanner with an interactive launcher and validated core scan pipeline"
+dynamic = ["version"]
+description = "Enterprise web security scanner focused on validated findings and low false positives"
 readme = "README.md"
 requires-python = ">=3.9"
 keywords = ["security", "scanner", "cli", "web"]
@@ -20,6 +20,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "beautifulsoup4",
     "requests",
     "urllib3",
     "rich"
@@ -27,6 +28,19 @@ dependencies = [
 
 [project.scripts]
 sentinelhunter = "sentinelhunter.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Diego-Albatro/SentinelHunter-V0.9.1"
+Repository = "https://github.com/Diego-Albatro/SentinelHunter-V0.9.1"
+
+[tool.setuptools.dynamic]
+version = {attr = "sentinelhunter._version.__version__"}
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.package-data]
+core = ["wordlists/*.txt"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "sentinelhunter*"]

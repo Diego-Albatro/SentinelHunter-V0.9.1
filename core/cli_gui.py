@@ -6,31 +6,82 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 console = Console()
+STANDARD_MODE_URL_LIMITS = {
+    "quick": 10,
+    "balanced": 20,
+    "deep": 35,
+}
 
 
 def select_mode():
 
     console.print("\n[bold cyan]SentinelHunter Scan Mode[/bold cyan]\n")
 
-    console.print("[1] Quick Scan - quickest first-pass scan, crawl depth 1, up to 5 URLs")
-    console.print("[2] Balanced Scan - recommended general-purpose scan, crawl depth 1, up to 10 URLs")
-    console.print("[3] Deep Scan - broader active validation with additional payload paths, crawl depth 1, up to 15 URLs\n")
+    console.print("[1] Quick Scan - quickest first-pass scan, crawl depth 1, up to 10 URLs")
+    console.print("[2] Balanced Scan - recommended general-purpose scan, crawl depth 1, up to 20 URLs")
+    console.print("[3] Deep Scan - broader, slower scan with additional payload paths, crawl depth 1, up to 35 URLs")
+    console.print("[4] Custom URL Limit - balanced scan behavior with a manual URL cap\n")
 
     choice = Prompt.ask(
         "Select scan mode",
-        choices=["1", "2", "3"],
-        default="1"
+        choices=["1", "2", "3", "4"],
+        default="2"
     )
 
     if choice == "1":
-        return "quick"
+        return {
+            "mode": "quick",
+            "mode_label": "quick",
+            "max_urls": STANDARD_MODE_URL_LIMITS["quick"]
+        }
     elif choice == "2":
-        return "balanced"
+        return {
+            "mode": "balanced",
+            "mode_label": "balanced",
+            "max_urls": STANDARD_MODE_URL_LIMITS["balanced"]
+        }
     elif choice == "3":
-        return "deep"
+        return {
+            "mode": "deep",
+            "mode_label": "deep",
+            "max_urls": STANDARD_MODE_URL_LIMITS["deep"]
+        }
+    elif choice == "4":
+        custom_limit = _ask_custom_url_limit()
+        if custom_limit is None:
+            return None
+        return {
+            "mode": "balanced",
+            "mode_label": "custom URL limit (balanced behavior)",
+            "max_urls": custom_limit
+        }
 
     # fallback (should never happen)
-    return "quick"
+    return {
+        "mode": "balanced",
+        "mode_label": "balanced",
+        "max_urls": STANDARD_MODE_URL_LIMITS["balanced"]
+    }
+
+
+def _ask_custom_url_limit():
+    while True:
+        raw_value = Prompt.ask("Custom URL limit").strip()
+
+        if raw_value.lower() in {"q", "quit", "exit"}:
+            return None
+
+        try:
+            url_limit = int(raw_value)
+        except ValueError:
+            console.print("[red]Enter a positive whole number for the custom URL limit.[/red]")
+            continue
+
+        if url_limit <= 0:
+            console.print("[red]Enter a positive whole number for the custom URL limit.[/red]")
+            continue
+
+        return url_limit
 
 
 def _ask_target_url():
@@ -149,7 +200,8 @@ def _render_scan_summary(config):
     table.add_column()
 
     table.add_row("Target", config["url"])
-    table.add_row("Mode", config["mode"])
+    table.add_row("Mode", config["mode_label"])
+    table.add_row("URL limit", str(config["max_urls"]))
     table.add_row("Crawl", "scan only provided URL" if config["no_crawl"] else "same-origin crawl enabled")
     table.add_row("Print findings", "yes" if config["print_findings"] else "no")
     table.add_row("Log output", "verbose" if config["verbose"] else "normal")
@@ -183,7 +235,12 @@ def launch_scan_wizard(default_out_dir="reports", supported_feature_groups=None)
         console.print("[yellow]Launcher cancelled.[/yellow]")
         return None
 
-    mode = select_mode()
+    mode_config = select_mode()
+    if mode_config is None:
+        console.print("[yellow]Launcher cancelled.[/yellow]")
+        return None
+
+    mode = mode_config["mode"]
     no_crawl = _select_crawl_mode()
     print_findings = Confirm.ask("Show findings in the terminal after the scan?", default=True)
     verbose = Confirm.ask("Show detailed validation logs and rejection reasons?", default=False)
@@ -205,6 +262,8 @@ def launch_scan_wizard(default_out_dir="reports", supported_feature_groups=None)
         "command": "scan",
         "url": target,
         "mode": mode,
+        "mode_label": mode_config["mode_label"],
+        "max_urls": mode_config["max_urls"],
         "crawl": not no_crawl,
         "no_crawl": no_crawl,
         "features": features,

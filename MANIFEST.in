@@ -1,0 +1,21 @@
+include README.md
+include CHANGELOG.md
+include pyproject.toml
+include requirements.txt
+
+prune build
+prune dist
+prune logs
+prune reports
+prune results
+prune cache
+prune certs
+prune db
+prune .git
+prune sentinelhunter.egg-info
+
+global-exclude __pycache__
+global-exclude *.py[cod]
+global-exclude *.log
+global-exclude *.db
+global-exclude *.sqlite
