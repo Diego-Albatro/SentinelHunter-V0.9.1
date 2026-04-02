@@ -1,0 +1,15 @@
+{
+  "mode": "balanced",
+  "min_urls_collected": 15,
+  "min_parameterized_urls": 1,
+  "min_final_url_batch_size": 1,
+  "min_findings": 1,
+  "required_markers": [
+    "Stage 'Passive Analysis' completed",
+    "Stage 'Active Scanning' completed",
+    "Stage 'Enrichment' completed"
+  ],
+  "forbidden_substrings": [
+    "&amp;"
+  ]
+}

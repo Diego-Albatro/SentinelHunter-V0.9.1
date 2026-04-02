@@ -15,6 +15,7 @@ Enterprise web security scanner focused on validated findings and low false posi
 
 Requires Python 3.9 or newer.
 SentinelHunter is distributed for source installation or private package delivery; it is not published on public PyPI.
+For private package installs, see `PRIVATE_INSTALL.md`.
 
 ### Option A: HTTPS
 

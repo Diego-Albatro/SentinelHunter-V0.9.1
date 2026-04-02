@@ -109,6 +109,19 @@ class PassiveStage:
                 headers = baseline_response.get("headers", {})
                 body = baseline_response.get("body", "")
 
+                try:
+                    if not hasattr(profile, "_baseline_responses_by_url"):
+                        profile._baseline_responses_by_url = {}
+
+                    profile._baseline_responses_by_url[target] = {
+                        "status_code": baseline_response.get("status_code"),
+                        "headers": dict(headers or {}),
+                        "body": str(body or ""),
+                        "url": baseline_response.get("url") or target
+                    }
+                except Exception:
+                    pass
+
                 waf = WAFDetector.detect(headers, body)
 
                 if waf:

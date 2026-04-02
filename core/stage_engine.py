@@ -2,6 +2,7 @@ import time
 import threading
 
 from core.cancel import ScanCancelled
+from core.logger import log_info
 
 
 class Stage:
@@ -15,6 +16,38 @@ class Stage:
 class StageEngine:
     def __init__(self, stages):
         self.stages = stages
+
+    def _merge_completed_enrichment_findings(self, all_findings, profile, target):
+        completed_by_url = getattr(profile, "_completed_enrichment_findings_by_url", {})
+        completed_findings = list((completed_by_url or {}).get(target, []))
+
+        if not completed_findings:
+            return list(all_findings), 0
+
+        merged_findings = list(all_findings)
+        seen_keys = set()
+
+        for finding in merged_findings:
+            fingerprint = getattr(finding, "fingerprint", None)
+            seen_keys.add(fingerprint or id(finding))
+
+        added = 0
+
+        for finding in completed_findings:
+            if finding is None:
+                continue
+
+            fingerprint = getattr(finding, "fingerprint", None)
+            key = fingerprint or id(finding)
+
+            if key in seen_keys:
+                continue
+
+            seen_keys.add(key)
+            merged_findings.append(finding)
+            added += 1
+
+        return merged_findings, len(completed_findings)
 
     def _run_with_timeout(self, func, args, timeout):
         """
@@ -55,6 +88,7 @@ class StageEngine:
             cancel_token=None):
 
         all_findings = []
+        preserved_findings = []
         total_percent = 0
 
         for stage in self.stages:
@@ -77,20 +111,44 @@ class StageEngine:
 
             if error:
                 if isinstance(error, TimeoutError):
-                    print(f"[Timeout] Stage '{stage.name}' exceeded {stage.timeout}s")
+                    if stage.name == "Enrichment":
+                        all_findings, preserved_count = self._merge_completed_enrichment_findings(
+                            all_findings,
+                            profile,
+                            target
+                        )
+                        log_info(f"[Enrichment] Timeout reached; preserving {preserved_count} completed enrichment findings")
+                    else:
+                        log_info(
+                            f"[StageEngine] Stage '{stage.name}' exceeded {stage.timeout}s; "
+                            f"preserving {len(all_findings)} findings from earlier stages"
+                        )
                 elif isinstance(error, ScanCancelled):
-                    print(f"[Cancelled] Stage '{stage.name}' aborted.")
+                    log_info(f"[StageEngine] Stage '{stage.name}' aborted by cancellation.")
                     break
                 else:
-                    print(f"Stage '{stage.name}' failed:", error)
+                    log_info(
+                        f"[StageEngine] Stage '{stage.name}' failed: {error}; "
+                        f"preserving {len(all_findings)} findings from earlier stages"
+                    )
+                all_findings = list(preserved_findings)
+                continue
+
+            if result is None:
+                result = []
+
+            if not isinstance(result, list):
+                log_info(
+                    f"[StageEngine] Stage '{stage.name}' returned an unexpected result type; "
+                    f"preserving {len(all_findings)} findings from earlier stages"
+                )
+                all_findings = list(preserved_findings)
                 continue
 
             if result:
-                if not isinstance(result, list):
-                    raise TypeError(
-                        f"Stage '{stage.name}' must return List[Finding]"
-                    )
                 all_findings.extend(result)
+
+            preserved_findings = list(all_findings)
 
             total_percent += stage.percent_allocation
 

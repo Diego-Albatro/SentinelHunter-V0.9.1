@@ -15,10 +15,10 @@ class SecurityHeadersModule:
     def __init__(self, request_engine):
         self.request_engine = request_engine
 
-    def detect(self, target):
+    def detect(self, target, baseline_response=None):
         findings = []
 
-        response = self.request_engine.get(target)
+        response = baseline_response or self.request_engine.get(target)
         if not response:
             return findings
 

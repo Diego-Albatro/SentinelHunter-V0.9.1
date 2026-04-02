@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import time
+import uuid
 
 from core.request_budget import RequestBudget
 from core.adaptive_profile import AdaptiveScanProfile
@@ -31,6 +32,11 @@ from core.idor_detector import IDORDetector
 from core.waf_bypass import WAFBypassEngine
 from core.modules.open_redirect import OpenRedirectModule
 from core.stages.passive_stage import PassiveStage
+
+try:
+    from core.param_fuzz_weighting import rank_params
+except Exception:
+    rank_params = None
 
 
 # ==========================================================
@@ -101,6 +107,46 @@ def build_params(base_params, target_param, payload, default="1"):
     new_params[target_param] = [payload]
 
     return new_params
+
+
+def rank_param_names(param_names, source="", reflected=False, context=""):
+    ordered_names = list(dict.fromkeys(
+        str(name).strip()
+        for name in list(param_names or [])
+        if str(name or "").strip()
+    ))
+
+    if not ordered_names or rank_params is None:
+        return ordered_names, {"high": 0, "medium": 0, "low": 0}
+
+    ranked_entries = rank_params([
+        {
+            "name": name,
+            "source": source,
+            "reflected": reflected,
+            "context": context,
+        }
+        for name in ordered_names
+    ])
+
+    ranked_names = []
+    counts = {"high": 0, "medium": 0, "low": 0}
+
+    for entry in ranked_entries:
+        name = str(entry.get("name") or "").strip()
+        if not name or name in ranked_names:
+            continue
+
+        ranked_names.append(name)
+        priority = str(entry.get("fuzz_priority") or "low").lower()
+        if priority not in counts:
+            priority = "low"
+        counts[priority] += 1
+
+    if len(ranked_names) != len(ordered_names):
+        return ordered_names, {"high": 0, "medium": 0, "low": 0}
+
+    return ranked_names, counts
 
 
 def decode_base64(data):
@@ -426,6 +472,9 @@ def build_xss_waf_retry_variants(payload, detected_waf=None):
 # ==========================================================
 
 class ActiveStage:
+    BALANCED_URL_TIME_CAP_SECONDS = 10
+    BALANCED_URL_REQUEST_TIMEOUT_SECONDS = 5
+    BALANCED_API_REQUEST_TIMEOUT_SECONDS = 4
     VOLATILE_RESPONSE_HEADERS = {
         "date",
         "content-length",
@@ -639,7 +688,7 @@ class ActiveStage:
 
         return final_context, escaped
 
-    def should_skip_active_target(self, target):
+    def classify_active_target(self, target, response_headers=None):
         path = urlparse(target).path.lower()
 
         static_exts = (
@@ -648,7 +697,27 @@ class ActiveStage:
             ".map", ".webp", ".mp4", ".mp3", ".pdf"
         )
 
-        return path.endswith(static_exts)
+        content_type = normalize_content_type(
+            (response_headers or {}).get("Content-Type", "")
+        )
+
+        if path.endswith(static_exts):
+            return "static"
+
+        if (
+            path.endswith(".json")
+            or path == "/api"
+            or path.startswith("/api/")
+            or "/api/" in path
+            or content_type == "application/json"
+            or content_type.endswith("+json")
+        ):
+            return "api"
+
+        return "html"
+
+    def should_skip_active_target(self, target, response_headers=None):
+        return self.classify_active_target(target, response_headers) == "static"
 
 
 
@@ -660,10 +729,53 @@ class ActiveStage:
 
         findings = []
         seen_fingerprints = set()
+        scan_url_batch_size = int(getattr(profile, "scan_url_batch_size", 0) or 0)
+        is_single_url_batch = scan_url_batch_size == 1
+        target_kind = self.classify_active_target(target)
 
-        if self.should_skip_active_target(target):
-            log_info(f"[Active] Skipping non-HTML/static target: {target}")
+        if target_kind == "static":
+            log_info("[Active] Skipped static asset active scan")
             return findings
+
+        active_request_engine = request_engine.clone()
+        reduced_api_scan = self.mode == "balanced" and target_kind == "api"
+
+        if self.mode == "balanced":
+            active_request_engine.timeout = min(
+                getattr(active_request_engine, "timeout", 10),
+                self.BALANCED_URL_REQUEST_TIMEOUT_SECONDS
+            )
+            active_request_engine.retries = 0
+
+        if reduced_api_scan:
+            log_info("[Active] Reduced scan for API endpoint")
+            active_request_engine.timeout = min(
+                getattr(active_request_engine, "timeout", 10),
+                self.BALANCED_API_REQUEST_TIMEOUT_SECONDS
+            )
+            active_request_engine.retries = 0
+
+        url_scan_started_at = time.monotonic()
+        url_time_budget_seconds = None
+        if self.mode == "balanced":
+            url_time_budget_seconds = self.BALANCED_URL_TIME_CAP_SECONDS
+
+        budget_log_state = {"logged": False}
+        budget_log_lock = threading.Lock()
+
+        def time_budget_reached():
+            if self.mode != "balanced" or url_time_budget_seconds is None:
+                return False
+
+            if (time.monotonic() - url_scan_started_at) < url_time_budget_seconds:
+                return False
+
+            with budget_log_lock:
+                if not budget_log_state["logged"]:
+                    log_info("[Active] Time cap reached for URL, moving on")
+                    budget_log_state["logged"] = True
+
+            return True
 
         parsed = urlparse(target)
 
@@ -698,7 +810,12 @@ class ActiveStage:
 
                 # Real URL parameters are authoritative attack surface.
                 # Respect mode caps before ranking/testing.
-                filtered = real_params[:param_limit]
+                ranked_real_params, _ = rank_param_names(
+                    real_params,
+                    source="url/query",
+                    context=parsed.path
+                )
+                filtered = ranked_real_params[:param_limit]
 
                 params = {p: base_params[p] for p in filtered if p in base_params}
 
@@ -718,7 +835,7 @@ class ActiveStage:
 
                 if cache_key not in ActiveStage._path_param_cache:
 
-                    discovery = ParamDiscovery(request_engine)
+                    discovery = ParamDiscovery(active_request_engine)
 
                     if self.mode == "quick":
                         discovered = discovery.discover(
@@ -727,11 +844,25 @@ class ActiveStage:
                             max_findings=2
                         ) or []
                     elif self.mode == "balanced":
-                        discovered = discovery.discover(
-                            target,
-                            max_tests=12,
-                            max_findings=3
-                        ) or []
+                        if is_single_url_batch:
+                            log_info("[Active] Reduced parameter discovery due to single-URL input")
+                            discovered = discovery.discover(
+                                target,
+                                max_tests=4,
+                                max_findings=1
+                            ) or []
+                        elif reduced_api_scan:
+                            discovered = discovery.discover(
+                                target,
+                                max_tests=6,
+                                max_findings=2
+                            ) or []
+                        else:
+                            discovered = discovery.discover(
+                                target,
+                                max_tests=12,
+                                max_findings=3
+                            ) or []
                     else:
                         discovered = discovery.discover(
                             target,
@@ -743,7 +874,12 @@ class ActiveStage:
 
                 discovered_params = ActiveStage._path_param_cache[cache_key]
 
-                filtered = discovered_params[:param_limit]
+                ranked_discovered_params, _ = rank_param_names(
+                    discovered_params,
+                    source="url/query",
+                    context=parsed.path
+                )
+                filtered = ranked_discovered_params[:param_limit]
 
                 params = {p: ["1"] for p in filtered}
 
@@ -758,23 +894,40 @@ class ActiveStage:
         # NEW: Initialize Request Budget (ADDITIVE)
         # ==========================================
         budget = RequestBudget(self.mode)
+        if reduced_api_scan:
+            budget.max_requests = min(budget.max_requests, 60)
 
         # ==========================================
         # NEW: Safe request wrapper (ADDITIVE)
         # ==========================================
         def safe_get(url):
+            if time_budget_reached():
+                return None
+
             if not budget.allow():
                 return None
 
             try:
                 try:
-                    response = request_engine.get(url, use_cache=False)
+                    response = active_request_engine.get(url, use_cache=False)
                 except TypeError:
-                    response = request_engine.get(url)
+                    response = active_request_engine.get(url)
 
                 time.sleep(0.02)
                 return response
 
+            except Exception:
+                return None
+
+        def safe_post(url, **kwargs):
+            if time_budget_reached():
+                return None
+
+            if not budget.allow():
+                return None
+
+            try:
+                return active_request_engine.post(url, **kwargs)
             except Exception:
                 return None
 
@@ -791,6 +944,80 @@ class ActiveStage:
         baseline_body = baseline_response.get("body", "")
         baseline_headers = baseline_response.get("headers", {})
         baseline_status = baseline_response.get("status_code")
+        target_kind = self.classify_active_target(target, baseline_headers)
+
+        if self.mode == "balanced" and target_kind == "api":
+            active_request_engine.timeout = min(
+                getattr(active_request_engine, "timeout", 10),
+                self.BALANCED_API_REQUEST_TIMEOUT_SECONDS
+            )
+            active_request_engine.retries = 0
+            budget.max_requests = min(budget.max_requests, 60)
+            url_time_budget_seconds = self.BALANCED_URL_TIME_CAP_SECONDS
+
+            if not reduced_api_scan:
+                log_info("[Active] Reduced scan for API endpoint")
+                reduced_api_scan = True
+
+        if is_single_url_batch and not params:
+            log_info("[Active] Reduced active scan due to low-input single URL")
+            log_info("[Active] No parameters available for single-URL balanced validation")
+            return findings
+
+        try:
+            baseline_length = len(baseline_body or "")
+
+            if len(params) <= 3:
+                for key, raw_value in list(params.items())[:3]:
+                    if isinstance(raw_value, list):
+                        current_value = str(raw_value[0] or "") if raw_value else ""
+                    else:
+                        current_value = str(raw_value or "")
+
+                    if not current_value.isdigit():
+                        continue
+
+                    numeric_value = int(current_value)
+                    test_values = [
+                        str(numeric_value + 1),
+                        str(max(1, numeric_value - 1))
+                    ]
+                    seen_test_values = set()
+
+                    for test_value in test_values:
+                        if test_value in seen_test_values or test_value == current_value:
+                            continue
+
+                        seen_test_values.add(test_value)
+                        mutated_params = {}
+
+                        for param_name, param_value in params.items():
+                            if isinstance(param_value, list):
+                                mutated_params[param_name] = param_value.copy()
+                            else:
+                                mutated_params[param_name] = [param_value]
+
+                        mutated_params[key] = [test_value]
+                        mutated_url = urlunparse(parsed._replace(
+                            query=urlencode(mutated_params, doseq=True)
+                        ))
+
+                        resp2 = safe_get(mutated_url)
+                        if resp2 is None:
+                            continue
+
+                        mutated_status = resp2.get("status_code")
+                        mutated_length = len(resp2.get("body", "") or "")
+                        status_changed = mutated_status != baseline_status
+                        length_diff = abs(mutated_length - baseline_length)
+
+                        if status_changed or length_diff > (baseline_length * 0.3):
+                            log_info(
+                                f"[DIFF] param={key} value={test_value} "
+                                f"status={mutated_status} len_diff={length_diff}"
+                            )
+        except Exception:
+            pass
 
         # ==========================================
         # WAF Detection from PassiveStage
@@ -834,7 +1061,7 @@ class ActiveStage:
         # PHASE 0 — PATH INJECTION
         # ================================
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not reduced_api_scan and not time_budget_reached():
 
             try:
 
@@ -940,11 +1167,29 @@ class ActiveStage:
         # OPEN REDIRECT VALIDATION
         # ==========================================
 
-        if self.mode != "quick":
+        redirect_signal_names = (
+            "redirect",
+            "return",
+            "return_to",
+            "return_url",
+            "next",
+            "callback",
+            "continue",
+            "url"
+        )
+        redirect_relevant = (
+            any(
+                any(keyword in str(param_name).lower() for keyword in redirect_signal_names)
+                for param_name in base_params.keys()
+            )
+            or any(keyword in parsed.path.lower() for keyword in redirect_signal_names)
+        )
+
+        if self.mode != "quick" and not time_budget_reached() and (not reduced_api_scan or redirect_relevant):
 
             try:
-                redirect_engine = request_engine.clone()
-                redirect_engine.timeout = min(getattr(request_engine, "timeout", 10), 5)
+                redirect_engine = active_request_engine.clone()
+                redirect_engine.timeout = min(getattr(active_request_engine, "timeout", 10), 5)
                 redirect_engine.retries = 0
 
                 redirect_module = OpenRedirectModule(redirect_engine)
@@ -1107,7 +1352,7 @@ class ActiveStage:
             "unsupported": 0
         }
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not time_budget_reached():
             forms = FormParser.extract_forms(baseline_body, target)
 
             if forms:
@@ -1159,16 +1404,25 @@ class ActiveStage:
                 )
                 log_info("[ContentType] Mutation strategy: skip-unsupported-form-encoding")
 
+        has_body_parameter_surface = bool(
+            json_mutation_targets
+            or any(form.get("params") for form in forms)
+        )
+
+        if self.mode == "balanced" and not params and not has_body_parameter_surface:
+            log_info("[Active] Skipped heavy checks (no parameters)")
+            return findings
+
         # ==========================================
         # JSON API INJECTION
         # ==========================================
 
-        if self.mode != "quick" and json_mutation_targets:
+        if self.mode != "quick" and json_mutation_targets and not time_budget_reached():
 
             baseline_json_body = baseline_body
 
             if self.mode == "balanced":
-                json_target_limit = 6
+                json_target_limit = 3 if reduced_api_scan else 6
             else:
                 json_target_limit = 10
 
@@ -1182,7 +1436,7 @@ class ActiveStage:
                 except Exception:
                     continue
 
-                response = request_engine.post(
+                response = safe_post(
                     target,
                     json=test_payload,
                     headers={"Content-Type": "application/json"}
@@ -1234,7 +1488,7 @@ class ActiveStage:
 
         if self.mode != "quick" and json_mutation_targets:
             if self.mode == "balanced":
-                selected_count = min(len(json_mutation_targets), 6)
+                selected_count = min(len(json_mutation_targets), 3 if reduced_api_scan else 6)
             else:
                 selected_count = min(len(json_mutation_targets), 10)
 
@@ -1274,13 +1528,35 @@ class ActiveStage:
         # ==========================================
 
         try:
+            ranked_param_names, priority_counts = rank_param_names(
+                list(params.keys()),
+                source="url/query",
+                context=parsed.path
+            )
 
-            params = ParamRiskRanker.rank(params)
+            if ranked_param_names:
+                ranked_params = {}
+                for name in ranked_param_names:
+                    if name in params and name not in ranked_params:
+                        ranked_params[name] = params[name]
 
-            log_info(f"[Active] Parameters ranked (high-risk first): {list(params.keys())}")
+                if len(ranked_params) == len(params):
+                    params = ranked_params
+                    log_info(
+                        f"[ParamWeighting] Ranked {len(ranked_param_names)} parameters | "
+                        f"high={priority_counts['high']} medium={priority_counts['medium']} "
+                        f"low={priority_counts['low']}"
+                    )
+                else:
+                    raise ValueError("ranked parameter mapping mismatch")
+            else:
+                params = ParamRiskRanker.rank(params)
 
         except Exception:
-            pass
+            try:
+                params = ParamRiskRanker.rank(params)
+            except Exception:
+                pass
 
         # ==========================================
         # COOKIE DISCOVERY
@@ -1295,9 +1571,11 @@ class ActiveStage:
         # COOKIE INJECTION TESTING
         # ==========================================
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not reduced_api_scan and not time_budget_reached():
 
             for raw_cookie in cookies:
+                if time_budget_reached():
+                    break
 
                 try:
                     cookie_name = raw_cookie.split("=")[0]
@@ -1307,8 +1585,8 @@ class ActiveStage:
                 payload = "XSSCOOKIE"
 
                 try:
-                    cookie_engine = request_engine.clone()
-                    cookie_engine.timeout = min(getattr(request_engine, "timeout", 10), 4)
+                    cookie_engine = active_request_engine.clone()
+                    cookie_engine.timeout = min(getattr(active_request_engine, "timeout", 10), 4)
                     cookie_engine.retries = 0
 
                     cookie_engine.set_cookie(
@@ -1348,9 +1626,11 @@ class ActiveStage:
         # POST FORM TESTING
         # ==========================================
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not time_budget_reached():
 
             for form in forms:
+                if time_budget_reached():
+                    break
 
                 if form["method"] != "post":
                     continue
@@ -1361,6 +1641,14 @@ class ActiveStage:
                 if not form_params:
                     continue
 
+                ranked_form_params, _ = rank_param_names(
+                    form_params,
+                    source="form",
+                    context=action
+                )
+                if ranked_form_params:
+                    form_params = ranked_form_params
+
                 base_request_kwargs = build_form_request_kwargs(form, {p: "1" for p in form_params})
 
                 if not base_request_kwargs:
@@ -1369,7 +1657,7 @@ class ActiveStage:
                 log_info(f"[Active] Testing POST form: {action}")
 
                 base_data = dict(base_request_kwargs["data"])
-                baseline_form_response = request_engine.post(action, **base_request_kwargs)
+                baseline_form_response = safe_post(action, **base_request_kwargs)
                 baseline_form_body = ""
                 baseline_form_status = None
 
@@ -1378,6 +1666,8 @@ class ActiveStage:
                     baseline_form_status = baseline_form_response.get("status_code")
 
                 for param in form_params:
+                    if time_budget_reached():
+                        break
 
                     test_data = base_data.copy()
                     test_data[param] = "'"
@@ -1387,7 +1677,7 @@ class ActiveStage:
                     if not test_request_kwargs:
                         continue
 
-                    response = request_engine.post(action, **test_request_kwargs)
+                    response = safe_post(action, **test_request_kwargs)
 
                     if not response:
                         continue
@@ -1435,7 +1725,7 @@ class ActiveStage:
         # HEADER FUZZING
         # ==========================================
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not reduced_api_scan and not time_budget_reached():
 
             header_payloads = {
                 "X-Forwarded-Host": "evil.com",
@@ -1446,11 +1736,13 @@ class ActiveStage:
             }
 
             for header, payload in header_payloads.items():
+                if time_budget_reached():
+                    break
 
                 try:
 
-                    header_engine = request_engine.clone()
-                    header_engine.timeout = min(getattr(request_engine, "timeout", 10), 4)
+                    header_engine = active_request_engine.clone()
+                    header_engine.timeout = min(getattr(active_request_engine, "timeout", 10), 4)
                     header_engine.retries = 0
 
                     header_engine.update_headers({
@@ -1521,7 +1813,7 @@ class ActiveStage:
         # SSRF & RCE Professional Modules
         # ==========================================
 
-        if self.mode != "quick":
+        if self.mode != "quick" and not time_budget_reached():
 
             ssrf_keywords = {
                 "url",
@@ -1657,7 +1949,7 @@ class ActiveStage:
 
             def run_ssrf_detection(ssrf_target, candidate_params):
                 ssrf_detector = SSRFDetector(
-                    request_engine,
+                    active_request_engine,
                     aggressive=self.aggressive_ssrf
                 )
                 findings.extend(ssrf_detector.detect(
@@ -1686,12 +1978,14 @@ class ActiveStage:
                     log_info(f"[Active] SSRF GET form candidates: {len(trimmed_form_targets)}")
 
                     for candidate_param, ssrf_form_url in trimmed_form_targets:
+                        if time_budget_reached():
+                            break
                         run_ssrf_detection(ssrf_form_url, [candidate_param])
             else:
                 log_info("[Active] Skipping SSRF module: no strictly testable SSRF-like inputs")
 
             if should_run_rce:
-                rce_detector = RCEDetector(request_engine)
+                rce_detector = RCEDetector(active_request_engine)
                 findings.extend(rce_detector.detect(target))
             else:
                 log_info("[Active] Skipping RCE module: no RCE-like parameters")
@@ -1716,9 +2010,9 @@ class ActiveStage:
         # JWT DETECTION
         # ==========================================================
 
-        if self.mode in ["balanced", "deep"]:
+        if self.mode in ["balanced", "deep"] and not time_budget_reached():
 
-            auth_header = request_engine.session.headers.get("Authorization")
+            auth_header = active_request_engine.session.headers.get("Authorization")
 
             if auth_header and "Bearer " in auth_header:
 
@@ -1763,14 +2057,14 @@ class ActiveStage:
                             unauth_response = None
 
                             try:
-                                request_engine.session.headers.pop("Authorization", None)
+                                active_request_engine.session.headers.pop("Authorization", None)
                                 unauth_response = safe_get(target)
                             finally:
-                                request_engine.update_headers({
+                                active_request_engine.update_headers({
                                     "Authorization": original_auth
                                 })
 
-                            request_engine.update_headers({
+                            active_request_engine.update_headers({
                                 "Authorization": f"Bearer {forged_token}"
                             })
 
@@ -1830,7 +2124,7 @@ class ActiveStage:
 
                         finally:
                             try:
-                                request_engine.update_headers({
+                                active_request_engine.update_headers({
                                     "Authorization": original_auth
                                 })
                             except Exception:
@@ -1848,6 +2142,9 @@ class ActiveStage:
 
             local_findings = []
             normalized_baseline_body = normalize_body(baseline_body)
+
+            if time_budget_reached():
+                return
 
             log_info(f"[Active] Testing parameter: {param}")
 
@@ -2181,7 +2478,7 @@ class ActiveStage:
 
                         start = time.perf_counter()
 
-                        response = request_engine.get(url, use_cache=False)
+                        response = active_request_engine.get(url, use_cache=False)
 
                         end = time.perf_counter()
 
@@ -2326,7 +2623,7 @@ class ActiveStage:
             # IDOR DETECTION
             # ======================================================
 
-            if self.mode != "quick":
+            if self.mode != "quick" and not time_budget_reached():
 
                 try:
 
@@ -2335,7 +2632,7 @@ class ActiveStage:
                         parsed,
                         dict(base_params),
                         param,
-                        request_engine
+                        active_request_engine
                     )
 
                     if idor_result:
@@ -2978,10 +3275,13 @@ class ActiveStage:
         if not param_list:
             return findings
 
+        if time_budget_reached():
+            return findings
+
         if self.mode == "quick":
             worker_count = min(3, len(param_list))
         elif self.mode == "balanced":
-            worker_count = min(4, len(param_list))
+            worker_count = min(1 if reduced_api_scan else 2, len(param_list))
         else:
             worker_count = min(self.max_workers, len(param_list))
 

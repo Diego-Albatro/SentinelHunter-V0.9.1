@@ -9,6 +9,7 @@ from core.stage_engine import Stage, StageEngine
 from core.request_engine import RequestEngine
 from core.crawler import run_crawler
 from core.scope import ScopeController
+from core.auth_diff import AuthDiffSession, AuthDiffStore, analyze_auth_differences
 from core.result_store import ResultStore
 from core.logger import log_info
 
@@ -35,7 +36,10 @@ class ScanController:
         no_crawl=False,
         feature_groups=None,
         aggressive_ssrf=False,
-        max_urls_override=None
+        max_urls_override=None,
+        auth_headers=None,
+        auth_cookies=None,
+        scan_context_label=None
     ):
         self.target = target
         self.profile = profile
@@ -48,6 +52,12 @@ class ScanController:
             if max_urls_override is not None and int(max_urls_override) > 0
             else None
         )
+        self.auth_headers = dict(auth_headers or {})
+        self.auth_cookies = dict(auth_cookies or {})
+        self.scan_context_label = str(
+            scan_context_label
+            or ("Authenticated" if self.auth_headers or self.auth_cookies else "Unauthenticated")
+        )
 
         self.scan_id = str(uuid.uuid4())
         self.timestamp = datetime.now(timezone.utc).isoformat()
@@ -57,6 +67,13 @@ class ScanController:
         self.progress = 0
         self.status = "initialized"
         self.results = []
+        self.discovered_urls = []
+        self.selected_urls = []
+        self.crawl_stats = {}
+        self.auth_diff_contexts = []
+        self.auth_diff_message = "Auth differential analysis requires multiple contexts"
+        self.auth_diff_compared_endpoints = 0
+        self._auth_diff_session = None
 
         self._lock = threading.Lock()
         self._thread = None
@@ -66,6 +83,74 @@ class ScanController:
 
         # Scan timer
         self._scan_start = None
+
+    def _apply_auth_context(self, request_engine):
+        if request_engine is None:
+            return
+
+        try:
+            if self.auth_headers:
+                request_engine.update_headers(dict(self.auth_headers))
+        except Exception:
+            pass
+
+        if not self.auth_cookies:
+            return
+
+        try:
+            parsed = urlparse(self.target)
+            cookie_domain = parsed.hostname or parsed.netloc or None
+        except Exception:
+            cookie_domain = None
+
+        for cookie_name, cookie_value in self.auth_cookies.items():
+            try:
+                if cookie_domain:
+                    request_engine.session.cookies.set(
+                        cookie_name,
+                        cookie_value,
+                        domain=cookie_domain
+                    )
+                else:
+                    request_engine.session.cookies.set(cookie_name, cookie_value)
+            except Exception:
+                continue
+
+    def _bind_auth_diff_observer(self, request_engine):
+        if request_engine is None or self._auth_diff_session is None:
+            return
+
+        request_engine.response_observer = self._auth_diff_session.record
+        request_engine.request_context = self.scan_context_label
+
+    def _run_auth_differential_analysis(self, target_urls):
+        if self._auth_diff_session is None:
+            return []
+
+        snapshots = self._auth_diff_session.build_snapshots_for_urls(target_urls)
+        store = AuthDiffStore()
+        store.save_context(
+            self.target,
+            self.scan_context_label,
+            snapshots,
+            request_count=self._auth_diff_session.request_count
+        )
+
+        analysis = analyze_auth_differences(
+            self.target,
+            store.get_contexts(self.target)
+        )
+
+        self.auth_diff_contexts = list(analysis.get("available_contexts", []) or [])
+        self.auth_diff_message = str(analysis.get("message", "") or "")
+        self.auth_diff_compared_endpoints = int(
+            analysis.get("compared_endpoints", 0) or 0
+        )
+
+        for event in list(analysis.get("events", []) or []):
+            log_info(event)
+
+        return list(analysis.get("findings", []) or [])
 
     # ---------------------------------------------------------
 
@@ -116,6 +201,10 @@ class ScanController:
         log_info(f"[ScanController] Starting scan {self.scan_id}")
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
+        self._auth_diff_session = AuthDiffSession(
+            self.target,
+            self.scan_context_label
+        )
 
         PassiveStage._endpoint_cache = set()
         ActiveStage._path_param_cache = {}
@@ -131,6 +220,8 @@ class ScanController:
             proxies=None,
             verify_ssl=False
         )
+        self._apply_auth_context(temp_engine)
+        self._bind_auth_diff_observer(temp_engine)
 
         try:
             samples = []
@@ -176,6 +267,8 @@ class ScanController:
             proxies=None,
             verify_ssl=False
         )
+        self._apply_auth_context(request_engine)
+        self._bind_auth_diff_observer(request_engine)
 
         # -----------------------------------------------------
         # Initialize Adaptive Scan Profile (ONCE PER SCAN)
@@ -254,15 +347,28 @@ class ScanController:
                 MODE_URL_LIMITS["balanced"]
             )
 
-            discovered_urls = run_crawler(
+            discovered_urls, crawl_stats = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
                 max_urls=mode_url_limit,
                 session=request_engine.session,
-                scope_controller=scope_controller
+                request_engine=request_engine,
+                scope_controller=scope_controller,
+                return_stats=True,
+                avg_latency=avg_latency
             )
+            self.crawl_stats = dict(crawl_stats or {})
 
             if not discovered_urls:
+                discovered_urls = [self.target]
+
+            fetch_failures = int((crawl_stats or {}).get("fetch_failures", 0) or 0)
+
+            if fetch_failures > 0:
+                log_info(f"[Crawler] Fetch failures observed: {fetch_failures}")
+
+            if len(discovered_urls) <= 1 and fetch_failures > 0:
+                log_info("[Crawler] Fallback to seed URL only")
                 discovered_urls = [self.target]
 
             log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")
@@ -320,6 +426,7 @@ class ScanController:
                 continue
 
         discovered_urls = filtered_urls
+        self.discovered_urls = list(discovered_urls)
 
         # --------------------------------
         # MODE BASED URL LIMIT
@@ -332,6 +439,12 @@ class ScanController:
         )
 
         discovered_urls = discovered_urls[:url_limit]
+        self.selected_urls = list(discovered_urls)
+
+        try:
+            self.profile.scan_url_batch_size = len(discovered_urls)
+        except Exception:
+            pass
 
         log_info(f"[ScanController] URLs discovered total: {total_discovered_before_trim}")
         log_info(f"[ScanController] URL limit for mode '{self.mode}': {url_limit}")
@@ -363,6 +476,13 @@ class ScanController:
 
         except Exception as e:
             log_info(f"[ScanController] Scan error: {e}")
+
+        try:
+            all_findings.extend(
+                self._run_auth_differential_analysis(discovered_urls)
+            )
+        except Exception as e:
+            log_info(f"[Auth Diff] Analysis skipped: {e}")
 
         self.results = self._finalize(all_findings)
 
@@ -403,7 +523,7 @@ class ScanController:
             aggressive_ssrf=self.aggressive_ssrf
         )
 
-        enrichment = EnrichmentStage()
+        enrichment = EnrichmentStage(mode=self.mode)
 
         return [
             Stage(

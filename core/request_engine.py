@@ -45,6 +45,8 @@ class RequestEngine:
         self.requests_per_second = requests_per_second
         self.rate_limiter = RateLimiter(requests_per_second)
         self._response_cache = {}
+        self.response_observer = None
+        self.request_context = None
 
         self.session.headers.update({
             "User-Agent": "SentinelHunter/1.0",
@@ -101,7 +103,14 @@ class RequestEngine:
         )
 
         if use_cache and cache_key in self._response_cache:
-            return self._response_cache[cache_key]
+            cached_result = self._response_cache[cache_key]
+            self._notify_response_observer(
+                method=method,
+                url=url,
+                result=cached_result,
+                from_cache=True
+            )
+            return cached_result
 
         self.rate_limiter.wait()
         attempt = 0
@@ -149,6 +158,13 @@ class RequestEngine:
                 if use_cache:
                     self._response_cache[cache_key] = result
 
+                self._notify_response_observer(
+                    method=method,
+                    url=url,
+                    result=result,
+                    from_cache=False
+                )
+
                 return result
 
             except requests.RequestException as e:
@@ -168,7 +184,31 @@ class RequestEngine:
                     if use_cache:
                         self._response_cache[cache_key] = result
 
+                    self._notify_response_observer(
+                        method=method,
+                        url=url,
+                        result=result,
+                        from_cache=False
+                    )
+
                     return result
+
+    def _notify_response_observer(self, method, url, result, from_cache=False):
+        observer = getattr(self, "response_observer", None)
+
+        if observer is None:
+            return
+
+        try:
+            observer(
+                method=method,
+                url=url,
+                response=dict(result or {}),
+                context=getattr(self, "request_context", None),
+                from_cache=from_cache
+            )
+        except Exception:
+            return
 
     # ---------------------------------------------------------
     # Convenience HTTP methods
@@ -219,4 +259,6 @@ class RequestEngine:
             )
 
         new_engine.session.headers.update(dict(self.session.headers))
+        new_engine.response_observer = self.response_observer
+        new_engine.request_context = self.request_context
         return new_engine
