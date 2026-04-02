@@ -931,6 +931,63 @@ class ActiveStage:
             except Exception:
                 return None
 
+        def run_param_diff(url, params, request_func, baseline_response):
+            if not params or not isinstance(params, dict) or len(params) > 3:
+                return
+
+            baseline_status = baseline_response.get("status_code")
+            baseline_length = len(baseline_response.get("body", "") or "")
+
+            for key, raw_value in list(params.items())[:3]:
+                if isinstance(raw_value, list):
+                    current_value = str(raw_value[0] or "") if raw_value else ""
+                else:
+                    current_value = str(raw_value or "")
+
+                if not current_value.isdigit():
+                    continue
+
+                numeric_value = int(current_value)
+                test_values = [
+                    str(numeric_value + 1),
+                    str(max(1, numeric_value - 1))
+                ]
+                seen_test_values = set()
+
+                for test_value in test_values:
+                    if test_value in seen_test_values or test_value == current_value:
+                        continue
+
+                    seen_test_values.add(test_value)
+                    mutated_params = {}
+
+                    for param_name, param_value in params.items():
+                        if isinstance(param_value, list):
+                            mutated_params[param_name] = param_value.copy()
+                        else:
+                            mutated_params[param_name] = [param_value]
+
+                    mutated_params[key] = [test_value]
+                    resp2 = request_func(url, params=mutated_params)
+                    if resp2 is None:
+                        continue
+
+                    mutated_status = resp2.get("status_code")
+                    mutated_length = len(resp2.get("body", "") or "")
+                    status_changed = mutated_status != baseline_status
+                    length_diff = abs(mutated_length - baseline_length)
+
+                    if status_changed or length_diff > (baseline_length * 0.3):
+                        log_info(
+                            f"[DIFF] param={key} value={test_value} "
+                            f"status={mutated_status} len_diff={length_diff}"
+                        )
+
+        def request_with_params(url, params=None):
+            request_parsed = urlparse(url)
+            request_query = urlencode(dict(params or {}), doseq=True)
+            request_url = urlunparse(request_parsed._replace(query=request_query))
+            return safe_get(request_url)
 
 
         # ==========================================
@@ -940,6 +997,12 @@ class ActiveStage:
 
         if baseline_response is None:
             return findings
+
+        try:
+            if params and isinstance(params, dict):
+                run_param_diff(target, params, request_with_params, baseline_response)
+        except Exception:
+            pass
 
         baseline_body = baseline_response.get("body", "")
         baseline_headers = baseline_response.get("headers", {})
@@ -963,61 +1026,6 @@ class ActiveStage:
             log_info("[Active] Reduced active scan due to low-input single URL")
             log_info("[Active] No parameters available for single-URL balanced validation")
             return findings
-
-        try:
-            baseline_length = len(baseline_body or "")
-
-            if len(params) <= 3:
-                for key, raw_value in list(params.items())[:3]:
-                    if isinstance(raw_value, list):
-                        current_value = str(raw_value[0] or "") if raw_value else ""
-                    else:
-                        current_value = str(raw_value or "")
-
-                    if not current_value.isdigit():
-                        continue
-
-                    numeric_value = int(current_value)
-                    test_values = [
-                        str(numeric_value + 1),
-                        str(max(1, numeric_value - 1))
-                    ]
-                    seen_test_values = set()
-
-                    for test_value in test_values:
-                        if test_value in seen_test_values or test_value == current_value:
-                            continue
-
-                        seen_test_values.add(test_value)
-                        mutated_params = {}
-
-                        for param_name, param_value in params.items():
-                            if isinstance(param_value, list):
-                                mutated_params[param_name] = param_value.copy()
-                            else:
-                                mutated_params[param_name] = [param_value]
-
-                        mutated_params[key] = [test_value]
-                        mutated_url = urlunparse(parsed._replace(
-                            query=urlencode(mutated_params, doseq=True)
-                        ))
-
-                        resp2 = safe_get(mutated_url)
-                        if resp2 is None:
-                            continue
-
-                        mutated_status = resp2.get("status_code")
-                        mutated_length = len(resp2.get("body", "") or "")
-                        status_changed = mutated_status != baseline_status
-                        length_diff = abs(mutated_length - baseline_length)
-
-                        if status_changed or length_diff > (baseline_length * 0.3):
-                            log_info(
-                                f"[DIFF] param={key} value={test_value} "
-                                f"status={mutated_status} len_diff={length_diff}"
-                            )
-        except Exception:
-            pass
 
         # ==========================================
         # WAF Detection from PassiveStage
