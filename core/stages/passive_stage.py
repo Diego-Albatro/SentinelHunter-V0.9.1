@@ -1,3 +1,6 @@
+import base64
+import json
+import re
 import uuid
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
@@ -8,6 +11,145 @@ from core.form_parser import FormParser
 from core.js_endpoint_extractor import JSEndpointExtractor
 from core.logger import log_info
 from core.waf_detector import WAFDetector
+
+
+CONFIG_CONTAINER_MARKERS = (
+    "__config__",
+    "window.__config__",
+    "__flags__",
+    "window.__flags__",
+    "__next_data__",
+    "__preloaded_state__"
+)
+CONFIG_KEY_MARKERS = (
+    "apikey",
+    "clientid",
+    "baseurl"
+)
+CONFIG_SERVICE_MARKERS = (
+    "auth",
+    "api",
+    "cart",
+    "profile",
+    "redsky"
+)
+SERVICE_URL_RE = re.compile(
+    r"https?://[a-z0-9._/-]*(auth|api|cart|profile|redsky)[a-z0-9._/-]*",
+    re.IGNORECASE
+)
+COOKIE_HEADER_SPLIT_RE = re.compile(r",(?=\s*[^;,=\s]+=)")
+
+
+def try_decode_jwt_header(token: str):
+    try:
+        raw_token = str(token or "").strip().strip('"').strip("'")
+        parts = raw_token.split(".")
+        if len(parts) < 2:
+            return None
+
+        header_segment = parts[0]
+        padding = "=" * (-len(header_segment) % 4)
+        decoded = base64.urlsafe_b64decode(header_segment + padding)
+        payload = json.loads(decoded.decode("utf-8", errors="replace"))
+
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        return None
+
+    return None
+
+
+def _extract_set_cookie_pairs(response):
+    set_cookie_headers = []
+    response = response or {}
+    headers = response.get("headers", {}) or {}
+    explicit_set_cookie = response.get("set_cookie")
+
+    def add_cookie_values(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                add_cookie_values(item)
+            return
+
+        if not value:
+            return
+
+        cookie_text = str(value)
+        lines = [line.strip() for line in cookie_text.splitlines() if line.strip()]
+
+        if lines:
+            for line in lines:
+                set_cookie_headers.extend(
+                    segment.strip()
+                    for segment in COOKIE_HEADER_SPLIT_RE.split(line)
+                    if segment.strip()
+                )
+        else:
+            set_cookie_headers.extend(
+                segment.strip()
+                for segment in COOKIE_HEADER_SPLIT_RE.split(cookie_text)
+                if segment.strip()
+            )
+
+    add_cookie_values(explicit_set_cookie)
+
+    for key, value in headers.items():
+        if str(key or "").lower() != "set-cookie":
+            continue
+
+        add_cookie_values(value)
+
+    deduped_headers = []
+    seen = set()
+    for header in set_cookie_headers:
+        if header in seen:
+            continue
+        seen.add(header)
+        deduped_headers.append(header)
+
+    cookie_pairs = []
+    seen_pairs = set()
+
+    for header in deduped_headers:
+        cookie_pair = str(header).split(";", 1)[0].strip()
+        if "=" not in cookie_pair:
+            continue
+
+        cookie_name, cookie_value = cookie_pair.split("=", 1)
+        cookie_name = cookie_name.strip() or "cookie"
+        cookie_value = cookie_value.strip()
+        pair_key = (cookie_name.lower(), cookie_value)
+
+        if pair_key in seen_pairs:
+            continue
+
+        seen_pairs.add(pair_key)
+        cookie_pairs.append((cookie_name, cookie_value))
+
+    return cookie_pairs
+
+
+def _detect_client_config_exposure(body):
+    lower_body = str(body or "").lower()
+
+    for marker in CONFIG_CONTAINER_MARKERS:
+        index = lower_body.find(marker)
+        if index == -1:
+            continue
+
+        snippet = lower_body[max(0, index - 200): index + 4000]
+        found_keys = [key for key in CONFIG_KEY_MARKERS if key in snippet]
+        found_services = [key for key in CONFIG_SERVICE_MARKERS if key in snippet]
+        service_match = SERVICE_URL_RE.search(snippet)
+
+        if found_keys and (found_services or service_match):
+            summary_parts = list(dict.fromkeys(found_keys[:2] + found_services[:2]))
+            if service_match:
+                summary_parts.append(service_match.group(0))
+            return marker, summary_parts
+
+    return None, []
 
 
 class PassiveStage:
@@ -102,12 +244,24 @@ class PassiveStage:
 
         try:
 
-            baseline_response = request_engine.get(target)
+            parsed_url = urlparse(target)
+
+            # strip query for baseline request
+            clean_target = urlunparse(parsed_url._replace(query=""))
+
+            baseline_response = request_engine.get(clean_target)
+            log_info(f"[DEBUG JWT] target={target}")
+            log_info(f"[DEBUG JWT] baseline_response_type={type(baseline_response).__name__}")
+            log_info(f"[DEBUG JWT] baseline_response_keys={list((baseline_response or {}).keys())}")
+            log_info(f"[DEBUG JWT] raw_set_cookie_field={repr((baseline_response or {}).get('set_cookie'))[:500]}")
+            log_info(f"[DEBUG JWT] header_keys={list((((baseline_response or {}).get('headers')) or {}).keys())}")
 
             if baseline_response:
 
                 headers = baseline_response.get("headers", {})
                 body = baseline_response.get("body", "")
+                if not hasattr(profile, "_passive_global_keys"):
+                    profile._passive_global_keys = set()
 
                 try:
                     if not hasattr(profile, "_baseline_responses_by_url"):
@@ -133,6 +287,94 @@ class PassiveStage:
                         profile.detected_waf = waf
                     except Exception:
                         pass
+
+                seen_cookie_names = set()
+                cookie_pairs = _extract_set_cookie_pairs(baseline_response)
+                log_info(f"[DEBUG JWT] extracted_cookie_pairs_count={len(cookie_pairs)}")
+
+                for cookie_name, cookie_value in cookie_pairs:
+                    jwt_key = ("unsigned_jwt_cookie_exposed", cookie_name.lower())
+                    log_info(
+                        f"[DEBUG JWT] cookie_name={cookie_name} "
+                        f"parts={len(str(cookie_value).split('.'))} "
+                        f"dedup_seen={cookie_name in seen_cookie_names} "
+                        f"global_seen={jwt_key in profile._passive_global_keys}"
+                    )
+
+                    if cookie_name in seen_cookie_names or jwt_key in profile._passive_global_keys:
+                        continue
+
+                    header_payload = try_decode_jwt_header(cookie_value)
+                    log_info(f"[DEBUG JWT] decoded_header for {cookie_name} => {header_payload}")
+
+                    if not header_payload:
+                        continue
+
+                    alg_value = str(header_payload.get("alg") or "").strip().lower()
+                    log_info(f"[DEBUG JWT] alg_value for {cookie_name} => {alg_value}")
+
+                    if alg_value != "none":
+                        continue
+
+                    seen_cookie_names.add(cookie_name)
+                    base = get_base_score("medium")
+                    confidence = 0.85
+                    risk = calculate_risk(base, confidence)
+
+                    finding = validate_finding(Finding(
+                        vuln_type="unsigned_jwt_cookie_exposed",
+                        severity="medium",
+                        parameter=cookie_name,
+                        url=target,
+                        confidence=confidence,
+                        risk_score=risk,
+                        evidence=(
+                            f"{cookie_name} JWT-like cookie uses alg={alg_value}; "
+                            f"manual validation required"
+                        )
+                    ))
+                    log_info(f"[DEBUG JWT] validate_finding result for {cookie_name} => {finding}")
+
+                    if finding is not None:
+                        findings.append(finding)
+                        profile._passive_global_keys.add(jwt_key)
+                        log_info(f"[DEBUG JWT] EMITTED unsigned_jwt_cookie_exposed for {cookie_name}")
+                    else:
+                        log_info(f"[DEBUG JWT] DROPPED unsigned_jwt_cookie_exposed for {cookie_name}")
+
+                config_marker, config_signals = _detect_client_config_exposure(body)
+                config_key = ("client_config_exposure", config_marker or "config")
+                config_already_emitted = any(
+                    key[0] == "client_config_exposure"
+                    for key in profile._passive_global_keys
+                    if isinstance(key, tuple) and key
+                )
+
+                if (
+                    config_marker
+                    and config_signals
+                    and config_key not in profile._passive_global_keys
+                    and not config_already_emitted
+                ):
+                    base = get_base_score("low")
+                    confidence = 0.8
+                    risk = calculate_risk(base, confidence)
+
+                    finding = validate_finding(Finding(
+                        vuln_type="client_config_exposure",
+                        severity="low",
+                        parameter=config_marker,
+                        url=target,
+                        confidence=confidence,
+                        risk_score=risk,
+                        evidence=(
+                            f"Client-side config exposes service topology and identifiers "
+                            f"({', '.join(config_signals[:4])}); review trust boundaries and key scope"
+                        )
+                    ))
+                    if finding is not None:
+                        findings.append(finding)
+                        profile._passive_global_keys.add(config_key)
 
         except Exception:
             pass

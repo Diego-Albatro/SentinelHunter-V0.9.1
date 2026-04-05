@@ -1,0 +1,15 @@
+HTTP/1.1 301 Moved Permanently
+Connection: close
+Content-Length: 0
+Server: Varnish
+Retry-After: 0
+Location: https://www.target.com/pl/1
+Accept-Ranges: bytes
+Date: Thu, 02 Apr 2026 20:33:13 GMT
+Via: 1.1 varnish
+X-Served-By: cache-ccu830049-CCU
+X-Cache: HIT
+X-Cache-Hits: 0
+X-Timer: S1775161994.608594,VS0,VE0
+Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+

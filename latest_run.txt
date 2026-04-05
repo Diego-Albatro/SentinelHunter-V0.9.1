@@ -1,0 +1,89 @@
+2026-04-04 23:51:32,011 - INFO - [ScanController] Starting scan c73e0f8c-376c-4205-9d07-20ab0998d12e
+2026-04-04 23:51:32,012 - INFO - [ScanController] Target: https://target.com
+2026-04-04 23:51:32,012 - INFO - [ScanController] Mode: balanced
+2026-04-04 23:51:32,012 - INFO - [ScanController] Scan context: Multi-context (Auth enabled)
+2026-04-04 23:51:32,012 - INFO - [ScanController] Measuring baseline latency
+2026-04-04 23:51:33,823 - INFO - [ScanController] Average latency: 1.811s
+2026-04-04 23:51:33,823 - INFO - [ScanController] Request scaling -> 3 rps | retries=1
+2026-04-04 23:51:33,824 - INFO - [ScanController] Stage timeouts -> passive:60s active:240s
+2026-04-04 23:51:33,824 - INFO - [Crawler] Starting crawl (depth=1)
+2026-04-04 23:51:33,824 - INFO - [Crawler] Seed fetch using shared HTTP client
+2026-04-04 23:51:36,075 - INFO - [Crawler] Fetch completed in 1.747 seconds
+2026-04-04 23:51:36,075 - INFO - [Crawler] Seed fetch succeeded via shared request path
+2026-04-04 23:51:36,112 - INFO - [Crawler] Extracted 57 links from HTML
+2026-04-04 23:51:36,116 - INFO - [Crawler] Script tags found: 75 (external=64 inline=11)
+2026-04-04 23:51:36,118 - INFO - [Crawler] Inline JS extraction ran but produced 0 endpoints
+2026-04-04 23:51:36,119 - INFO - [Crawler] External script tags found but no same-origin script files were queued
+    (third_party=64 out_of_scope=0 duplicate=0 missing_src=0 invalid_scheme=0)
+2026-04-04 23:51:36,121 - INFO - [Crawler] Filtered actionable URLs: 66/66
+2026-04-04 23:51:36,121 - INFO - [Crawler] Observed discovery buckets: html=51 forms=1 js_files=0 js_endpoints=10
+    param_urls=23 fallback=0
+2026-04-04 23:51:36,121 - INFO - [Crawler] Parameter URL quality buckets: high=0 neutral=8 low=15
+2026-04-04 23:51:36,121 - INFO - [Crawler] Preserving explicit target URL in final selection
+2026-04-04 23:51:36,121 - INFO - [Crawler] Crawl finished. URLs collected: 20
+2026-04-04 23:51:36,122 - INFO - [Crawler] Discovery summary: visited=66 html_pages=1 link_candidates=55
+    js_url_candidates=10 js_endpoint_candidates=0 script_file_candidates=0 non_html=0 fetch_failures=0
+2026-04-04 23:51:36,122 - INFO - [Crawler] Parameterized URLs discovered: 23
+2026-04-04 23:51:36,122 - INFO - [Crawler] URLs discovered by crawler: 20
+2026-04-04 23:51:36,122 - INFO - [Crawler] Effective URL list size: 20
+2026-04-04 23:51:36,122 - INFO - [ScanController] URLs discovered total: 20
+2026-04-04 23:51:36,122 - INFO - [ScanController] URL limit for mode 'balanced': 20
+2026-04-04 23:51:36,122 - INFO - [ScanController] URLs selected for scan: 20
+2026-04-04 23:51:36,122 - INFO - [ScanController] Initializing scan stages
+2026-04-04 23:51:36,122 - INFO - [ScanController] Final URL batch size: 20
+2026-04-04 23:51:36,122 - INFO - [ScanController] Scanning URL 1/20: https://target.com
+2026-04-04 23:51:37,719 - INFO - [DEBUG JWT] target=https://target.com
+2026-04-04 23:51:37,719 - INFO - [DEBUG JWT] baseline_response_type=dict
+2026-04-04 23:51:37,719 - INFO - [DEBUG JWT] baseline_response_keys=['status_code', 'headers', 'set_cookie', 'body',
+    'elapsed', 'url']
+2026-04-04 23:51:37,719 - INFO - [DEBUG JWT] raw_set_cookie_field=['sapphire=1; Max-Age=2629746; Expires=Tue, 05 May
+    2026 04:20:42 GMT; Path=/; Domain=.target.com; Secure; SameSite=None',
+    'TealeafAkaSid=EYfrV6NJG_ifwcuIv1okgdT2i7XJXT3H; Expires=Mon, 04 May 2026 17:51:37 GMT; Path=/; Domain=target.com;']
+2026-04-04 23:51:37,719 - INFO - [DEBUG JWT] header_keys=['Connection', 'content-encoding', 'content-type',
+    'accept-ranges', 'cache-control', 'x-content-type-options', 'referrer-policy', 'etag', 'x-frame-options', 'Date',
+    'Vary', 'Content-Security-Policy', 'Strict-Transport-Security', 'Set-Cookie', 'transfer-encoding']
+2026-04-04 23:51:37,722 - INFO - [DEBUG JWT] extracted_cookie_pairs_count=2
+2026-04-04 23:51:37,722 - INFO - [DEBUG JWT] cookie_name=sapphire parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:51:37,722 - INFO - [DEBUG JWT] decoded_header for sapphire => None
+2026-04-04 23:51:37,723 - INFO - [DEBUG JWT] cookie_name=TealeafAkaSid parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:51:37,723 - INFO - [DEBUG JWT] decoded_header for TealeafAkaSid => None
+2026-04-04 23:51:37,724 - INFO - [Progress] Passive Analysis -> 30%
+2026-04-04 23:52:01,759 - INFO - [Progress] Active Scanning -> 80%
+2026-04-04 23:52:09,775 - INFO - [Progress] Enrichment -> 100%
+2026-04-04 23:52:09,776 - INFO - [ScanController] Scanning URL 2/20: https://target.com/s
+2026-04-04 23:52:11,229 - INFO - [DEBUG JWT] target=https://target.com/s
+2026-04-04 23:52:11,272 - INFO - [DEBUG JWT] baseline_response_type=dict
+2026-04-04 23:52:11,272 - INFO - [DEBUG JWT] baseline_response_keys=['status_code', 'headers', 'set_cookie', 'body',
+    'elapsed', 'url']
+2026-04-04 23:52:11,272 - INFO - [DEBUG JWT] raw_set_cookie_field=['sapphire=1; Max-Age=2629746; Expires=Tue, 05 May
+    2026 04:21:16 GMT; Path=/; Domain=.target.com; Secure; SameSite=None',
+    'TealeafAkaSid=EYfrV6NJG_ifwcuIv1okgdT2i7XJXT3H; Expires=Mon, 04 May 2026 17:52:11 GMT; Path=/; Domain=target.com;']
+2026-04-04 23:52:11,272 - INFO - [DEBUG JWT] header_keys=['Connection', 'content-encoding', 'content-type',
+    'accept-ranges', 'cache-control', 'x-content-type-options', 'referrer-policy', 'etag', 'x-frame-options', 'Date',
+    'Vary', 'Content-Security-Policy', 'Strict-Transport-Security', 'Set-Cookie', 'transfer-encoding']
+2026-04-04 23:52:11,273 - INFO - [DEBUG JWT] extracted_cookie_pairs_count=2
+2026-04-04 23:52:11,273 - INFO - [DEBUG JWT] cookie_name=sapphire parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:52:11,273 - INFO - [DEBUG JWT] decoded_header for sapphire => None
+2026-04-04 23:52:11,274 - INFO - [DEBUG JWT] cookie_name=TealeafAkaSid parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:52:11,274 - INFO - [DEBUG JWT] decoded_header for TealeafAkaSid => None
+2026-04-04 23:52:11,274 - INFO - [Progress] Passive Analysis -> 30%
+2026-04-04 23:52:30,519 - INFO - [Progress] Active Scanning -> 80%
+2026-04-04 23:52:38,532 - INFO - [Progress] Enrichment -> 100%
+2026-04-04 23:52:38,533 - INFO - [ScanController] Scanning URL 3/20: https://target.com/circle
+2026-04-04 23:52:40,263 - INFO - [DEBUG JWT] target=https://target.com/circle
+2026-04-04 23:52:40,264 - INFO - [DEBUG JWT] baseline_response_type=dict
+2026-04-04 23:52:40,264 - INFO - [DEBUG JWT] baseline_response_keys=['status_code', 'headers', 'set_cookie', 'body',
+    'elapsed', 'url']
+2026-04-04 23:52:40,264 - INFO - [DEBUG JWT] raw_set_cookie_field=['sapphire=1; Max-Age=2629746; Expires=Tue, 05 May
+    2026 04:21:45 GMT; Path=/; Domain=.target.com; Secure; SameSite=None',
+    'TealeafAkaSid=EYfrV6NJG_ifwcuIv1okgdT2i7XJXT3H; Expires=Mon, 04 May 2026 17:52:40 GMT; Path=/; Domain=target.com;']
+2026-04-04 23:52:40,264 - INFO - [DEBUG JWT] header_keys=['Connection', 'Content-Length', 'content-type',
+    'cache-control', 'accept-ranges', 'x-content-type-options', 'referrer-policy', 'age', 'etag', 'x-frame-options',
+    'content-encoding', 'Date', 'Vary', 'Content-Security-Policy', 'Strict-Transport-Security', 'Set-Cookie']
+2026-04-04 23:52:40,266 - INFO - [DEBUG JWT] extracted_cookie_pairs_count=2
+2026-04-04 23:52:40,266 - INFO - [DEBUG JWT] cookie_name=sapphire parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:52:40,266 - INFO - [DEBUG JWT] decoded_header for sapphire => None
+2026-04-04 23:52:40,266 - INFO - [DEBUG JWT] cookie_name=TealeafAkaSid parts=1 dedup_seen=False global_seen=False
+2026-04-04 23:52:40,266 - INFO - [DEBUG JWT] decoded_header for TealeafAkaSid => None
+2026-04-04 23:52:40,267 - INFO - [Progress] Passive Analysis -> 30%
+^C

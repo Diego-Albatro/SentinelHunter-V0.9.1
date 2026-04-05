@@ -1,7 +1,9 @@
 import time
 import threading
+import logging
 import requests
 import urllib3
+from urllib.parse import urlparse
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -47,10 +49,18 @@ class RequestEngine:
         self._response_cache = {}
         self.response_observer = None
         self.request_context = None
+        self._context_cookie_jars = {
+            "unauth": requests.cookies.RequestsCookieJar(),
+            "user_a": requests.cookies.RequestsCookieJar(),
+            "user_b": requests.cookies.RequestsCookieJar()
+        }
+        self._active_context_name = "unauth"
 
         self.session.headers.update({
-            "User-Agent": "SentinelHunter/1.0",
-            "Accept": "*/*"
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Connection": "keep-alive"
         })
 
     def _build_cache_key(
@@ -90,15 +100,61 @@ class RequestEngine:
         json=None,
         headers=None,
         allow_redirects=True,
-        use_cache=True
+        use_cache=True,
+        context=None
     ):
+        if context is not None:
+            self.use_context(context)
+            self.request_context = str(context)
+
+        request_headers = dict(headers or {})
+        request_auth_key = next(
+            (key for key in request_headers.keys() if str(key).strip().lower() == "authorization"),
+            None
+        )
+        session_auth_value = next(
+            (
+                value for key, value in self.session.headers.items()
+                if str(key).strip().lower() == "authorization"
+            ),
+            None
+        )
+        if request_auth_key is None and session_auth_value:
+            request_headers["Authorization"] = session_auth_value
+
+        cookie_values = {}
+
+        for cookie in self._context_cookie_jars.get(
+            getattr(self, "_active_context_name", "unauth"),
+            requests.cookies.RequestsCookieJar()
+        ):
+            name = str(getattr(cookie, "name", "") or "").strip()
+            value = str(getattr(cookie, "value", "") or "")
+            if name:
+                cookie_values[name] = value
+
+        if not cookie_values:
+            for cookie in self.session.cookies:
+                name = str(getattr(cookie, "name", "") or "").strip()
+                value = str(getattr(cookie, "value", "") or "")
+                if name:
+                    cookie_values[name] = value
+
+        if cookie_values:
+            cookie_header = "; ".join([f"{k}={v}" for k, v in cookie_values.items()])
+            request_headers["Cookie"] = cookie_header
+            self.session.headers["Cookie"] = cookie_header
+        else:
+            request_headers.pop("Cookie", None)
+            self.session.headers.pop("Cookie", None)
+
         cache_key = self._build_cache_key(
             method=method,
             url=url,
             params=params,
             data=data,
             json=json,
-            headers=headers,
+            headers=request_headers,
             allow_redirects=allow_redirects
         )
 
@@ -119,13 +175,31 @@ class RequestEngine:
             start_time = time.time()
 
             try:
+                applied_auth_context = str(
+                    getattr(self, "request_context", None)
+                    or getattr(self, "_active_context_name", "")
+                    or ""
+                ).strip()
+                applied_auth_value = next(
+                    (
+                        value for key, value in request_headers.items()
+                        if str(key).strip().lower() == "authorization"
+                    ),
+                    None
+                )
+                if applied_auth_value and applied_auth_context.lower() not in {"", "unauth", "unauthenticated"}:
+                    logging.getLogger(__name__).info(
+                        "[AUTH CTX] Applied Authorization header for context: %s",
+                        applied_auth_context
+                    )
+
                 response = self.session.request(
                     method=method.upper(),
                     url=url,
                     params=params,
                     data=data,
                     json=json,
-                    headers=headers,
+                    headers=request_headers,
                     timeout=self.timeout,
                     proxies=self.proxies,
                     verify=self.verify_ssl,
@@ -230,6 +304,76 @@ class RequestEngine:
     def clear_cookies(self):
         self.session.cookies.clear()
 
+    def load_cookies(self, context_name, cookies, target=None):
+        context_key = str(context_name or "default")
+        jar = requests.cookies.RequestsCookieJar()
+
+        try:
+            parsed = urlparse(str(target or ""))
+            default_domain = parsed.hostname or parsed.netloc or None
+        except Exception:
+            default_domain = None
+
+        if isinstance(cookies, dict):
+            cookie_items = [
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": default_domain,
+                    "path": "/"
+                }
+                for name, value in dict(cookies or {}).items()
+            ]
+        elif isinstance(cookies, list):
+            cookie_items = list(cookies or [])
+        else:
+            return 0
+
+        loaded = 0
+
+        for item in cookie_items:
+            if not isinstance(item, dict):
+                continue
+
+            name = str(item.get("name") or "").strip()
+            value = str(item.get("value") or "").strip()
+            domain = str(item.get("domain") or default_domain or "").strip() or None
+            path = str(item.get("path") or "/").strip() or "/"
+
+            if not name:
+                continue
+
+            try:
+                if domain:
+                    jar.set(name, value, domain=domain, path=path)
+                else:
+                    jar.set(name, value, path=path)
+                loaded += 1
+            except Exception:
+                continue
+
+        self._context_cookie_jars[context_key] = jar
+        return loaded
+
+    def use_context(self, context_name):
+        context_key = str(context_name or "default")
+        if context_key not in self._context_cookie_jars:
+            self._context_cookie_jars[context_key] = requests.cookies.RequestsCookieJar()
+        self.clear_cookies()
+
+        for cookie in self._context_cookie_jars.get(context_key, []):
+            try:
+                self.session.cookies.set(
+                    cookie.name,
+                    cookie.value,
+                    domain=cookie.domain,
+                    path=cookie.path
+                )
+            except Exception:
+                continue
+
+        self._active_context_name = context_key
+
     def set_proxy(self, proxy_url):
         self.proxies = {
             "http": proxy_url,
@@ -258,7 +402,24 @@ class RequestEngine:
                 domain=cookie.domain
             )
 
+        for context_name, cookie_jar in dict(self._context_cookie_jars or {}).items():
+            copied_jar = requests.cookies.RequestsCookieJar()
+
+            for cookie in cookie_jar:
+                try:
+                    copied_jar.set(
+                        cookie.name,
+                        cookie.value,
+                        domain=cookie.domain,
+                        path=cookie.path
+                    )
+                except Exception:
+                    continue
+
+            new_engine._context_cookie_jars[context_name] = copied_jar
+
         new_engine.session.headers.update(dict(self.session.headers))
         new_engine.response_observer = self.response_observer
         new_engine.request_context = self.request_context
+        new_engine._active_context_name = self._active_context_name
         return new_engine

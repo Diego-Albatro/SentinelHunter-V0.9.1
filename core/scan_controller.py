@@ -39,7 +39,8 @@ class ScanController:
         max_urls_override=None,
         auth_headers=None,
         auth_cookies=None,
-        scan_context_label=None
+        scan_context_label=None,
+        auth_context_profiles=None
     ):
         self.target = target
         self.profile = profile
@@ -54,9 +55,24 @@ class ScanController:
         )
         self.auth_headers = dict(auth_headers or {})
         self.auth_cookies = dict(auth_cookies or {})
+        self.auth_context_profiles = dict(auth_context_profiles or {})
+        self.multi_context_enabled = any(
+            dict(self.auth_context_profiles.get(context_name, {}) or {}).get("headers")
+            or dict(self.auth_context_profiles.get(context_name, {}) or {}).get("authorization")
+            or dict(self.auth_context_profiles.get(context_name, {}) or {}).get("cookies")
+            for context_name in ("user_a", "user_b")
+        )
         self.scan_context_label = str(
             scan_context_label
-            or ("Authenticated" if self.auth_headers or self.auth_cookies else "Unauthenticated")
+            or (
+                "Multi-context (Auth enabled)"
+                if self.multi_context_enabled
+                else (
+                    "Authenticated"
+                    if self.auth_headers or self.auth_cookies
+                    else "Unauthenticated"
+                )
+            )
         )
 
         self.scan_id = str(uuid.uuid4())
@@ -72,6 +88,7 @@ class ScanController:
         self.crawl_stats = {}
         self.auth_diff_contexts = []
         self.auth_diff_message = "Auth differential analysis requires multiple contexts"
+        self.auth_context_sanity_message = ""
         self.auth_diff_compared_endpoints = 0
         self._auth_diff_session = None
 
@@ -89,12 +106,31 @@ class ScanController:
             return
 
         try:
+            request_engine.load_cookies("unauth", {}, target=self.target)
+
+            for context_name in ("user_a", "user_b"):
+                context_profile = dict(self.auth_context_profiles.get(context_name, {}) or {})
+                if context_profile.get("cookies"):
+                    request_engine.load_cookies(
+                        context_name,
+                        context_profile.get("cookies"),
+                        target=self.target
+                    )
+        except Exception:
+            pass
+
+        try:
             if self.auth_headers:
                 request_engine.update_headers(dict(self.auth_headers))
         except Exception:
             pass
 
         if not self.auth_cookies:
+            if self.multi_context_enabled:
+                try:
+                    request_engine.use_context("unauth")
+                except Exception:
+                    pass
             return
 
         try:
@@ -102,6 +138,18 @@ class ScanController:
             cookie_domain = parsed.hostname or parsed.netloc or None
         except Exception:
             cookie_domain = None
+
+        try:
+            loaded = request_engine.load_cookies(
+                self.scan_context_label,
+                dict(self.auth_cookies or {}),
+                target=self.target
+            )
+            if loaded:
+                request_engine.use_context(self.scan_context_label)
+                return
+        except Exception:
+            pass
 
         for cookie_name, cookie_value in self.auth_cookies.items():
             try:
@@ -121,9 +169,106 @@ class ScanController:
             return
 
         request_engine.response_observer = self._auth_diff_session.record
-        request_engine.request_context = self.scan_context_label
+        request_engine.request_context = self._primary_context_label()
 
-    def _run_auth_differential_analysis(self, target_urls):
+    def _primary_context_label(self):
+        if self.multi_context_enabled and not (self.auth_headers or self.auth_cookies):
+            return "Unauthenticated"
+
+        return self.scan_context_label
+
+    def _context_label_for_name(self, context_name):
+        lower_name = str(context_name or "").strip().lower()
+
+        if lower_name == "user_a":
+            return "Authenticated (User A)"
+
+        if lower_name == "user_b":
+            return "Authenticated (User B)"
+
+        return "Unauthenticated"
+
+    def _build_context_engine(self, template_engine, context_name, context_profile):
+        engine = RequestEngine(
+            timeout=getattr(template_engine, "timeout", 10),
+            retries=min(int(getattr(template_engine, "retries", 0) or 0), 1),
+            requests_per_second=getattr(template_engine, "requests_per_second", 20),
+            proxies=getattr(template_engine, "proxies", None),
+            verify_ssl=getattr(template_engine, "verify_ssl", False)
+        )
+        engine.request_context = self._context_label_for_name(context_name)
+
+        try:
+            context_headers = dict(context_profile.get("headers") or {})
+            authorization = str(context_profile.get("authorization") or "").strip()
+            if authorization:
+                context_headers["Authorization"] = authorization
+            if context_headers:
+                engine.update_headers(context_headers)
+        except Exception:
+            pass
+
+        try:
+            if context_name != "unauth":
+                loaded = engine.load_cookies(
+                    context_name,
+                    context_profile.get("cookies"),
+                    target=self.target
+                )
+                if loaded:
+                    engine.use_context(context_name)
+            else:
+                engine.clear_cookies()
+        except Exception:
+            pass
+
+        return engine
+
+    def _capture_additional_auth_contexts(self, target_urls, template_engine):
+        if not target_urls:
+            return set()
+
+        store = AuthDiffStore()
+        captured_contexts = set()
+
+        for context_name in ("unauth", "user_a", "user_b"):
+            context_label = self._context_label_for_name(context_name)
+            if context_label == self._primary_context_label():
+                continue
+
+            context_profile = dict(self.auth_context_profiles.get(context_name, {}) or {})
+            if context_name != "unauth" and not (
+                context_profile.get("headers") or context_profile.get("cookies")
+                or context_profile.get("authorization")
+            ):
+                continue
+
+            try:
+                session = AuthDiffSession(self.target, context_label)
+                replay_engine = self._build_context_engine(
+                    template_engine,
+                    context_name,
+                    context_profile
+                )
+                replay_engine.response_observer = session.record
+                replay_engine.request_context = context_label
+
+                for url in list(target_urls or []):
+                    replay_engine.get(url, use_cache=False)
+
+                store.save_context(
+                    self.target,
+                    context_label,
+                    session.build_snapshots_for_urls(target_urls),
+                    request_count=session.request_count
+                )
+                captured_contexts.add(context_label)
+            except Exception:
+                continue
+
+        return captured_contexts
+
+    def _run_auth_differential_analysis(self, target_urls, request_engine=None):
         if self._auth_diff_session is None:
             return []
 
@@ -131,18 +276,40 @@ class ScanController:
         store = AuthDiffStore()
         store.save_context(
             self.target,
-            self.scan_context_label,
+            self._primary_context_label(),
             snapshots,
             request_count=self._auth_diff_session.request_count
         )
+        captured_contexts = {self._primary_context_label()}
+
+        if request_engine is not None:
+            captured_contexts.update(
+                self._capture_additional_auth_contexts(target_urls, request_engine)
+            )
+
+        current_contexts = {
+            label: context_data
+            for label, context_data in dict(store.get_contexts(self.target) or {}).items()
+            if label in captured_contexts
+        }
 
         analysis = analyze_auth_differences(
             self.target,
-            store.get_contexts(self.target)
+            current_contexts
         )
 
         self.auth_diff_contexts = list(analysis.get("available_contexts", []) or [])
         self.auth_diff_message = str(analysis.get("message", "") or "")
+        self.auth_context_sanity_message = str(
+            next(
+                (
+                    event for event in list(analysis.get("events", []) or [])
+                    if str(event).startswith("[AUTH_DIFF] Auth context sanity checked")
+                    or "Auth context sanity could not be determined" in str(event)
+                ),
+                ""
+            )
+        )
         self.auth_diff_compared_endpoints = int(
             analysis.get("compared_endpoints", 0) or 0
         )
@@ -190,6 +357,7 @@ class ScanController:
         return self.results
 
     # ---------------------------------------------------------
+    
 
     def run(self):
 
@@ -201,9 +369,10 @@ class ScanController:
         log_info(f"[ScanController] Starting scan {self.scan_id}")
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
+        log_info(f"[ScanController] Scan context: {self.scan_context_label}")
         self._auth_diff_session = AuthDiffSession(
             self.target,
-            self.scan_context_label
+            self._primary_context_label()
         )
 
         PassiveStage._endpoint_cache = set()
@@ -479,7 +648,10 @@ class ScanController:
 
         try:
             all_findings.extend(
-                self._run_auth_differential_analysis(discovered_urls)
+                self._run_auth_differential_analysis(
+                    discovered_urls,
+                    request_engine=request_engine
+                )
             )
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")

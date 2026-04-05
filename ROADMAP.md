@@ -218,6 +218,13 @@ Total (commercial-ready desktop product):
 
 Engine stabilization + ScanController abstraction.
 
+## Progress Snapshot
+
+- [x] Stable passive finding dedup / signal cleanup
+- [x] Unsigned JWT cookie detection foundation
+- [x] Request-context profile foundation for authenticated scanning
+- [ ] Auth differential validation upgrade (response similarity / protected-content heuristics)
+
 Next major milestone:
 Sink-aware XSS refinement integrated into active_stage.
 

@@ -1,10 +1,15 @@
+import difflib
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qsl, urlencode, urldefrag, urlparse, urlunparse
+
+from core.features.anomaly_promoter import promote_auth_anomalies
+from core.features.idor_detector import detect_idor_candidates
 
 
 AUTH_DIFF_STORE_PATH = Path.home() / ".sentinelhunter" / "auth_diff_store.json"
@@ -59,6 +64,20 @@ AUTH_SENSITIVE_PATH_TOKENS = (
     "/user",
     "/users"
 )
+LOW_SIGNAL_PUBLIC_PATH_TOKENS = (
+    "/c/",
+    "/pl/",
+    "/deals",
+    "/category"
+)
+PUBLIC_PATH_MARKERS = (
+    "/c/",
+    "/pl/",
+    "/deals",
+    "/weekly-ad",
+    "/gift-registry",
+    "/store-locator"
+)
 IDENTIFIER_TOKEN_LENGTH = 16
 OBJECT_PATH_TOKENS = (
     "user",
@@ -98,6 +117,25 @@ LOW_PRIVILEGE_LABEL_TOKENS = (
     "guest",
     "unauthenticated"
 )
+
+
+def log_info(message):
+    logging.getLogger(__name__).info(str(message or ""))
+
+
+def canonicalize_context_label(label):
+    lower_label = str(label or "").strip().lower()
+
+    if lower_label in {"unauth", "unauthenticated"}:
+        return "Unauthenticated"
+
+    if lower_label in {"user_a", "user a", "authenticated (user a)"}:
+        return "Authenticated (User A)"
+
+    if lower_label in {"user_b", "user b", "authenticated (user b)"}:
+        return "Authenticated (User B)"
+
+    return str(label or "Unauthenticated")
 
 
 def normalize_url(url):
@@ -193,6 +231,26 @@ def _length_delta(left_length, right_length):
 
 def _is_unauthenticated_context(context_label):
     return str(context_label or "").strip().lower() == "unauthenticated"
+
+
+def _is_authenticated_context(context_label):
+    return not _is_unauthenticated_context(context_label)
+
+
+def _is_server_error(status_code):
+    try:
+        return int(status_code) >= 500
+    except Exception:
+        return False
+
+
+def _is_success_or_redirect(status_code):
+    try:
+        code = int(status_code)
+    except Exception:
+        return False
+
+    return 200 <= code < 400
 
 
 def _context_privilege(label):
@@ -337,6 +395,13 @@ def _text_lower(record):
     return " ".join(str(keyword or "") for keyword in keywords).lower()
 
 
+def _auth_only_sensitive_keywords(unauth_record, auth_record):
+    return sorted(
+        set(auth_record.get("sensitive_keywords", []) or [])
+        - set(unauth_record.get("sensitive_keywords", []) or [])
+    )
+
+
 def keyword_hits(text):
     lowered = str(text or "").lower()
     return sum(1 for keyword in SENSITIVE_KEYWORDS if keyword in lowered)
@@ -346,6 +411,240 @@ def _has_sensitive_response_keywords(*records):
     return any(keyword_hits(_text_lower(record)) > 0 for record in records)
 
 
+def _is_low_signal_public_path(url):
+    lowered_path = (urlparse(str(url or "")).path or "/").lower()
+    return any(token in lowered_path for token in LOW_SIGNAL_PUBLIC_PATH_TOKENS)
+
+
+def _normalize_text(body):
+    text = str(body or "")
+    return " ".join(text.lower().split())
+
+
+def _body_length(body):
+    return len(str(body or ""))
+
+
+def _similarity_ratio(a, b):
+    return difflib.SequenceMatcher(None, _normalize_text(a), _normalize_text(b)).ratio()
+
+
+def _record_similarity(left_record, right_record):
+    left_body = dict(left_record or {}).get("body") or ""
+    right_body = dict(right_record or {}).get("body") or ""
+    return _similarity_ratio(left_body, right_body)
+
+
+def _sample_values(values, limit=5):
+    ordered = []
+    for value in values:
+        if value not in ordered:
+            ordered.append(value)
+    return ordered[:limit]
+
+
+def _score_clustered_server_error_anomaly(endpoint_count, has_sensitive_example=False):
+    if endpoint_count >= 5:
+        return {
+            "severity": "high",
+            "confidence": 0.95 if has_sensitive_example else 0.92,
+            "risk_score": 8.6 if has_sensitive_example else 8.2,
+        }
+    if endpoint_count >= 2:
+        return {
+            "severity": "high",
+            "confidence": 0.90 if has_sensitive_example else 0.88,
+            "risk_score": 8.1 if has_sensitive_example else 7.8,
+        }
+    return {
+        "severity": "medium",
+        "confidence": 0.82 if has_sensitive_example else 0.78,
+        "risk_score": 6.9 if has_sensitive_example else 6.5,
+    }
+
+
+def _format_client_ready_auth_diff_summary(finding):
+    finding = dict(finding or {})
+    evidence = str(finding.get("evidence") or "")
+    target_url = str(finding.get("url") or "")
+    severity = str(finding.get("severity") or "").upper() or "MEDIUM"
+    title = str(finding.get("title") or finding.get("type") or "Auth Diff Finding")
+    confidence = finding.get("confidence")
+    risk_score = finding.get("risk_score")
+
+    summary_lines = [
+        f"[{severity}] {title}",
+        f"Target: {target_url}",
+    ]
+
+    if confidence is not None:
+        try:
+            summary_lines.append(f"Confidence: {float(confidence):.2f}")
+        except Exception:
+            summary_lines.append(f"Confidence: {confidence}")
+
+    if risk_score is not None:
+        try:
+            summary_lines.append(f"Risk Score: {float(risk_score):.1f}")
+        except Exception:
+            summary_lines.append(f"Risk Score: {risk_score}")
+
+    if evidence:
+        summary_lines.append("Summary:")
+        summary_lines.append(evidence)
+
+    return "\n".join(summary_lines)
+
+
+def _contains_sensitive_keywords(body):
+    text = _normalize_text(body)
+    sensitive_keywords = (
+        "account",
+        "profile",
+        "email",
+        "user",
+        "order",
+        "orders",
+        "address",
+        "payment",
+        "wallet",
+        "dashboard",
+        "subscription",
+        "signin",
+        "login"
+    )
+    return any(keyword in text for keyword in sensitive_keywords)
+
+
+def _looks_like_public_catalog_path(url):
+    path = urlparse(str(url or "")).path.lower()
+    return any(marker in path for marker in PUBLIC_PATH_MARKERS)
+
+
+def _classify_auth_diff_pair(url, base_label, base_record, compare_label, compare_record):
+    try:
+        base_status = int(base_record.get("status_code"))
+        compare_status = int(compare_record.get("status_code"))
+    except Exception:
+        return None
+
+    base_body = base_record.get("body") or ""
+    compare_body = compare_record.get("body") or ""
+    similarity = _similarity_ratio(base_body, compare_body)
+    len_base = _body_length(base_body)
+    len_compare = _body_length(compare_body)
+    length_delta = abs(len_compare - len_base) / max(max(len_compare, len_base), 1)
+    compare_sensitive = _contains_sensitive_keywords(compare_body)
+    base_sensitive = _contains_sensitive_keywords(base_body)
+    public_catalog = _looks_like_public_catalog_path(url)
+    is_root_path = (urlparse(str(url or "")).path or "/") == "/"
+
+    base_is_unauth = _is_unauthenticated_context(base_label)
+    compare_is_unauth = _is_unauthenticated_context(compare_label)
+    both_authenticated = (not base_is_unauth) and (not compare_is_unauth)
+
+    finding_type = None
+    severity = None
+    confidence = None
+    risk_score = None
+
+    # Dedicated user-state anomaly detector
+    if both_authenticated:
+        if (
+            (_is_server_error(base_status) and _is_success_or_redirect(compare_status))
+            or (_is_server_error(compare_status) and _is_success_or_redirect(base_status))
+        ):
+            if (
+                similarity <= 0.20
+                or length_delta >= 0.50
+                or length_delta >= 0.90
+                or similarity <= 0.10
+                or base_status != compare_status
+            ):
+                failing_context = base_label if _is_server_error(base_status) else compare_label
+                return {
+                    "base_status": base_status,
+                    "compare_status": compare_status,
+                    "similarity": similarity,
+                    "length_delta": length_delta,
+                    "finding_type": "user_state_server_error_anomaly",
+                    "meaningful_diff": True,
+                    "severity": "medium",
+                    "confidence": 0.80,
+                    "risk_score": 6.8,
+                    "failing_context": failing_context
+                }
+
+    # Hard suppress public catalog noise for normal 200/200 comparisons
+    if public_catalog and base_status == 200 and compare_status == 200 and similarity >= 0.94:
+        return {
+            "base_status": base_status,
+            "compare_status": compare_status,
+            "similarity": similarity,
+            "length_delta": length_delta,
+            "finding_type": None,
+            "meaningful_diff": False
+        }
+
+    # Hard suppress root path for generic auth findings
+    if is_root_path:
+        # Only allow server error anomalies
+        if not (base_status >= 500 or compare_status >= 500):
+            return {
+                "base_status": base_status,
+                "compare_status": compare_status,
+                "similarity": similarity,
+                "length_delta": length_delta,
+                "finding_type": None,
+                "meaningful_diff": False
+            }
+
+    # Generic auth/access-control signals only when not dealing with 5xx anomalies
+    status_signal = (
+        base_status != compare_status
+        and not _is_server_error(base_status)
+        and not _is_server_error(compare_status)
+        and 200 in {base_status, compare_status}
+        and any(code in {301, 302, 401, 403} for code in (base_status, compare_status))
+    )
+
+    body_signal = (
+        base_status == 200
+        and compare_status == 200
+        and similarity < 0.98
+        and length_delta >= 0.05
+        and compare_sensitive != base_sensitive
+    )
+
+    strong_body_signal = (
+        base_status == 200
+        and compare_status == 200
+        and similarity < 0.90
+    )
+
+    if status_signal or body_signal or strong_body_signal:
+        finding_type = (
+            "possible_auth_bypass"
+            if base_is_unauth != compare_is_unauth
+            else "possible_access_control_mismatch"
+        )
+        severity = "high" if (status_signal or similarity < 0.90) else "medium"
+        confidence = 0.76 if severity == "high" else 0.64
+        risk_score = 8.1 if severity == "high" else 6.4
+
+    return {
+        "base_status": base_status,
+        "compare_status": compare_status,
+        "similarity": similarity,
+        "length_delta": length_delta,
+        "finding_type": finding_type,
+        "meaningful_diff": bool(status_signal or body_signal or strong_body_signal),
+        "severity": severity,
+        "confidence": confidence,
+        "risk_score": risk_score
+    }
+
+
 def is_strong_auth_signal(unauth_record, auth_record, url):
     try:
         unauth_status = int(unauth_record.get("status_code"))
@@ -353,23 +652,21 @@ def is_strong_auth_signal(unauth_record, auth_record, url):
     except Exception:
         return False
 
+    if _is_low_signal_public_path(url):
+        return False
+
     if unauth_status != auth_status:
-        return True
+        return False
 
     unauth_len = _text_len(unauth_record)
     auth_len = _text_len(auth_record)
     size_diff = abs(auth_len - unauth_len)
+    length_delta = _length_delta(unauth_len, auth_len)
 
-    if size_diff >= 2000:
+    if _auth_only_sensitive_keywords(unauth_record, auth_record):
         return True
 
-    unauth_text = _text_lower(unauth_record)
-    auth_text = _text_lower(auth_record)
-
-    if keyword_hits(auth_text) > keyword_hits(unauth_text):
-        return True
-
-    if is_sensitive_endpoint(url) and size_diff >= 300:
+    if length_delta >= 0.30 and size_diff >= 300:
         return True
 
     return False
@@ -393,23 +690,56 @@ def _has_meaningful_auth_difference(unauth_record, auth_record, url):
     if unauth_record.get("response_hash") == auth_record.get("response_hash"):
         return False
 
-    if abs(_text_len(auth_record) - _text_len(unauth_record)) >= 300:
+    if _auth_only_sensitive_keywords(unauth_record, auth_record):
         return True
 
-    if keyword_hits(_text_lower(auth_record)) != keyword_hits(_text_lower(unauth_record)):
+    if _length_delta(
+        auth_record.get("response_length", 0),
+        unauth_record.get("response_length", 0)
+    ) >= 0.30:
         return True
 
     return False
 
 
 def _is_auth_bypass_signal(url, unauth_record, auth_record):
-    if not (is_sensitive_endpoint(url) or _has_sensitive_response_keywords(unauth_record, auth_record)):
+    try:
+        unauth_status = int(unauth_record.get("status_code"))
+        auth_status = int(auth_record.get("status_code"))
+    except Exception:
         return False
 
-    if not (_is_success_like(unauth_record.get("status_code")) and _is_success_like(auth_record.get("status_code"))):
+    if unauth_status != 200 or auth_status != 200:
         return False
 
-    return _has_meaningful_auth_difference(unauth_record, auth_record, url)
+    left_headers = dict(unauth_record.get("key_headers", {}) or {})
+    right_headers = dict(auth_record.get("key_headers", {}) or {})
+
+    if left_headers.get("content-type") != right_headers.get("content-type"):
+        return False
+
+    unauth_body = unauth_record.get("body")
+    auth_body = auth_record.get("body")
+
+    if not str(unauth_body or "") or not str(auth_body or ""):
+        return False
+
+    len_unauth = _body_length(unauth_body)
+    len_auth = _body_length(auth_body)
+    similarity = _similarity_ratio(unauth_body, auth_body)
+    auth_has_sensitive = _contains_sensitive_keywords(auth_body)
+    unauth_has_sensitive = _contains_sensitive_keywords(unauth_body)
+    public_catalog = _looks_like_public_catalog_path(url)
+
+    if public_catalog and similarity >= 0.97:
+        return False
+
+    return (
+        similarity < 0.98
+        and abs(len_auth - len_unauth) / max(len_auth, 1) >= 0.05
+        and auth_has_sensitive
+        and (auth_has_sensitive != unauth_has_sensitive or similarity < 0.90)
+    )
 
 
 def _difference_is_meaningful(left_record, right_record):
@@ -467,6 +797,7 @@ def build_response_fingerprint(context_label, method, url, response, from_cache=
         "method": str(method or "GET").upper(),
         "url": normalize_url(url),
         "status_code": response.get("status_code"),
+        "body": body_text,
         "response_length": len(body_text),
         "response_hash": _body_hash(body_text),
         "key_headers": _extract_key_headers(headers),
@@ -479,7 +810,7 @@ class AuthDiffSession:
 
     def __init__(self, target, context_label):
         self.target = str(target or "")
-        self.context_label = str(context_label or "Unauthenticated")
+        self.context_label = canonicalize_context_label(context_label)
         self.records = []
         self._lock = Lock()
 
@@ -574,8 +905,9 @@ class AuthDiffStore:
         store = self.load()
         target_key = normalize_target_key(target)
         target_entry = store["targets"].setdefault(target_key, {"contexts": {}})
+        normalized_context_label = canonicalize_context_label(context_label)
 
-        target_entry["contexts"][str(context_label or "Unauthenticated")] = {
+        target_entry["contexts"][normalized_context_label] = {
             "captured_at": datetime.now(timezone.utc).isoformat(),
             "request_count": int(request_count or 0),
             "snapshots": dict(snapshots or {})
@@ -590,9 +922,90 @@ class AuthDiffStore:
         return dict(target_entry.get("contexts", {}) or {})
 
 
+def evaluate_auth_context_sanity(prepared_contexts):
+    result = {
+        "has_unauth": "Unauthenticated" in prepared_contexts,
+        "has_user_a": "Authenticated (User A)" in prepared_contexts,
+        "has_user_b": "Authenticated (User B)" in prepared_contexts,
+        "user_a_distinct": False,
+        "user_b_distinct": False,
+        "users_distinct_from_each_other": False,
+        "checked_endpoints": 0,
+        "message": "Auth context sanity could not be determined"
+    }
+
+    unauth = dict(prepared_contexts.get("Unauthenticated", {}) or {}).get("snapshots", {}) or {}
+    user_a = dict(prepared_contexts.get("Authenticated (User A)", {}) or {}).get("snapshots", {}) or {}
+    user_b = dict(prepared_contexts.get("Authenticated (User B)", {}) or {}).get("snapshots", {}) or {}
+
+    candidate_urls = sorted(set(unauth.keys()) | set(user_a.keys()) | set(user_b.keys()))
+
+    distinct_a_hits = 0
+    distinct_b_hits = 0
+    distinct_ab_hits = 0
+
+    for url in candidate_urls:
+        path = (urlparse(str(url or "")).path or "/").lower()
+        if not any(token in path for token in AUTH_SENSITIVE_PATH_TOKENS):
+            continue
+
+        result["checked_endpoints"] += 1
+
+        unauth_record = unauth.get(url)
+        user_a_record = user_a.get(url)
+        user_b_record = user_b.get(url)
+
+        if unauth_record and user_a_record:
+            try:
+                if int(unauth_record.get("status_code")) != int(user_a_record.get("status_code")):
+                    distinct_a_hits += 1
+                elif _record_similarity(unauth_record, user_a_record) < 0.98:
+                    distinct_a_hits += 1
+            except Exception:
+                pass
+
+        if unauth_record and user_b_record:
+            try:
+                if int(unauth_record.get("status_code")) != int(user_b_record.get("status_code")):
+                    distinct_b_hits += 1
+                elif _record_similarity(unauth_record, user_b_record) < 0.98:
+                    distinct_b_hits += 1
+            except Exception:
+                pass
+
+        if user_a_record and user_b_record:
+            try:
+                if int(user_a_record.get("status_code")) != int(user_b_record.get("status_code")):
+                    distinct_ab_hits += 1
+                elif _record_similarity(user_a_record, user_b_record) < 0.98:
+                    distinct_ab_hits += 1
+            except Exception:
+                pass
+
+    result["user_a_distinct"] = distinct_a_hits > 0
+    result["user_b_distinct"] = distinct_b_hits > 0
+    result["users_distinct_from_each_other"] = distinct_ab_hits > 0
+
+    if result["checked_endpoints"] == 0:
+        result["message"] = "Auth context sanity could not be determined from sensitive endpoints"
+    else:
+        result["message"] = (
+            f"Auth context sanity checked {result['checked_endpoints']} sensitive endpoints | "
+            f"user_a_distinct={result['user_a_distinct']} | "
+            f"user_b_distinct={result['user_b_distinct']} | "
+            f"user_a_vs_user_b_distinct={result['users_distinct_from_each_other']}"
+        )
+
+    return result
+
+
 def analyze_auth_differences(target, stored_contexts):
     def _captured_at_value(context_data):
         return str(dict(context_data or {}).get("captured_at", "") or "")
+
+    events = []
+    log_info("[AUTH_DIFF] Starting auth differential analysis")
+    events.append("[AUTH_DIFF] Starting auth differential analysis")
 
     prepared_contexts = {
         context_label: {
@@ -610,30 +1023,37 @@ def analyze_auth_differences(target, stored_contexts):
         if dict(context_data.get("snapshots", {}) or {})
     }
     available_contexts = sorted(prepared_contexts.keys())
+    sanity = evaluate_auth_context_sanity(prepared_contexts)
+    log_info(f"[AUTH_DIFF] {sanity['message']}")
+    events.append(f"[AUTH_DIFF] {sanity['message']}")
 
-    if len(available_contexts) < 2:
+    if not available_contexts or len(available_contexts) < 2:
+        log_info("[AUTH_DIFF] Skipped: insufficient contexts")
+        events.append("[AUTH_DIFF] Skipped: insufficient contexts")
         return {
             "findings": [],
-            "events": [],
+            "events": events,
             "available_contexts": available_contexts,
             "compared_endpoints": 0,
             "message": "Auth differential analysis requires multiple contexts"
         }
 
-    active_context_label = max(
-        available_contexts,
-        key=lambda label: _captured_at_value(prepared_contexts.get(label))
-    )
-    active_urls = set(
-        dict(prepared_contexts.get(active_context_label, {}).get("snapshots", {}) or {}).keys()
-    )
-    all_urls = sorted(active_urls)
+    all_urls = sorted({
+        snapshot_url
+        for context_data in prepared_contexts.values()
+        for snapshot_url in dict(context_data.get("snapshots", {}) or {}).keys()
+    })
 
     findings = []
-    events = []
     seen_pairs = set()
     seen_findings = set()
-    compared_endpoints = 0
+    compared_count = 0
+    compared_endpoint_urls = set()
+    server_error_anomaly_counts = {}
+    server_error_anomaly_urls = {}
+    server_error_anomaly_examples = {}
+    promotion_records = []
+    idor_records = []
 
     for url in all_urls:
         per_context = {
@@ -645,177 +1065,257 @@ def analyze_auth_differences(target, stored_contexts):
         if len(per_context) < 2:
             continue
 
-        if not _is_sensitive_endpoint(url, *per_context.values()):
-            continue
+        ordered_contexts = sorted(
+            per_context.keys(),
+            key=lambda label: (0 if _is_unauthenticated_context(label) else 1, str(label))
+        )
 
-        compared_endpoints += 1
-
-        unauth_contexts = [
-            context_label
-            for context_label in per_context
-            if _is_unauthenticated_context(context_label)
-        ]
-
-        for unauth_context in unauth_contexts:
-            unauth_record = per_context[unauth_context]
-
-            for other_context in sorted(per_context.keys()):
-                if other_context == unauth_context:
-                    continue
-
-                other_record = per_context[other_context]
-
-                if not _is_auth_bypass_signal(url, unauth_record, other_record):
-                    continue
-
-                normalized_url = normalize_url_for_auth(url)
-                pair_key = (
-                    normalized_url,
-                    unauth_context,
-                    other_context
-                )
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-
-                strong_signal = is_strong_auth_signal(unauth_record, other_record, url)
-                severity = "high" if strong_signal else "medium"
-                risk_score = 8.6 if severity == "high" else 6.4
-
-                finding_key = (
-                    normalized_url,
-                    "auth_bypass",
-                    unauth_context,
-                    other_context
-                )
-                if finding_key in seen_findings:
-                    continue
-
-                seen_findings.add(finding_key)
-                findings.append(_build_finding(
-                    "auth_bypass",
-                    severity,
-                    f"{unauth_context} vs {other_context}",
-                    url,
-                    0.90,
-                    risk_score,
-                    _comparison_evidence(
-                        unauth_context,
-                        unauth_record,
-                        other_context,
-                        other_record
-                    )
-                ))
-                events.append(
-                    f"[Auth Diff] {urlparse(url).path or '/'} | "
-                    f"{unauth_context}: {unauth_record.get('status_code')} | "
-                    f"{other_context}: {other_record.get('status_code')} | "
-                    "-> AUTH BYPASS"
-                )
-
-        authenticated_contexts = [
-            context_label
-            for context_label in per_context
-            if not _is_unauthenticated_context(context_label)
-        ]
-
-        for left_context, right_context in combinations(authenticated_contexts, 2):
-            left_record = per_context[left_context]
-            right_record = per_context[right_context]
-
-            if (
-                _is_success_like(left_record.get("status_code"))
-                and _is_success_like(right_record.get("status_code"))
-                and _is_object_endpoint(url)
-                and _difference_is_meaningful(left_record, right_record)
-            ):
-                pair_key = (
-                    normalize_url_for_auth(url),
-                    left_context,
-                    right_context
-                )
-                finding_key = (
-                    normalize_url_for_auth(url),
-                    "idor_possible",
-                    left_context,
-                    right_context
-                )
-                if pair_key not in seen_pairs and finding_key not in seen_findings:
-                    seen_pairs.add(pair_key)
-                    seen_findings.add(finding_key)
-                    findings.append(_build_finding(
-                        "idor_possible",
-                        "high",
-                        f"{left_context} vs {right_context}",
-                        url,
-                        0.72,
-                        8.1,
-                        _comparison_evidence(
-                            left_context,
-                            left_record,
-                            right_context,
-                            right_record
-                        )
-                    ))
-                    events.append(
-                        f"[Auth Diff] {urlparse(url).path or '/'} | "
-                        f"{left_context}: {left_record.get('status_code')} | "
-                        f"{right_context}: {right_record.get('status_code')} | "
-                        "-> IDOR POSSIBLE"
-                    )
-
-            left_privilege = _context_privilege(left_context)
-            right_privilege = _context_privilege(right_context)
-
-            if not (
-                _is_privileged_endpoint(url)
-                and {left_privilege, right_privilege} == {"high", "low"}
-                and _is_success_like(left_record.get("status_code"))
-                and _is_success_like(right_record.get("status_code"))
-                and _responses_equivalent(left_record, right_record)
-            ):
+        for left_context, right_context in combinations(ordered_contexts, 2):
+            if left_context == right_context:
                 continue
 
+            left_record = per_context[left_context]
+            right_record = per_context[right_context]
+            normalized_url = normalize_url_for_auth(url)
             pair_key = (
-                normalize_url_for_auth(url),
+                normalized_url,
                 left_context,
                 right_context
             )
-            finding_key = (
-                normalize_url_for_auth(url),
-                "privilege_escalation",
+
+            if pair_key in seen_pairs:
+                continue
+
+            comparison = _classify_auth_diff_pair(
+                url,
                 left_context,
-                right_context
+                left_record,
+                right_context,
+                right_record
             )
-            if pair_key in seen_pairs or finding_key in seen_findings:
+            if not comparison:
                 continue
 
             seen_pairs.add(pair_key)
+            promotion_records.append({
+                "endpoint": normalized_url,
+                "status_a": comparison.get("base_status"),
+                "status_b": comparison.get("compare_status"),
+                "delta": comparison.get("length_delta", 0),
+                "similarity": comparison.get("similarity", 1),
+                "left_context": left_context,
+                "right_context": right_context,
+            })
+            if {left_context, right_context} == {"Authenticated (User A)", "Authenticated (User B)"}:
+                idor_records.append({
+                    "url": normalized_url,
+                    "context": left_context,
+                    "status_code": left_record.get("status_code"),
+                    "body": left_record.get("body"),
+                    "similarity": comparison.get("similarity", 1),
+                    "delta": comparison.get("length_delta", 0),
+                    "response": {
+                        "status_code": left_record.get("status_code"),
+                        "body": left_record.get("body"),
+                        "headers": dict(left_record.get("key_headers", {}) or {})
+                    }
+                })
+                idor_records.append({
+                    "url": normalized_url,
+                    "context": right_context,
+                    "status_code": right_record.get("status_code"),
+                    "body": right_record.get("body"),
+                    "similarity": comparison.get("similarity", 1),
+                    "delta": comparison.get("length_delta", 0),
+                    "response": {
+                        "status_code": right_record.get("status_code"),
+                        "body": right_record.get("body"),
+                        "headers": dict(right_record.get("key_headers", {}) or {})
+                    }
+                })
+            compared_count += 1
+            compared_endpoint_urls.add(normalized_url)
+            events.append(
+                f"[Auth Diff] {urlparse(url).path or '/'} | "
+                f"{left_context} vs {right_context} | "
+                f"statuses {comparison['base_status']}/{comparison['compare_status']} | "
+                f"similarity {comparison['similarity']:.3f} | "
+                f"delta {comparison['length_delta']:.3f}"
+                + (
+                    f" | -> {comparison['finding_type'].upper()}"
+                    if comparison["finding_type"] and comparison["finding_type"] != "user_state_server_error_anomaly"
+                    else " | compared"
+                )
+            )
+
+            if not comparison["finding_type"]:
+                continue
+
+            if comparison["finding_type"] == "user_state_server_error_anomaly":
+                failing_context = comparison.get("failing_context", "-")
+                server_error_anomaly_counts[failing_context] = server_error_anomaly_counts.get(failing_context, 0) + 1
+                server_error_anomaly_urls.setdefault(failing_context, set()).add(normalized_url)
+                server_error_anomaly_examples.setdefault(failing_context, []).append({
+                    "url": url,
+                    "left_context": left_context,
+                    "right_context": right_context,
+                    "left_record": left_record,
+                    "right_record": right_record,
+                    "similarity": comparison["similarity"],
+                    "length_delta": comparison["length_delta"]
+                })
+
+                # IMPORTANT: DO NOT APPEND FINDINGS HERE
+                continue
+
+            if comparison["finding_type"] in {"possible_auth_bypass", "possible_access_control_mismatch"}:
+                if not (
+                    sanity.get("user_a_distinct") and sanity.get("user_b_distinct")
+                ):
+                    continue
+
+            finding_key = (
+                normalized_url,
+                comparison["finding_type"],
+                left_context,
+                right_context
+            )
+            if finding_key in seen_findings:
+                continue
+
             seen_findings.add(finding_key)
             findings.append(_build_finding(
-                "privilege_escalation",
-                "high",
+                comparison["finding_type"],
+                comparison.get("severity") or "medium",
                 f"{left_context} vs {right_context}",
                 url,
-                0.85,
-                8.8,
-                _comparison_evidence(
+                comparison.get("confidence") or 0.64,
+                comparison.get("risk_score") or 6.4,
+                "Responses for the same endpoint differed materially across contexts; "
+                "authenticated content indicators or status differences suggest possible "
+                "access-control inconsistency. Manual validation recommended.\n"
+                + _comparison_evidence(
                     left_context,
                     left_record,
                     right_context,
                     right_record
                 )
+                + f"\nSimilarity: {comparison['similarity']:.3f}; "
+                f"length delta: {comparison['length_delta']:.3f}"
             ))
-            events.append(
-                f"[Auth Diff] {urlparse(url).path or '/'} | "
-                f"{left_context}: {left_record.get('status_code')} | "
-                f"{right_context}: {right_record.get('status_code')} | "
-                "-> PRIVILEGE ESCALATION"
+
+    target_url = normalize_url(target) or str(target or "")
+    for failing_context, affected_urls in server_error_anomaly_urls.items():
+        affected_urls_sorted = sorted(affected_urls)
+        endpoint_count = len(affected_urls_sorted)
+        examples = server_error_anomaly_examples.get(failing_context, [])
+        first_example = examples[0] if examples else None
+        has_sensitive_example = False
+
+        if first_example:
+            left_body = dict(first_example.get("left_record") or {}).get("body") or ""
+            right_body = dict(first_example.get("right_record") or {}).get("body") or ""
+            has_sensitive_example = (
+                _contains_sensitive_keywords(left_body)
+                or _contains_sensitive_keywords(right_body)
             )
 
-    message = ""
-    if not findings:
-        message = "No auth differential findings detected across available contexts"
+        cluster_score = _score_clustered_server_error_anomaly(
+            endpoint_count,
+            has_sensitive_example=has_sensitive_example
+        )
+        severity = cluster_score["severity"]
+        confidence = cluster_score["confidence"]
+        risk_score = cluster_score["risk_score"]
+
+        sample_urls = _sample_values(affected_urls_sorted, limit=5)
+        sample_urls_text = "\n".join(f"- {u}" for u in sample_urls)
+
+        evidence = (
+            "Authenticated contexts behaved inconsistently across multiple endpoints; "
+            "one user context triggered server errors while another succeeded, "
+            "suggesting a user-state-specific backend logic flaw rather than a normal content difference. "
+            "This is a strong anomaly candidate and warrants manual validation.\n"
+            f"Failing context: {failing_context}\n"
+            f"Affected endpoints: {endpoint_count}\n"
+            f"Cluster severity: {severity}\n"
+            f"Cluster confidence: {confidence:.2f}\n"
+            "Sample endpoints:\n"
+            f"{sample_urls_text}"
+        )
+
+        if first_example:
+            evidence += (
+                "\n\nRepresentative comparison:\n"
+                + _comparison_evidence(
+                    first_example["left_context"],
+                    first_example["left_record"],
+                    first_example["right_context"],
+                    first_example["right_record"]
+                )
+                + f"\nSimilarity: {first_example['similarity']:.3f}; "
+                f"length delta: {first_example['length_delta']:.3f}"
+            )
+
+        finding = _build_finding(
+            "user_state_server_error_anomaly",
+            severity,
+            failing_context,
+            sample_urls[0] if sample_urls else target_url,
+            confidence,
+            risk_score,
+            evidence
+        )
+        findings.append(finding)
+        report_text = _format_client_ready_auth_diff_summary(finding)
+        events.append("[CLIENT REPORT]")
+        events.append(report_text)
+        log_info("[CLIENT REPORT]")
+        log_info(report_text)
+
+    promoted_findings = promote_auth_anomalies(promotion_records)
+    for promoted in promoted_findings:
+        findings.append(promoted)
+
+    idor_findings = detect_idor_candidates(idor_records)
+    for idor_finding in idor_findings:
+        findings.append(idor_finding)
+    log_info(f"[IDOR] Total candidates: {len(idor_findings)}")
+    events.append(f"[IDOR] Total candidates: {len(idor_findings)}")
+
+    clustered_anomaly_count = len(server_error_anomaly_urls)
+    compared_endpoints = len(compared_endpoint_urls)
+
+    if compared_endpoints > 0:
+        log_info(f"[AUTH_DIFF] Compared {compared_count} context pairs")
+        log_info(
+            f"[AUTH_DIFF] user_state_server_error_anomaly candidates: {sum(server_error_anomaly_counts.values())}"
+        )
+        log_info(
+            f"[AUTH_DIFF] clustered user_state_server_error_anomaly findings: {clustered_anomaly_count}"
+        )
+        message = (
+            f"Auth differential analysis compared {compared_count} "
+            f"context pairs across {compared_endpoints} endpoints and {len(available_contexts)} contexts"
+        )
+        events.append(
+            f"[Auth Diff] Compared {compared_count} context pairs "
+            f"across {compared_endpoints} endpoints and {len(available_contexts)} contexts"
+        )
+        events.append(
+            f"[AUTH_DIFF] user_state_server_error_anomaly candidates: {sum(server_error_anomaly_counts.values())}"
+        )
+        events.append(
+            f"[AUTH_DIFF] clustered user_state_server_error_anomaly findings: {clustered_anomaly_count}"
+        )
+        if clustered_anomaly_count > 0:
+            events.append(
+                f"[CLIENT REPORT] Auth diff produced {clustered_anomaly_count} client-ready clustered finding(s)"
+            )
+    else:
+        log_info("[AUTH_DIFF] No comparable responses found")
+        message = "Auth differential analysis found no overlapping endpoint-context pairs to compare"
+        events.append("[AUTH_DIFF] No comparable responses found")
 
     return {
         "findings": findings,
