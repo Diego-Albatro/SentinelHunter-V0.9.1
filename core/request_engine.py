@@ -49,6 +49,7 @@ class RequestEngine:
         self._response_cache = {}
         self.response_observer = None
         self.request_context = None
+        self.auth_context = {}
         self._context_cookie_jars = {
             "unauth": requests.cookies.RequestsCookieJar(),
             "user_a": requests.cookies.RequestsCookieJar(),
@@ -107,11 +108,8 @@ class RequestEngine:
             self.use_context(context)
             self.request_context = str(context)
 
-        request_headers = dict(headers or {})
-        request_auth_key = next(
-            (key for key in request_headers.keys() if str(key).strip().lower() == "authorization"),
-            None
-        )
+        headers = dict(headers or {})
+        auth_context = dict(getattr(self, "auth_context", {}) or {})
         session_auth_value = next(
             (
                 value for key, value in self.session.headers.items()
@@ -119,8 +117,21 @@ class RequestEngine:
             ),
             None
         )
-        if request_auth_key is None and session_auth_value:
-            request_headers["Authorization"] = session_auth_value
+
+        if session_auth_value and not auth_context.get("authorization"):
+            auth_context["authorization"] = session_auth_value
+
+        if auth_context:
+            if "authorization" in auth_context and auth_context["authorization"]:
+                if "Authorization" not in headers:
+                    headers["Authorization"] = auth_context["authorization"]
+
+            if "headers" in auth_context and isinstance(auth_context["headers"], dict):
+                for key, value in auth_context["headers"].items():
+                    if key not in headers:
+                        headers[key] = value
+
+            print(f"[AUTH CTX] Applied headers: {headers.get('Authorization', 'NO AUTH')}")
 
         cookie_values = {}
 
@@ -140,13 +151,28 @@ class RequestEngine:
                 if name:
                     cookie_values[name] = value
 
+        existing_cookie_header = next(
+            (
+                value for key, value in headers.items()
+                if str(key).strip().lower() == "cookie"
+            ),
+            None
+        )
+
         if cookie_values:
             cookie_header = "; ".join([f"{k}={v}" for k, v in cookie_values.items()])
-            request_headers["Cookie"] = cookie_header
+            if existing_cookie_header:
+                headers["Cookie"] = str(existing_cookie_header)
+            else:
+                headers["Cookie"] = cookie_header
             self.session.headers["Cookie"] = cookie_header
         else:
-            request_headers.pop("Cookie", None)
-            self.session.headers.pop("Cookie", None)
+            if existing_cookie_header:
+                headers["Cookie"] = str(existing_cookie_header)
+                self.session.headers["Cookie"] = str(existing_cookie_header)
+            else:
+                headers.pop("Cookie", None)
+                self.session.headers.pop("Cookie", None)
 
         cache_key = self._build_cache_key(
             method=method,
@@ -154,7 +180,7 @@ class RequestEngine:
             params=params,
             data=data,
             json=json,
-            headers=request_headers,
+            headers=headers,
             allow_redirects=allow_redirects
         )
 
@@ -182,7 +208,7 @@ class RequestEngine:
                 ).strip()
                 applied_auth_value = next(
                     (
-                        value for key, value in request_headers.items()
+                        value for key, value in headers.items()
                         if str(key).strip().lower() == "authorization"
                     ),
                     None
@@ -199,7 +225,7 @@ class RequestEngine:
                     params=params,
                     data=data,
                     json=json,
-                    headers=request_headers,
+                    headers=headers,
                     timeout=self.timeout,
                     proxies=self.proxies,
                     verify=self.verify_ssl,
@@ -381,7 +407,37 @@ class RequestEngine:
         }
 
     def update_headers(self, headers: dict):
-        self.session.headers.update(headers)
+        header_map = dict(headers or {})
+        if not header_map:
+            return
+
+        auth_context = dict(getattr(self, "auth_context", {}) or {})
+        authorization_value = next(
+            (
+                str(value)
+                for key, value in header_map.items()
+                if str(key).strip().lower() == "authorization" and str(value or "").strip()
+            ),
+            ""
+        )
+
+        if authorization_value:
+            auth_context["authorization"] = authorization_value
+
+        context_headers = dict(auth_context.get("headers", {}) or {})
+        for key, value in header_map.items():
+            key_text = str(key or "").strip()
+            if not key_text or key_text.lower() == "authorization":
+                continue
+            context_headers[key_text] = str(value or "")
+
+        if context_headers:
+            auth_context["headers"] = context_headers
+
+        if auth_context:
+            self.auth_context = auth_context
+
+        self.session.headers.update(header_map)
 
     # ---------------------------------------------------------
     # Engine cloning
@@ -421,5 +477,6 @@ class RequestEngine:
         new_engine.session.headers.update(dict(self.session.headers))
         new_engine.response_observer = self.response_observer
         new_engine.request_context = self.request_context
+        new_engine.auth_context = dict(getattr(self, "auth_context", {}) or {})
         new_engine._active_context_name = self._active_context_name
         return new_engine

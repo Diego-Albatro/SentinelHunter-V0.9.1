@@ -1,241 +1,279 @@
-# SentinelHunter – Professional Product Roadmap
+# SentinelHunter - Professional Product Roadmap
 
 Version: 0.9 (Pre-Commercial Phase)
 Author: Diego Albatro
-Goal: Build a sellable, research-grade security scanning platform
+Goal: Build a sellable, specialized security testing product for multi-user access-control and logic flaws
 
 ---
 
-# 🎯 Vision
+# Vision
 
-SentinelHunter will evolve into:
+SentinelHunter is being built as:
 
-🖥 A professional desktop security suite  
-🧠 A research-grade offensive testing engine  
-☁ A future SaaS-based scanning platform  
+A specialized multi-user security testing engine focused on access control and logic flaws.
 
-Primary goal: Create a stable, commercial-ready core engine before expanding UI and SaaS layers.
+Its value is not broad vulnerability coverage for its own sake. Its value is finding the class of bugs that are easiest to miss in manual testing and least reliably surfaced by generic scanners:
+
+- multi-user access control flaws
+- IDOR/BOLA conditions
+- cross-user state inconsistencies
+- user-context-specific server anomalies
+- business logic failures that require differential comparison
+
+The product direction is to make this engine reliable, explainable, and operator-usable before expanding interface or platform layers.
 
 ---
 
-# 🏗 Development Phases
+# Product Positioning
+
+SentinelHunter is not a generic scanner.
+
+It is a focused testing engine designed to identify bugs that depend on:
+
+- multiple authenticated users
+- comparison across user contexts
+- object-level authorization failures
+- logic flaws that appear only when workflow state changes
+
+Best-fit users:
+
+- bug bounty hunters
+- penetration testers
+- small security teams
+
+The product should be strongest where common scanners are weakest:
+
+- proving cross-user access issues
+- surfacing logic anomalies with reproducible evidence
+- reducing noisy auth-diff output into actionable findings
 
 ---
 
-# 🔥 PHASE 1 — Engine Stabilization (Foundation)
+# Build Rules
+
+- No random features.
+- Every feature must strengthen auth testing, logic bug detection, or operator proof.
+- Stability before expansion.
+- Ship only what improves core differentiation.
+- Preserve working logic unless a verified regression or accuracy issue requires change.
+- Keep patches minimal, targeted, and reversible.
+- Prefer reproducible findings over speculative detections.
+- Do not prioritize platform, SaaS, or UI expansion before the core engine is clearly useful on real targets.
+
+---
+
+# Development Phases
+
+---
+
+# PHASE 1 - Core Reliability & Auth Foundation
 
 Status: In Progress
 
 Objective:
-Harden the core scanning engine for reliability, accuracy, and commercial stability.
+Stabilize the current scan pipeline and make multi-context authentication dependable.
 
 ### Deliverables
 
-- [ ] Create `ScanController` abstraction layer
-- [ ] Unify scan API for GUI + CLI
-- [ ] Add proper timeout manager
-- [ ] Add request retry system
-- [ ] Implement global rate limiter
-- [ ] Implement thread pool controller
-- [ ] Improve false-positive filtering
-- [ ] Stabilize SSRF hardened logic
-- [ ] Improve time-based SQL jitter calibration
-- [ ] Harden context-aware XSS engine
-- [ ] Add sink-aware XSS refinement
-- [ ] Improve response fingerprint clustering
+- [ ] Harden auth context injection reliability across all request paths
+- [ ] Support bearer-token and cookie-based auth contexts equally well
+- [ ] Ensure Unauthenticated, User A, and User B contexts remain distinct in practice
+- [ ] Improve auth validation heuristics so weak or invalid contexts are detected early
+- [ ] Preserve self-test coverage for crawl, selection, auth diff, and auth sanity
+- [ ] Continue reducing auth-context regressions without broad rewrites
+- [ ] Keep scan orchestration stable while auth features evolve
 
 ### Result
 
-Engine becomes stable, modular, and interface-independent.
+The scanner can reliably operate with multiple real user contexts and trust the responses it compares.
 
 ---
 
-# 🔥 PHASE 2 — Unified Scan API
+# PHASE 2 - Access Control Detection Core
 
 Objective:
-Allow both CLI and GUI to use the same scanning backend.
+Make auth differential analysis and cross-user access-control detection reliable enough to be product-defining.
 
 ### Deliverables
 
-Create:
-
-engine/scan_controller.py
-
-Public API:
-
-start_scan(target, mode)
-get_status(scan_id)
-get_results(scan_id)
-
-- [ ] Add progress callback system
-- [ ] Decouple GUI from core logic
-- [ ] Refactor core/scanner.py into wrapper
-- [ ] Add internal stage event hooks
+- [ ] Reliable auth differential analysis across Unauthenticated, User A, and User B
+- [ ] Robust IDOR/BOLA detection based on cross-user response comparison
+- [ ] Object-id pattern extraction for user-scoped API/object responses
+- [ ] Public-endpoint filtering to suppress catalog and generic content noise
+- [ ] False-positive reduction for auth mismatch and public-page comparison cases
+- [ ] Clear distinction between auth bypass, access-control mismatch, and cross-user object leakage
+- [ ] Repeatable auth-diff findings that survive self-test and real-target validation
 
 ### Result
 
-One engine. Multiple interfaces.
+SentinelHunter consistently surfaces meaningful access-control candidates instead of generic response differences.
 
 ---
 
-# 🔥 PHASE 3 — Professional CLI Interface
+# PHASE 3 - Logic Bug & Anomaly Engine
 
 Objective:
-Make SentinelHunter usable by automation engineers and DevSecOps.
+Expand beyond basic access-control mismatches into user-state and workflow-driven logic flaw detection.
 
 ### Deliverables
 
-Command structure:
-
-sentinel scan https://target.com --mode deep
-sentinel status <scan_id>
-sentinel report <scan_id>
-sentinel diff <scan1> <scan2>
-
-- [ ] JSON output support
-- [ ] Exit codes for CI/CD
-- [ ] Config file support
-- [ ] Quiet mode / verbose mode
+- [ ] User-state anomaly clustering across repeated affected endpoints
+- [ ] Business logic inconsistency detection across user contexts
+- [ ] Protected-content heuristics for stronger auth-diff confidence
+- [ ] Cross-user workflow mismatch detection
+- [ ] Detection of user-specific server-side failures that indicate logic flaws
+- [ ] Better separation between exploitable anomalies and low-value instability
 
 ### Result
 
-Enterprise automation compatibility.
+The engine becomes capable of identifying logic flaws that emerge only under multi-user or stateful comparison.
 
 ---
 
-# 🔥 PHASE 4 — GUI Hardening
+# PHASE 4 - Verification & Operator Output
 
 Objective:
-Make GUI stable, thread-safe, and professional.
+Turn detections into findings an operator can validate, explain, and use.
 
 ### Deliverables
 
-- [ ] Replace direct thread UI updates with callback-safe mechanism
-- [ ] Real progress tracking per stage
-- [ ] Severity filters
-- [ ] Sorting by risk score
-- [ ] Export PDF report
-- [ ] Dark-mode professional UI polish
-- [ ] Scan statistics dashboard
+- [ ] Clean findings output for auth and logic-bug findings
+- [ ] Confidence scoring that reflects signal quality, not generic severity defaults
+- [ ] Client-ready auth report summaries
+- [ ] Reproducible PoC and curl generation for auth and IDOR findings
+- [ ] JSON and Markdown export
+- [ ] Deduplicated evidence blocks with representative comparisons
+- [ ] Clear proof artifacts for multi-user findings
 
 ### Result
 
-Sellable desktop security suite.
+Findings become easier to validate, easier to communicate, and more useful in real engagements.
 
 ---
 
-# 🔥 PHASE 5 — Productization Layer
+# PHASE 5 - Auth Automation
 
 Objective:
-Prepare for monetization.
+Reduce manual auth setup while keeping the product focused on its niche.
 
 ### Deliverables
 
-- [ ] Versioning system
-- [ ] License key system
-- [ ] Trial mode restrictions
-- [ ] Feature gating
-- [ ] Obfuscation / code protection
-- [ ] Installer packaging (Windows/Linux)
-- [ ] Logging & crash reporting
+- [ ] JSON login support
+- [ ] Bearer token extraction
+- [ ] Session validation
+- [ ] Optional registration support for test accounts
+- [ ] Future form/cookie auth automation where it strengthens multi-user testing
+- [ ] Safer auth setup validation before expensive scan stages begin
 
 ### Result
 
-Commercial-grade product build.
+Operators can get into a valid multi-user testing state faster, with less manual session handling.
 
 ---
 
-# 🔥 PHASE 6 — Advanced Offensive Engine
+# PHASE 6 - Product Readiness
 
 Objective:
-Move from scanner → research-grade tool.
+Polish the core engine into a usable, efficient, and distributable product after the niche value is proven.
 
 ### Deliverables
 
-- [ ] Blind SSRF detection
-- [ ] DNS-based exfil validation
-- [ ] Advanced WAF bypass engine
-- [ ] Payload mutation engine v2
-- [ ] Behavioral anomaly detection
-- [ ] Adaptive payload chaining
-- [ ] ML-assisted response clustering
+- [ ] CLI polish for repeatable operator workflows
+- [ ] Stable report export
+- [ ] Performance optimization for auth-diff-heavy runs
+- [ ] Packaging and installability
+- [ ] Minimal desktop usability improvements where they support the operator workflow
+- [ ] Documentation for multi-context setup and finding validation
 
 ### Result
 
-Competitive against mid-tier professional scanners.
+SentinelHunter becomes operationally usable as a focused product, not just a prototype.
 
 ---
 
-# 🔥 PHASE 7 — SaaS Platform (Future Expansion)
+# PHASE 7 - Optional Expansion
 
 Objective:
-Cloud-hosted scanning platform.
+Evaluate expansion only after the core differentiated product is stable and useful.
 
 ### Deliverables
 
-- [ ] FastAPI backend
-- [ ] Job queue system
-- [ ] Multi-tenant architecture
-- [ ] Auth system
-- [ ] Billing integration
-- [ ] API key system
-- [ ] Dashboard frontend (React or Vue)
+- [ ] Limited GUI expansion after core workflow is proven
+- [ ] Team workflow features where they help review and validation
+- [ ] Deferred exploration of SaaS as an optional long-term path
+- [ ] Deferred exploration of advanced clustering or ML-assisted analysis only if core signal quality justifies it
+
+### Deferred Items
+
+- License key system
+- Trial mode
+- Code obfuscation
+- Billing integration
+- SaaS platform build-out
+- Heavy desktop polish beyond minimal usability
+- ML-assisted clustering as a near-term priority
 
 ### Result
 
-Recurring revenue SaaS platform.
+Expansion remains optional and does not distract from the product’s core strength.
 
 ---
 
-# 📊 Estimated Timeline (8–12 hours/day)
+# Current Focus
 
-Phase 1: 10–14 days  
-Phase 2: 5–7 days  
-Phase 3: 5–7 days  
-Phase 4: 10–15 days  
-Phase 5: 7–10 days  
-Phase 6: Ongoing research phase  
-Phase 7: 30+ days expansion  
-
-Total (commercial-ready desktop product):
-~30–45 days
-
----
-
-# 🛡 Core Design Principles
-
-- No feature removal, only additive improvements
-- Interface must not contain scanning logic
-- Every finding must pass validation layer
-- False positives must be minimized aggressively
-- Deduplication must remain strict
-- Risk scoring must stay consistent
-- All scanning must be thread-safe
-
----
-
-# 📌 Current Focus
-
-Engine stabilization + ScanController abstraction.
+Current focus:
+Harden multi-context auth execution and make access-control findings reliable, explainable, and reproducible.
 
 ## Progress Snapshot
 
-- [x] Stable passive finding dedup / signal cleanup
-- [x] Unsigned JWT cookie detection foundation
-- [x] Request-context profile foundation for authenticated scanning
-- [ ] Auth differential validation upgrade (response similarity / protected-content heuristics)
+- [x] Stable crawl and discovery foundation
+- [x] URL selection and parameterized target handling
+- [x] Parameter diffing foundation
+- [x] Multi-context auth foundations
+- [x] Auth differential engine foundation
+- [x] User-state anomaly clustering foundation
+- [x] IDOR detection foundation
+- [x] Self-test coverage for core multi-context flow
+- [ ] Auth injection reliability still being hardened
+- [ ] Auth context validation still needs stronger guarantees
+- [ ] IDOR/BOLA confidence tuning still needs real-target validation
+- [ ] Reproducible operator output still needs deeper PoC support
 
-Next major milestone:
-Sink-aware XSS refinement integrated into active_stage.
+Next milestone:
+Reach a stable minimum sellable version for multi-user access-control and logic-bug testing.
 
 ---
 
-# 🚀 End Goal
+# Minimum Sellable Version
 
-SentinelHunter v1.0:
+SentinelHunter reaches a minimum sellable version when all of the following are true:
 
-✔ Stable engine  
-✔ Professional GUI  
-✔ Full CLI  
-✔ Exportable reports  
-✔ Ready for paid distribution  
+- [ ] Multi-context auth works reliably with Unauthenticated, User A, and User B
+- [ ] Cookie-based and bearer-token-based auth contexts both work in practice
+- [ ] Auth differential analysis is reliable and low-noise
+- [ ] IDOR/BOLA detection is reliable enough to be useful on real targets
+- [ ] User-state anomalies are clustered and presented cleanly
+- [ ] Findings include clean evidence and reproducible PoC output
+- [ ] Output is understandable to both operators and clients
+- [ ] Performance is acceptable for multi-context scans
+- [ ] Self-test and regression coverage are strong enough to protect the core workflow
+
+This milestone is milestone-based, not calendar-based.
+
+---
+
+# Operating Principles
+
+- Differential analysis is the core product capability.
+- Auth reliability is a prerequisite, not a side feature.
+- False-positive control is part of the product, not cleanup work.
+- Reporting quality matters because proof is part of the value.
+- Product expansion happens only after the core niche is working well.
+
+---
+
+# End State
+
+SentinelHunter v1 should be recognized as:
+
+A focused engine for multi-user access-control and logic-bug testing that helps operators reliably find, validate, and explain the bugs generic scanners usually miss.
