@@ -922,6 +922,42 @@ class AuthDiffStore:
         return dict(target_entry.get("contexts", {}) or {})
 
 
+def _auth_context_validation_label(metrics, checked_endpoints):
+    protected_success_count = int(metrics.get("protected_success_count", 0) or 0)
+    protected_same_as_unauth_count = int(metrics.get("protected_same_as_unauth_count", 0) or 0)
+    server_error_count = int(metrics.get("server_error_count", 0) or 0)
+    distinct_response_count = int(metrics.get("distinct_response_count", 0) or 0)
+
+    if server_error_count >= 2:
+        return "UNSTABLE_AUTH_CONTEXT"
+
+    if protected_success_count >= 1:
+        return "VALID_AUTH_CONTEXT"
+
+    if distinct_response_count >= max(1, min(2, int(checked_endpoints or 0) or 1)) and server_error_count == 0:
+        return "VALID_AUTH_CONTEXT"
+
+    if protected_same_as_unauth_count >= max(1, min(2, int(checked_endpoints or 0) or 1)) and distinct_response_count == 0:
+        return "INVALID_AUTH_CONTEXT"
+
+    return "WEAK_AUTH_CONTEXT"
+
+
+def _sanity_label_for_context(context_label, sanity):
+    canonical = canonicalize_context_label(context_label)
+
+    if canonical == "Authenticated (User A)":
+        return str(sanity.get("user_a_classification") or "WEAK_AUTH_CONTEXT")
+
+    if canonical == "Authenticated (User B)":
+        return str(sanity.get("user_b_classification") or "WEAK_AUTH_CONTEXT")
+
+    if canonical == "Unauthenticated":
+        return "UNAUTHENTICATED_CONTEXT"
+
+    return "WEAK_AUTH_CONTEXT"
+
+
 def evaluate_auth_context_sanity(prepared_contexts):
     result = {
         "has_unauth": "Unauthenticated" in prepared_contexts,
@@ -930,6 +966,20 @@ def evaluate_auth_context_sanity(prepared_contexts):
         "user_a_distinct": False,
         "user_b_distinct": False,
         "users_distinct_from_each_other": False,
+        "user_a_metrics": {
+            "protected_success_count": 0,
+            "protected_same_as_unauth_count": 0,
+            "server_error_count": 0,
+            "distinct_response_count": 0,
+        },
+        "user_b_metrics": {
+            "protected_success_count": 0,
+            "protected_same_as_unauth_count": 0,
+            "server_error_count": 0,
+            "distinct_response_count": 0,
+        },
+        "user_a_classification": "WEAK_AUTH_CONTEXT",
+        "user_b_classification": "WEAK_AUTH_CONTEXT",
         "checked_endpoints": 0,
         "message": "Auth context sanity could not be determined"
     }
@@ -939,9 +989,6 @@ def evaluate_auth_context_sanity(prepared_contexts):
     user_b = dict(prepared_contexts.get("Authenticated (User B)", {}) or {}).get("snapshots", {}) or {}
 
     candidate_urls = sorted(set(unauth.keys()) | set(user_a.keys()) | set(user_b.keys()))
-
-    distinct_a_hits = 0
-    distinct_b_hits = 0
     distinct_ab_hits = 0
 
     for url in candidate_urls:
@@ -957,19 +1004,47 @@ def evaluate_auth_context_sanity(prepared_contexts):
 
         if unauth_record and user_a_record:
             try:
-                if int(unauth_record.get("status_code")) != int(user_a_record.get("status_code")):
-                    distinct_a_hits += 1
+                unauth_status = int(unauth_record.get("status_code"))
+                user_a_status = int(user_a_record.get("status_code"))
+                if user_a_status >= 500:
+                    result["user_a_metrics"]["server_error_count"] += 1
+
+                if user_a_status == 200 and unauth_status in {401, 403}:
+                    result["user_a_metrics"]["protected_success_count"] += 1
+
+                a_distinct_signal = False
+                if unauth_status != user_a_status:
+                    a_distinct_signal = True
                 elif _record_similarity(unauth_record, user_a_record) < 0.98:
-                    distinct_a_hits += 1
+                    a_distinct_signal = True
+
+                if a_distinct_signal:
+                    result["user_a_metrics"]["distinct_response_count"] += 1
+                elif _record_similarity(unauth_record, user_a_record) >= 0.98:
+                    result["user_a_metrics"]["protected_same_as_unauth_count"] += 1
             except Exception:
                 pass
 
         if unauth_record and user_b_record:
             try:
-                if int(unauth_record.get("status_code")) != int(user_b_record.get("status_code")):
-                    distinct_b_hits += 1
+                unauth_status = int(unauth_record.get("status_code"))
+                user_b_status = int(user_b_record.get("status_code"))
+                if user_b_status >= 500:
+                    result["user_b_metrics"]["server_error_count"] += 1
+
+                if user_b_status == 200 and unauth_status in {401, 403}:
+                    result["user_b_metrics"]["protected_success_count"] += 1
+
+                b_distinct_signal = False
+                if unauth_status != user_b_status:
+                    b_distinct_signal = True
                 elif _record_similarity(unauth_record, user_b_record) < 0.98:
-                    distinct_b_hits += 1
+                    b_distinct_signal = True
+
+                if b_distinct_signal:
+                    result["user_b_metrics"]["distinct_response_count"] += 1
+                elif _record_similarity(unauth_record, user_b_record) >= 0.98:
+                    result["user_b_metrics"]["protected_same_as_unauth_count"] += 1
             except Exception:
                 pass
 
@@ -982,19 +1057,31 @@ def evaluate_auth_context_sanity(prepared_contexts):
             except Exception:
                 pass
 
-    result["user_a_distinct"] = distinct_a_hits > 0
-    result["user_b_distinct"] = distinct_b_hits > 0
+    result["user_a_distinct"] = (
+        int(result["user_a_metrics"]["protected_success_count"] or 0) > 0
+        or int(result["user_a_metrics"]["distinct_response_count"] or 0) > 0
+    )
+    result["user_b_distinct"] = (
+        int(result["user_b_metrics"]["protected_success_count"] or 0) > 0
+        or int(result["user_b_metrics"]["distinct_response_count"] or 0) > 0
+    )
     result["users_distinct_from_each_other"] = distinct_ab_hits > 0
-
-    if result["checked_endpoints"] == 0:
-        result["message"] = "Auth context sanity could not be determined from sensitive endpoints"
-    else:
-        result["message"] = (
-            f"Auth context sanity checked {result['checked_endpoints']} sensitive endpoints | "
-            f"user_a_distinct={result['user_a_distinct']} | "
-            f"user_b_distinct={result['user_b_distinct']} | "
-            f"user_a_vs_user_b_distinct={result['users_distinct_from_each_other']}"
-        )
+    result["user_a_classification"] = _auth_context_validation_label(
+        result["user_a_metrics"],
+        result["checked_endpoints"]
+    )
+    result["user_b_classification"] = _auth_context_validation_label(
+        result["user_b_metrics"],
+        result["checked_endpoints"]
+    )
+    result["message"] = (
+        f"Auth context sanity checked {result['checked_endpoints']} sensitive endpoints | "
+        f"user_a={result['user_a_classification']} | "
+        f"user_b={result['user_b_classification']} | "
+        f"user_a_distinct={result['user_a_distinct']} | "
+        f"user_b_distinct={result['user_b_distinct']} | "
+        f"user_a_vs_user_b_distinct={result['users_distinct_from_each_other']}"
+    )
 
     return result
 
@@ -1174,6 +1261,22 @@ def analyze_auth_differences(target, stored_contexts):
                 ):
                     continue
 
+                left_context_health = _sanity_label_for_context(left_context, sanity)
+                right_context_health = _sanity_label_for_context(right_context, sanity)
+                noisy_auth_context = any(
+                    health in {"UNSTABLE_AUTH_CONTEXT", "WEAK_AUTH_CONTEXT", "INVALID_AUTH_CONTEXT"}
+                    for health in (left_context_health, right_context_health)
+                )
+                if noisy_auth_context:
+                    comparison = dict(comparison or {})
+                    comparison["severity"] = "medium"
+                    comparison["confidence"] = min(float(comparison.get("confidence") or 0.64), 0.52)
+                    comparison["risk_score"] = min(float(comparison.get("risk_score") or 6.4), 5.4)
+                    comparison["context_health_note"] = (
+                        f"Auth context validation: {left_context}={left_context_health}; "
+                        f"{right_context}={right_context_health}"
+                    )
+
             finding_key = (
                 normalized_url,
                 comparison["finding_type"],
@@ -1199,6 +1302,11 @@ def analyze_auth_differences(target, stored_contexts):
                     left_record,
                     right_context,
                     right_record
+                )
+                + (
+                    f"\n{comparison['context_health_note']}"
+                    if comparison.get("context_health_note")
+                    else ""
                 )
                 + f"\nSimilarity: {comparison['similarity']:.3f}; "
                 f"length delta: {comparison['length_delta']:.3f}"
