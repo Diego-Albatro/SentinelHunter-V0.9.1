@@ -615,6 +615,10 @@ def run_crawler(
     weak_seed_detected = False
     weak_seed_fallback_candidates = []
     processed_script_files = set()
+    seed_initial_status_code = None
+    seed_retry_failed = False
+    seed_no_js_extraction = False
+    seed_non_200_html_parsed = False
 
     def record_observed_url(bucket, candidate_url):
         normalized_url = _canonical_crawl_url(candidate_url)
@@ -712,6 +716,7 @@ def run_crawler(
 
         if is_seed_page and not fetch_reason:
             initial_status_code = response.get("status_code")
+            seed_initial_status_code = initial_status_code
 
             if _should_retry_seed_response(initial_status_code):
                 log_info(f"[Crawler] {initial_status_code} received, retrying seed fetch once")
@@ -733,6 +738,7 @@ def run_crawler(
                     fetch_reason = retry_reason
                 else:
                     log_info("[Crawler] Retry failed")
+                    seed_retry_failed = True
                     response = retry_response
                     fetch_reason = retry_reason
 
@@ -774,6 +780,8 @@ def run_crawler(
         if status_code is not None and int(status_code) >= 400:
             log_info(f"[Crawler] HTML response status {status_code} may limit discovery")
             log_info("[Crawler] Parsing HTML body despite non-200 status")
+        if is_seed_page and status_code is not None and int(status_code) != 200:
+            seed_non_200_html_parsed = True
 
         # ----------------------------------
         # Parse HTML
@@ -863,6 +871,8 @@ def run_crawler(
             )
         else:
             log_info("[Crawler] No script tags found in HTML; JS extraction skipped")
+            if is_seed_page:
+                seed_no_js_extraction = True
 
         for script in inline_script_blocks:
 
@@ -1136,6 +1146,33 @@ def run_crawler(
         f"fetch_failures={stats['fetch_failures']}"
     )
     log_info(f"[Crawler] Parameterized URLs discovered: {stats['parameterized_url_candidates']}")
+
+    discovery_limit = min(int(max_urls or 10), 20)
+    degraded_reasons = set()
+    seed_5xx_detected = seed_initial_status_code is not None and 500 <= int(seed_initial_status_code) <= 599
+    if seed_5xx_detected:
+        degraded_reasons.add("seed_5xx")
+    if seed_retry_failed:
+        degraded_reasons.add("retry_failed")
+    if seed_non_200_html_parsed:
+        degraded_reasons.add("non_200_seed_html")
+    if seed_no_js_extraction and (seed_5xx_detected or seed_non_200_html_parsed or seed_retry_failed):
+        degraded_reasons.add("no_js_extraction")
+    if weak_seed_detected:
+        degraded_reasons.add("fallback_only")
+    if stats["parameterized_url_candidates"] == 0 and degraded_reasons:
+        degraded_reasons.add("no_parameter_urls")
+    if len(discovered) < discovery_limit and degraded_reasons:
+        degraded_reasons.add("limited_url_discovery")
+
+    stats["discovery_degraded"] = bool(degraded_reasons)
+    stats["degraded_reasons"] = sorted(degraded_reasons)
+
+    if degraded_reasons:
+        log_info("[CRAWLER] DISCOVERY DEGRADED: seed unhealthy or fallback-only crawl limited URL discovery")
+        log_info(f"[CRAWLER] DISCOVERY DEGRADED REASONS: {','.join(sorted(degraded_reasons))}")
+        if len(discovered) < discovery_limit:
+            log_info("[CRAWLER] URL count below cap due to degraded discovery; cap is a maximum, not a guarantee")
 
     if len(discovered) <= 1:
         log_info("[Crawler] Discovery yielded only the seed URL")

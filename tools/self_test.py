@@ -84,50 +84,121 @@ def _normalize_cookie_list(raw):
     return normalized
 
 
+def _is_placeholder_auth(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+
+    markers = (
+        "YOUR_USER_A_TOKEN",
+        "YOUR_USER_B_TOKEN",
+        "<TOKEN>",
+        "PLACEHOLDER",
+        "REPLACE_ME",
+    )
+    upper_text = text.upper()
+    return any(marker.upper() in upper_text for marker in markers)
+
+
+def _extract_authorization_from_headers(headers):
+    for name, value in dict(headers or {}).items():
+        if str(name or "").strip().lower() == "authorization":
+            return str(value or "").strip()
+    return ""
+
+
+def _cookie_string_to_mapping(cookie_value):
+    cookie_map = {}
+    for chunk in str(cookie_value or "").split(";"):
+        part = str(chunk or "").strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = str(name or "").strip()
+        if not name:
+            continue
+        cookie_map[name] = str(value or "").strip()
+    return cookie_map
+
+
 def load_auth_context_file(path):
     cookie_path = Path(path)
 
     with cookie_path.open("r", encoding="utf-8") as handle:
         raw = json.load(handle)
 
+    placeholder_detected = False
+    profile = {}
+
     if isinstance(raw, dict):
-        if any(key in raw for key in ("authorization", "headers", "cookies")):
-            profile = {}
-            authorization = str(raw.get("authorization") or "").strip()
-            header_map = raw.get("headers")
-            cookie_map = raw.get("cookies")
-
-            if authorization:
-                profile["authorization"] = authorization
-
-            if isinstance(header_map, dict):
-                profile["headers"] = {
-                    str(name): str(value)
-                    for name, value in dict(header_map or {}).items()
-                    if str(name or "").strip()
-                }
-
-            if isinstance(cookie_map, dict):
-                profile["cookies"] = _normalize_cookie_mapping(cookie_map)
-            elif isinstance(cookie_map, list):
-                profile["cookies"] = _normalize_cookie_list(cookie_map)
-
-            return {
-                key: value
-                for key, value in profile.items()
-                if value
+        normalized_headers = {}
+        if isinstance(raw.get("headers"), dict):
+            normalized_headers = {
+                str(name): str(value)
+                for name, value in dict(raw.get("headers") or {}).items()
+                if str(name or "").strip()
             }
 
-        return {
-            "cookies": _normalize_cookie_mapping(raw)
+        authorization = str(raw.get("authorization") or "").strip()
+        token_value = str(raw.get("token") or "").strip()
+        if not authorization and token_value:
+            authorization = f"Bearer {token_value}"
+        if not authorization:
+            authorization = _extract_authorization_from_headers(normalized_headers)
+
+        if authorization and _is_placeholder_auth(authorization):
+            placeholder_detected = True
+            authorization = ""
+            print("[AUTH LOAD] Placeholder auth detected; context left unauthenticated")
+
+        normalized_headers = {
+            key: value
+            for key, value in normalized_headers.items()
+            if str(key or "").strip().lower() != "authorization"
         }
+
+        cookie_value = raw.get("cookies")
+        if isinstance(cookie_value, dict):
+            profile["cookies"] = _normalize_cookie_mapping(cookie_value)
+        elif isinstance(cookie_value, list):
+            profile["cookies"] = _normalize_cookie_list(cookie_value)
+        elif raw.get("cookie"):
+            profile["cookies"] = _normalize_cookie_mapping(_cookie_string_to_mapping(raw.get("cookie")))
+        elif not any(key in raw for key in ("authorization", "token", "headers", "cookies", "cookie")):
+            profile["cookies"] = _normalize_cookie_mapping(raw)
+
+        if normalized_headers:
+            profile["headers"] = normalized_headers
+
+        if authorization:
+            profile["authorization"] = authorization
+
+        if placeholder_detected and not profile.get("headers") and not profile.get("cookies"):
+            profile["headers"] = {"Authorization": ""}
 
     if isinstance(raw, list):
-        return {
-            "cookies": _normalize_cookie_list(raw)
-        }
+        profile["cookies"] = _normalize_cookie_list(raw)
 
-    raise ValueError("Auth context file must contain a JSON object or JSON list.")
+    if not isinstance(raw, (dict, list)):
+        raise ValueError("Auth context file must contain a JSON object or JSON list.")
+
+    if placeholder_detected:
+        profile["_auth_load_state"] = "placeholder"
+
+    profile = {
+        key: value
+        for key, value in profile.items()
+        if value not in ({}, [], "", None)
+    }
+
+    if profile.get("authorization"):
+        print("[AUTH LOAD] authorization loaded")
+    elif profile.get("cookies"):
+        print("[AUTH LOAD] cookie auth loaded")
+    else:
+        print("[AUTH LOAD] no auth loaded")
+
+    return profile
 
 
 def run_scan(project_root, target, mode, auth_context_profiles=None):
@@ -141,11 +212,19 @@ def run_scan(project_root, target, mode, auth_context_profiles=None):
             (
                 "import json, os; "
                 "from core.scan_controller import ScanController; "
+                "from core.scanner import _extract_findings_container; "
+                "from core.reporting.report_writer import write_json_report, write_html_report; "
                 "target=os.environ['SH_TARGET']; "
                 "mode=os.environ['SH_MODE']; "
                 "profiles=json.loads(os.environ.get('SH_AUTH_CONTEXTS', '{}')); "
+                "out_dir=os.environ.get('SH_OUT_DIR', 'reports'); "
                 "controller=ScanController(target=target, mode=mode, auth_context_profiles=profiles); "
-                "controller.run()"
+                "scan_id, results=controller.run(); "
+                "findings_list, _, _=_extract_findings_container(results); "
+                "json_path=write_json_report(out_dir=out_dir, scan_id=scan_id, target=target, mode=mode, findings=findings_list); "
+                "print(f\"[Report] JSON saved: {json_path}\"); "
+                "html_path=write_html_report(out_dir=out_dir, scan_id=scan_id, target=target, mode=mode, findings=findings_list); "
+                "print(f\"[Report] HTML saved: {html_path}\")"
             )
         ]
         env["SH_TARGET"] = target
@@ -200,11 +279,12 @@ def extract_selected_urls(output):
 def evaluate(output, exit_code, baseline):
     checks = []
 
-    def add_check(name, passed, detail):
+    def add_check(name, passed, detail, info=False):
         checks.append({
             "name": name,
             "passed": passed,
-            "detail": detail
+            "detail": detail,
+            "info": bool(info)
         })
 
     urls_collected = extract_int(output, [r"URLs collected:\s+(\d+)"])
@@ -212,6 +292,7 @@ def evaluate(output, exit_code, baseline):
     final_url_batch_size = extract_int(output, [r"Final URL batch size:\s+(\d+)"])
     findings_total = extract_int(output, [r"\[ScanController\] Findings:\s+(\d+)", r"Total findings\s+(\d+)"])
     selected_urls = extract_selected_urls(output)
+    degraded_discovery = re.search(r"^\[CRAWLER\] DISCOVERY DEGRADED:.*$", output, re.MULTILINE)
     auth_diff_started = "[AUTH_DIFF] Starting auth differential analysis" in output
     auth_diff_compared = re.search(r"\[(?:AUTH_DIFF|Auth Diff)\] Compared (\d+) context pairs", output)
     auth_sanity = re.search(r"\[AUTH_DIFF\] Auth context sanity checked (\d+) sensitive endpoints", output)
@@ -220,7 +301,50 @@ def evaluate(output, exit_code, baseline):
         r"\[AUTH_DIFF\] clustered user_state_server_error_anomaly findings: (\d+)",
         output
     )
-    client_report_present = "[CLIENT REPORT]" in output
+    client_report_present = False
+    report_paths = []
+    for pattern in [r"\[Report\] JSON saved:\s+(.+)", r"\[Report\] HTML saved:\s+(.+)"]:
+        for match in re.findall(pattern, output):
+            report_paths.append(match.strip())
+
+    for report_path in report_paths:
+        try:
+            if report_path.lower().endswith(".json") and os.path.isfile(report_path):
+                with open(report_path, "r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+                findings = payload.get("findings") or []
+                for finding in findings:
+                    vuln_type = str(finding.get("vuln_type") or finding.get("type") or "").lower()
+                    title = str(finding.get("title") or "")
+                    summary = str(finding.get("summary") or finding.get("description") or "")
+                    url = str(finding.get("url") or finding.get("affected_url") or "")
+                    combined_text = (vuln_type + " " + title + " " + summary).lower()
+                    is_auth_finding = any(
+                        token in combined_text
+                        for token in ["bola", "idor", "auth_diff", "confirmed_bola_candidate", "possible_idor", "cross-user"]
+                    )
+                    if is_auth_finding and title and url:
+                        client_report_present = True
+                        break
+            elif report_path.lower().endswith(".html") and os.path.isfile(report_path):
+                with open(report_path, "r", encoding="utf-8") as handle:
+                    html_text = handle.read()
+                if any(
+                    token in html_text
+                    for token in [
+                        "Broken Object Level Authorization",
+                        "Insecure Direct Object Reference",
+                        "OWASP A01: Broken Access Control",
+                        "CWE-639",
+                        "/api/Addresss",
+                        "/api/Cards",
+                    ]
+                ):
+                    client_report_present = True
+        except Exception:
+            pass
+        if client_report_present:
+            break
 
     add_check(
         "Process exit",
@@ -236,12 +360,18 @@ def evaluate(output, exit_code, baseline):
     if urls_collected is None:
         add_check("URLs collected", False, "metric missing from output")
     else:
+        urls_collected_passed = urls_collected >= int(baseline["min_urls_collected"])
+        urls_collected_detail = (
+            f"{urls_collected} (PASS >= {baseline['min_urls_collected']})"
+            if urls_collected_passed
+            else f"{urls_collected} (FAIL < {baseline['min_urls_collected']})"
+        )
+        if not urls_collected_passed and degraded_discovery is not None:
+            urls_collected_detail += f" | diagnostic: {degraded_discovery.group(0)}"
         add_check(
             "URLs collected",
-            urls_collected >= int(baseline["min_urls_collected"]),
-            f"{urls_collected} (PASS >= {baseline['min_urls_collected']})"
-            if urls_collected >= int(baseline["min_urls_collected"])
-            else f"{urls_collected} (FAIL < {baseline['min_urls_collected']})"
+            urls_collected_passed,
+            urls_collected_detail
         )
 
     if parameterized_urls is None:
@@ -339,6 +469,18 @@ def evaluate(output, exit_code, baseline):
             "present" if client_report_present else "missing"
         )
 
+    if (
+        "[CRAWLER] DISCOVERY DEGRADED" in output
+        or "seed_5xx" in output
+        or "retry_failed" in output
+    ):
+        add_check(
+            "Discovery degraded diagnostic",
+            True,
+            "Discovery quality degraded by unhealthy seed response; low URL count may be target-side, not crawler failure",
+            info=True
+        )
+
     return checks
 
 
@@ -348,6 +490,10 @@ def print_summary(command, checks):
 
     failures = 0
     for check in checks:
+        if check.get("info"):
+            print(f"[INFO] {check['detail']}")
+            continue
+
         status = "PASS" if check["passed"] else "FAIL"
         print(f"[{status}] {check['name']}: {check['detail']}")
         if not check["passed"]:

@@ -120,18 +120,27 @@ class ScanController:
             pass
 
         try:
+            if self.multi_context_enabled and not (self.auth_headers or self.auth_cookies):
+                primary_profile = dict(self.auth_context_profiles.get("user_a", {}) or {})
+                primary_headers = dict(primary_profile.get("headers") or {})
+                primary_authorization = str(primary_profile.get("authorization") or "").strip()
+                if primary_authorization:
+                    primary_headers["Authorization"] = primary_authorization
+                if primary_headers:
+                    request_engine.update_headers(primary_headers)
+                if primary_profile.get("cookies") or primary_headers:
+                    request_engine.use_context("user_a")
+        except Exception:
+            pass
+
+        try:
             if self.auth_headers:
                 request_engine.update_headers(dict(self.auth_headers))
         except Exception:
             pass
 
-        if not self.auth_cookies:
-            if self.multi_context_enabled:
-                try:
-                    request_engine.use_context("unauth")
-                except Exception:
-                    pass
-            return
+            if not self.auth_cookies:
+                return
 
         try:
             parsed = urlparse(self.target)
@@ -173,6 +182,13 @@ class ScanController:
 
     def _primary_context_label(self):
         if self.multi_context_enabled and not (self.auth_headers or self.auth_cookies):
+            primary_profile = dict(self.auth_context_profiles.get("user_a", {}) or {})
+            if (
+                primary_profile.get("headers")
+                or primary_profile.get("authorization")
+                or primary_profile.get("cookies")
+            ):
+                return "Authenticated (User A)"
             return "Unauthenticated"
 
         return self.scan_context_label
@@ -642,20 +658,55 @@ class ScanController:
                 )
 
                 all_findings.extend(findings)
+            log_info("[AUTH_DIFF_TIMING] Main scan loop finished")
 
         except Exception as e:
             log_info(f"[ScanController] Scan error: {e}")
 
         try:
+            log_info("[AUTH_DIFF_TIMING] Preparing final replay targets")
+            seen_urls = set()
+            ordered_urls = []
+            for url in list(discovered_urls or []):
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                ordered_urls.append(url)
+
+            prioritized_tokens = (
+                "/api/",
+                "/user",
+                "/account",
+                "/profile",
+                "/address",
+                "/card",
+                "/basket",
+                "/order",
+                "/complaint",
+            )
+            prioritized_urls = []
+            remaining_urls = []
+            for url in ordered_urls:
+                lowered = str(url).lower()
+                if any(token in lowered for token in prioritized_tokens):
+                    prioritized_urls.append(url)
+                else:
+                    remaining_urls.append(url)
+
+            auth_diff_target_urls = (prioritized_urls + remaining_urls)[:10]
+            log_info(f"[AUTH_DIFF] Final replay target count: {len(auth_diff_target_urls)}")
+            log_info("[AUTH_DIFF_TIMING] Starting final auth diff replay")
             all_findings.extend(
                 self._run_auth_differential_analysis(
-                    discovered_urls,
+                    auth_diff_target_urls,
                     request_engine=request_engine
                 )
             )
+            log_info("[AUTH_DIFF_TIMING] Final auth diff replay completed")
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")
 
+        log_info("[AUTH_DIFF_TIMING] Final result assembly")
         self.results = self._finalize(all_findings)
 
         with self._lock:

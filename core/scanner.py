@@ -373,8 +373,17 @@ def run_scan(
     max_urls_override=None,
     auth_headers=None,
     auth_cookies=None,
-    scan_context_label="Unauthenticated"
+    scan_context_label="Unauthenticated",
+    auth_context_profiles=None
 ):
+    if auth_context_profiles is None:
+        try:
+            auth_context_profiles = __import__("json").loads(
+                __import__("os").environ.get("SH_AUTH_CONTEXTS", "{}") or "{}"
+            )
+        except Exception:
+            auth_context_profiles = None
+
     controller = ScanController(
         target=target,
         profile=profile,
@@ -384,7 +393,8 @@ def run_scan(
         max_urls_override=max_urls_override,
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
-        scan_context_label=scan_context_label
+        scan_context_label=scan_context_label,
+        auth_context_profiles=auth_context_profiles
     )
     scan_id, results = controller.run()
     workflow_context = {
@@ -2166,6 +2176,8 @@ def main():
     try:
         selected_feature_groups = resolve_feature_groups(args.features)
         report_formats = resolve_report_formats(args.report, args.report_formats)
+        if not report_formats:
+            report_formats = ["json", "html"]
         auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
         auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
     except ValueError as exc:
@@ -2271,8 +2283,9 @@ def main():
     # -----------------------------
     # OPTIONAL REPORT OUTPUT
     # -----------------------------
-    if report_formats:
+    if report_formats is not None:
         try:
+            log_info(f"[Report] Starting generation (findings_count={len(findings_list)})")
             from core.reporting.report_writer import write_json_report, write_html_report
 
             if "json" in report_formats:
@@ -2296,7 +2309,7 @@ def main():
                 log_info(f"[Report] HTML saved: {html_path}")
 
         except Exception as e:
-            log_info(f"[Report] Failed to generate report: {e}")
+            log_info(f"[Report] Failed to generate report: {type(e).__name__}: {e!r}")
 
     # -----------------------------
     # OPTIONAL OUTPUT

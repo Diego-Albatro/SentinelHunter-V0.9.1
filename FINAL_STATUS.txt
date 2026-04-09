@@ -1,0 +1,9 @@
+Latest verified state:
+- Local target works
+- Crawl reaches 20 URLs
+- Parameterized URLs reach 469
+- Auth diff starts only after ~18 minute delay
+- user_a=VALID_AUTH_CONTEXT
+- user_b=VALID_AUTH_CONTEXT
+- user_a_vs_user_b_distinct=False
+- Product not ready for sale

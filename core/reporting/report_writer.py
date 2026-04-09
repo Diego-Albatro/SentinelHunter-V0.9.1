@@ -32,6 +32,21 @@ def _format_display_value(value):
     return json.dumps(value, indent=2, ensure_ascii=False)
 
 
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8", "replace")
+        except Exception:
+            return repr(value)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _finding_location(finding_dict):
     return finding_dict.get("parameter") or ""
 
@@ -55,6 +70,96 @@ def _finding_to_dict(f):
         risk_score = f.get("risk_score")
         payload = f.get("payload")
         evidence = f.get("evidence") or {}
+        title = f.get("title") or vuln_type
+        description = f.get("description") or f.get("summary")
+        summary = f.get("summary")
+        impact = f.get("impact")
+        recommendation = f.get("recommendation") or f.get("remediation") or f.get("fix")
+        confidence_reason = f.get("confidence_reason") or f.get("confidence_explanation") or f.get("confidence_note")
+        owasp = f.get("owasp") or f.get("owasp_category")
+        cwe = f.get("cwe")
+        request_example = f.get("request_example") or f.get("request")
+        response_example = f.get("response_example") or f.get("response")
+        reproduction_steps = f.get("reproduction_steps") or f.get("repro_steps")
+        method = f.get("method") or f.get("http_method")
+        auth_context_validation = f.get("auth_context_validation") or f.get("context_health_note")
+        similarity = f.get("similarity")
+        length_delta = f.get("length_delta")
+        response_hash_a = f.get("response_hash_a")
+        response_hash_b = f.get("response_hash_b")
+        identifier_fields = f.get("identifier_fields") or []
+        ownership_indicators = f.get("ownership_indicators") or []
+        if isinstance(reproduction_steps, str):
+            steps_lines = [line.strip() for line in reproduction_steps.splitlines() if line.strip()]
+            reproduction_steps = steps_lines or [reproduction_steps]
+        if reproduction_steps is None:
+            reproduction_steps = []
+        if not reproduction_steps and method and url:
+            reproduction_steps = [f"curl -i -X {str(method).upper()} \"{url}\""]
+
+        evidence_summary = dict(f.get("evidence_summary") or {})
+        if not evidence_summary:
+            evidence_summary = {
+                "status_user_a": f.get("status_user_a"),
+                "status_user_b": f.get("status_user_b"),
+                "similarity": similarity,
+                "length_delta": length_delta,
+                "identifier_fields": identifier_fields,
+                "ownership_indicators": ownership_indicators,
+                "auth_context_validation": auth_context_validation,
+            }
+
+        vuln_type_lower = str(vuln_type or "").lower()
+        title_text = str(title or "")
+        description_text = str(description or "")
+        summary_text = str(summary or "")
+        evidence_text_raw = str(evidence or "")
+        is_cross_user = (
+            "bola" in vuln_type_lower
+            or "idor" in vuln_type_lower
+            or "auth_diff" in vuln_type_lower
+            or "auth_bypass" in vuln_type_lower
+            or "privilege_escalation" in vuln_type_lower
+            or "cross-user" in title_text.lower()
+            or "cross-user" in description_text.lower()
+            or "cross-user" in summary_text.lower()
+            or "cross-user" in evidence_text_raw.lower()
+        )
+        if is_cross_user:
+            is_idor = "idor" in vuln_type_lower
+            if not url:
+                url = f.get("affected_url") or f.get("endpoint") or ""
+            if not title:
+                title = "Insecure Direct Object Reference (IDOR)" if is_idor else "Broken Object Level Authorization (BOLA)"
+            if not severity or str(severity).lower() in ["unknown", "info"]:
+                severity = "high" if is_idor else "critical"
+            if not description:
+                if is_idor:
+                    description = "The endpoint appears to allow cross-user access patterns through object identifiers."
+                else:
+                    description = "The endpoint appears to expose user-scoped objects across different authenticated users."
+            if not impact:
+                if is_idor:
+                    impact = "An authenticated attacker may access or infer resources belonging to another user."
+                else:
+                    impact = (
+                        "An authenticated attacker may access or infer other users' sensitive data by requesting object "
+                        "identifiers outside their authorization scope."
+                    )
+            if not recommendation:
+                if is_idor:
+                    recommendation = "Validate object ownership on the server side before returning user-scoped objects."
+                else:
+                    recommendation = (
+                        "Enforce server-side object ownership validation and verify that requested resources belong to "
+                        "the authenticated user before returning them."
+                    )
+            if not evidence:
+                evidence = {"summary": description or title}
+            if not owasp:
+                owasp = "OWASP A01: Broken Access Control"
+            if not cwe:
+                cwe = "CWE-639"
 
         finding_dict = {
             "vuln_type": vuln_type,
@@ -66,6 +171,25 @@ def _finding_to_dict(f):
             "risk_score": risk_score,
             "payload": payload,
             "evidence": evidence,
+            "title": title,
+            "description": description,
+            "summary": summary,
+            "impact": impact,
+            "reproduction_steps": reproduction_steps,
+            "request_example": request_example,
+            "response_example": response_example,
+            "recommendation": recommendation,
+            "confidence_reason": confidence_reason,
+            "owasp": owasp,
+            "cwe": cwe,
+            "auth_context_validation": auth_context_validation,
+            "similarity": similarity,
+            "length_delta": length_delta,
+            "response_hash_a": response_hash_a,
+            "response_hash_b": response_hash_b,
+            "identifier_fields": identifier_fields,
+            "ownership_indicators": ownership_indicators,
+            "evidence_summary": evidence_summary,
         }
         finding_dict["location"] = _finding_location(finding_dict)
         finding_dict["evidence_text"] = _format_display_value(evidence)
@@ -79,6 +203,92 @@ def _finding_to_dict(f):
     risk_score = getattr(f, "risk_score", None)
     payload = getattr(f, "payload", None)
     evidence = getattr(f, "evidence", None) or {}
+    title = getattr(f, "title", None) or vuln_type
+    description = getattr(f, "description", None) or getattr(f, "summary", None)
+    summary = getattr(f, "summary", None)
+    impact = getattr(f, "impact", None)
+    recommendation = getattr(f, "recommendation", None) or getattr(f, "remediation", None) or getattr(f, "fix", None)
+    confidence_reason = (
+        getattr(f, "confidence_reason", None)
+        or getattr(f, "confidence_explanation", None)
+        or getattr(f, "confidence_note", None)
+    )
+    owasp = getattr(f, "owasp", None) or getattr(f, "owasp_category", None)
+    cwe = getattr(f, "cwe", None)
+    request_example = getattr(f, "request_example", None) or getattr(f, "request", None)
+    response_example = getattr(f, "response_example", None) or getattr(f, "response", None)
+    reproduction_steps = getattr(f, "reproduction_steps", None) or getattr(f, "repro_steps", None)
+    method = getattr(f, "method", None) or getattr(f, "http_method", None)
+    auth_context_validation = getattr(f, "auth_context_validation", None) or getattr(f, "context_health_note", None)
+    similarity = getattr(f, "similarity", None)
+    length_delta = getattr(f, "length_delta", None)
+    response_hash_a = getattr(f, "response_hash_a", None)
+    response_hash_b = getattr(f, "response_hash_b", None)
+    identifier_fields = getattr(f, "identifier_fields", None) or []
+    ownership_indicators = getattr(f, "ownership_indicators", None) or []
+    if isinstance(reproduction_steps, str):
+        steps_lines = [line.strip() for line in reproduction_steps.splitlines() if line.strip()]
+        reproduction_steps = steps_lines or [reproduction_steps]
+    if reproduction_steps is None:
+        reproduction_steps = []
+    if not reproduction_steps and method and url:
+        reproduction_steps = [f"curl -i -X {str(method).upper()} \"{url}\""]
+
+    evidence_summary = dict(getattr(f, "evidence_summary", None) or {})
+    if not evidence_summary:
+        evidence_summary = {
+            "status_user_a": getattr(f, "status_user_a", None),
+            "status_user_b": getattr(f, "status_user_b", None),
+            "similarity": similarity,
+            "length_delta": length_delta,
+            "identifier_fields": identifier_fields,
+            "ownership_indicators": ownership_indicators,
+            "auth_context_validation": auth_context_validation,
+        }
+
+    vuln_type_lower = str(vuln_type or "").lower()
+    title_text = str(title or "")
+    description_text = str(description or "")
+    summary_text = str(summary or "")
+    evidence_text_raw = str(evidence or "")
+    is_cross_user = (
+        "bola" in vuln_type_lower
+        or "idor" in vuln_type_lower
+        or "auth_diff" in vuln_type_lower
+        or "auth_bypass" in vuln_type_lower
+        or "privilege_escalation" in vuln_type_lower
+        or "cross-user" in title_text.lower()
+        or "cross-user" in description_text.lower()
+        or "cross-user" in summary_text.lower()
+        or "cross-user" in evidence_text_raw.lower()
+    )
+    if is_cross_user:
+        is_idor = "idor" in vuln_type_lower
+        if not url:
+            url = getattr(f, "affected_url", None) or getattr(f, "endpoint", None) or ""
+        if not title:
+            if "bola" in vuln_type_lower:
+                title = "Broken Object Level Authorization (BOLA)"
+            elif "idor" in vuln_type_lower:
+                title = "Insecure Direct Object Reference (IDOR)"
+            else:
+                title = "Broken Object Level Authorization (BOLA)"
+        if not description:
+            description = "The endpoint appears to expose user-scoped objects across different authenticated users."
+        if not impact:
+            impact = (
+                "An authenticated attacker may access or infer other users' sensitive data by requesting object "
+                "identifiers outside their authorization scope."
+            )
+        if not recommendation:
+            recommendation = (
+                "Enforce server-side object ownership validation and verify that requested resources belong to "
+                "the authenticated user before returning them."
+            )
+        if not owasp:
+            owasp = "OWASP A01: Broken Access Control"
+        if not cwe:
+            cwe = "CWE-639"
 
     if not isinstance(evidence, dict):
         evidence = {"raw": str(evidence)}
@@ -93,6 +303,25 @@ def _finding_to_dict(f):
         "risk_score": risk_score,
         "payload": payload,
         "evidence": evidence,
+        "title": title,
+        "description": description,
+        "summary": summary,
+        "impact": impact,
+        "reproduction_steps": reproduction_steps,
+        "request_example": request_example,
+        "response_example": response_example,
+        "recommendation": recommendation,
+        "confidence_reason": confidence_reason,
+        "owasp": owasp,
+        "cwe": cwe,
+        "auth_context_validation": auth_context_validation,
+        "similarity": similarity,
+        "length_delta": length_delta,
+        "response_hash_a": response_hash_a,
+        "response_hash_b": response_hash_b,
+        "identifier_fields": identifier_fields,
+        "ownership_indicators": ownership_indicators,
+        "evidence_summary": evidence_summary,
     }
     finding_dict["location"] = _finding_location(finding_dict)
     finding_dict["evidence_text"] = _format_display_value(evidence)
@@ -104,7 +333,7 @@ def normalize_findings(findings):
         return []
     out = []
     for f in findings:
-        out.append(_finding_to_dict(f))
+        out.append(_json_safe(_finding_to_dict(f)))
     return out
 
 
@@ -219,6 +448,19 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
         for finding in severity_findings:
             payload_block = ""
             evidence_block = ""
+            description_block = ""
+            summary_block = ""
+            impact_block = ""
+            reproduction_block = ""
+            recommendation_block = ""
+            request_block = ""
+            response_block = ""
+            confidence_block = ""
+            auth_context_block = ""
+            similarity_block = ""
+            identifiers_block = ""
+            ownership_block = ""
+            evidence_summary_block = ""
             affected_url = finding.get("affected_url") or finding.get("url") or ""
             affected_url_block = (
                 "<div class='finding-block'>"
@@ -237,11 +479,132 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 )
 
             evidence_text = finding.get("evidence_text") or _format_display_value(finding.get("evidence"))
-            if evidence_text:
+            if evidence_text or finding.get("evidence") is not None:
                 evidence_block = (
                     "<div class='finding-block'>"
                     "<div class='label'>Evidence</div>"
-                    f"<pre>{esc(evidence_text)}</pre>"
+                    f"<pre>{esc(evidence_text) or '-'}</pre>"
+                    "</div>"
+                )
+
+            description_text = _format_display_value(finding.get("description"))
+            if description_text:
+                description_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Description</div>"
+                    f"<div class='value'>{esc(description_text)}</div>"
+                    "</div>"
+                )
+
+            summary_text = _format_display_value(finding.get("summary"))
+            if summary_text:
+                summary_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Summary</div>"
+                    f"<div class='value'>{esc(summary_text)}</div>"
+                    "</div>"
+                )
+
+            impact_text = _format_display_value(finding.get("impact"))
+            if impact_text:
+                impact_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Impact</div>"
+                    f"<div class='value'>{esc(impact_text)}</div>"
+                    "</div>"
+                )
+
+            reproduction_text = _format_display_value(finding.get("reproduction_steps"))
+            if reproduction_text:
+                reproduction_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Reproduction</div>"
+                    f"<pre>{esc(reproduction_text)}</pre>"
+                    "</div>"
+                )
+
+            recommendation_text = _format_display_value(finding.get("recommendation"))
+            if recommendation_text:
+                recommendation_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Recommendation</div>"
+                    f"<div class='value'>{esc(recommendation_text)}</div>"
+                    "</div>"
+                )
+
+            request_text = _format_display_value(finding.get("request_example"))
+            if request_text:
+                request_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Request Example</div>"
+                    f"<pre>{esc(request_text)}</pre>"
+                    "</div>"
+                )
+
+            response_text = _format_display_value(finding.get("response_example"))
+            if response_text:
+                response_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Response Example</div>"
+                    f"<pre>{esc(response_text)}</pre>"
+                    "</div>"
+                )
+
+            title_text = finding.get("title") or finding.get("vuln_type")
+            owasp_text = _format_display_value(finding.get("owasp"))
+            cwe_text = _format_display_value(finding.get("cwe"))
+            confidence_reason_text = _format_display_value(finding.get("confidence_reason"))
+            if confidence_reason_text:
+                confidence_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Confidence Explanation</div>"
+                    f"<div class='value'>{esc(confidence_reason_text)}</div>"
+                    "</div>"
+                )
+
+            auth_context_text = _format_display_value(finding.get("auth_context_validation"))
+            if auth_context_text:
+                auth_context_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Auth Context Validation</div>"
+                    f"<div class='value'>{esc(auth_context_text)}</div>"
+                    "</div>"
+                )
+
+            similarity_text = _format_display_value(finding.get("similarity"))
+            length_delta_text = _format_display_value(finding.get("length_delta"))
+            if similarity_text or length_delta_text:
+                similarity_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Similarity / Length Delta</div>"
+                    f"<div class='value'>{esc(similarity_text) or '-'} / {esc(length_delta_text) or '-'}</div>"
+                    "</div>"
+                )
+
+            identifier_fields = finding.get("identifier_fields") or []
+            if identifier_fields:
+                identifiers_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Identifier Fields</div>"
+                    f"<div class='value'>{esc(', '.join([str(x) for x in identifier_fields]))}</div>"
+                    "</div>"
+                )
+
+            ownership_indicators = finding.get("ownership_indicators") or []
+            if ownership_indicators:
+                ownership_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Ownership Indicators</div>"
+                    f"<div class='value'>{esc(', '.join([str(x) for x in ownership_indicators]))}</div>"
+                    "</div>"
+                )
+
+            evidence_summary_text = _format_display_value(finding.get("evidence_summary"))
+            if evidence_summary_text:
+                evidence_summary_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Evidence Summary</div>"
+                    f"<pre>{esc(evidence_summary_text)}</pre>"
                     "</div>"
                 )
 
@@ -250,16 +613,31 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 "<div class='finding-header'>"
                 f"<div><span class='finding-index'>#{esc(finding.get('index'))}</span> "
                 f"<span class='severity-badge severity-{esc(severity)}'>{esc(finding.get('severity'))}</span></div>"
-                f"<h4>{esc(finding.get('vuln_type'))}</h4>"
+                f"<h4>{esc(title_text)}</h4>"
                 "</div>"
                 f"{affected_url_block}"
                 "<div class='finding-grid'>"
                 f"<div><div class='label'>Parameter / location</div><div class='value'>{esc(finding.get('location')) or '-'}</div></div>"
                 f"<div><div class='label'>Risk score</div><div class='value'>{esc(finding.get('risk_score')) or '-'}</div></div>"
                 f"<div><div class='label'>Confidence</div><div class='value'>{esc(finding.get('confidence')) or '-'}</div></div>"
+                f"<div><div class='label'>OWASP</div><div class='value'>{esc(owasp_text) or '-'}</div></div>"
+                f"<div><div class='label'>CWE</div><div class='value'>{esc(cwe_text) or '-'}</div></div>"
                 "</div>"
+                f"{confidence_block}"
+                f"{summary_block}"
+                f"{description_block}"
+                f"{impact_block}"
                 f"{payload_block}"
                 f"{evidence_block}"
+                f"{evidence_summary_block}"
+                f"{request_block}"
+                f"{response_block}"
+                f"{reproduction_block}"
+                f"{recommendation_block}"
+                f"{auth_context_block}"
+                f"{similarity_block}"
+                f"{identifiers_block}"
+                f"{ownership_block}"
                 "</article>"
             )
 

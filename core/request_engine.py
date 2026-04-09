@@ -108,6 +108,20 @@ class RequestEngine:
             self.use_context(context)
             self.request_context = str(context)
 
+        def _mask_auth_value(value):
+            text = str(value or "").strip()
+            if not text:
+                return "NO AUTH"
+            upper_text = text.upper()
+            if any(marker.upper() in upper_text for marker in ["YOUR_USER_A_TOKEN", "YOUR_USER_B_TOKEN", "<TOKEN>", "PLACEHOLDER", "REPLACE_ME"]):
+                return "PLACEHOLDER AUTH"
+            if text.startswith("Bearer "):
+                token = text[len("Bearer "):].strip()
+                if len(token) <= 10:
+                    return "Bearer <masked>"
+                return f"Bearer {token[:3]}...<masked>"
+            return "<masked>"
+
         headers = dict(headers or {})
         auth_context = dict(getattr(self, "auth_context", {}) or {})
         session_auth_value = next(
@@ -130,8 +144,7 @@ class RequestEngine:
                 for key, value in auth_context["headers"].items():
                     if key not in headers:
                         headers[key] = value
-
-            print(f"[AUTH CTX] Applied headers: {headers.get('Authorization', 'NO AUTH')}")
+        print(f"[AUTH CTX] Applied headers: {_mask_auth_value(headers.get('Authorization'))}")
 
         cookie_values = {}
 

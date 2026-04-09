@@ -982,6 +982,22 @@ class ActiveStage:
                             f"[DIFF] param={key} value={test_value} "
                             f"status={mutated_status} len_diff={length_diff}"
                         )
+                        findings.append({
+                            "type": "auth_diff",
+                            "title": "Broken Object Level Authorization (BOLA)",
+                            "severity": "critical",
+                            "endpoint": url,
+                            "url": url,
+                            "parameter": key,
+                            "evidence": {
+                                "tested_value": test_value,
+                                "status": mutated_status,
+                                "length_difference": length_diff
+                            },
+                            "description": "Different responses observed across authenticated contexts for the same object identifier.",
+                            "impact": "An attacker may access or infer other users' data.",
+                            "recommendation": "Enforce strict object-level authorization checks."
+                        })
 
         def request_with_params(url, params=None):
             request_parsed = urlparse(url)

@@ -2,6 +2,8 @@ import difflib
 import hashlib
 import json
 import logging
+import os
+import re
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
@@ -9,7 +11,11 @@ from threading import Lock
 from urllib.parse import parse_qsl, urlencode, urldefrag, urlparse, urlunparse
 
 from core.features.anomaly_promoter import promote_auth_anomalies
-from core.features.idor_detector import detect_idor_candidates
+from core.features.idor_detector import (
+    detect_idor_candidates,
+    extract_object_id_signals,
+    normalize_body_for_idor,
+)
 
 
 AUTH_DIFF_STORE_PATH = Path.home() / ".sentinelhunter" / "auth_diff_store.json"
@@ -116,6 +122,37 @@ LOW_PRIVILEGE_LABEL_TOKENS = (
     "low",
     "guest",
     "unauthenticated"
+)
+ACCESS_CONTROL_IDENTIFIER_RE = re.compile(
+    r"(?i)(?:^|[?&/_-])(?:id|user[_-]?id|account[_-]?id|profile[_-]?id|"
+    r"order[_-]?id|basket[_-]?id|address[_-]?id|card[_-]?id|complaint[_-]?id)(?:$|[=/&_-])"
+)
+OWNERSHIP_CONTENT_HINTS = (
+    "user",
+    "userid",
+    "user_id",
+    "account",
+    "accountid",
+    "account_id",
+    "profile",
+    "profileid",
+    "profile_id",
+    "email",
+    "address",
+    "addressid",
+    "address_id",
+    "order",
+    "orderid",
+    "order_id",
+    "basket",
+    "basketid",
+    "basket_id",
+    "card",
+    "cardid",
+    "card_id",
+    "complaint",
+    "complaintid",
+    "complaint_id",
 )
 
 
@@ -521,6 +558,192 @@ def _looks_like_public_catalog_path(url):
     return any(marker in path for marker in PUBLIC_PATH_MARKERS)
 
 
+def _access_control_identifier_context(url, left_body, right_body):
+    normalized_url = normalize_url_for_auth(url).lower()
+    merged_body = "\n".join(
+        part for part in (
+            normalize_body_for_idor(left_body),
+            normalize_body_for_idor(right_body),
+        )
+        if part
+    )
+    signal_data = extract_object_id_signals(merged_body)
+    url_identifier = bool(ACCESS_CONTROL_IDENTIFIER_RE.search(normalized_url)) or _is_object_endpoint(url)
+    ownership_hits = sorted({
+        hint for hint in OWNERSHIP_CONTENT_HINTS
+        if hint in merged_body or hint in normalized_url
+    })
+
+    return {
+        "has_identifier_signal": bool(url_identifier or signal_data.get("field_counts")),
+        "field_counts": dict(signal_data.get("field_counts", {}) or {}),
+        "unique_values": int(signal_data.get("unique_values", 0) or 0),
+        "total_matches": int(signal_data.get("total_matches", 0) or 0),
+        "has_multiple_ids": bool(signal_data.get("has_multiple_ids")),
+        "ownership_hits": ownership_hits,
+        "strong_ownership_signal": bool(ownership_hits),
+    }
+
+
+def _build_titled_finding(vuln_type, title, severity, parameter, url, confidence, risk_score, evidence):
+    finding = _build_finding(vuln_type, severity, parameter, url, confidence, risk_score, evidence)
+    finding["title"] = title
+    return finding
+
+
+def _classify_access_control_finding(
+    url,
+    left_context,
+    left_record,
+    right_context,
+    right_record,
+    comparison,
+    sanity
+):
+    try:
+        left_status = int(left_record.get("status_code"))
+        right_status = int(right_record.get("status_code"))
+    except Exception:
+        return None
+
+    similarity = float(comparison.get("similarity", 1) or 1)
+    length_delta = float(comparison.get("length_delta", 0) or 0)
+    left_body = left_record.get("body") or ""
+    right_body = right_record.get("body") or ""
+    left_is_unauth = _is_unauthenticated_context(left_context)
+    right_is_unauth = _is_unauthenticated_context(right_context)
+    identifier_context = _access_control_identifier_context(url, left_body, right_body)
+    identifier_fields = ",".join(sorted(identifier_context.get("field_counts", {}).keys())) or "-"
+    health_note = (
+        f"Auth context validation: {left_context}={_sanity_label_for_context(left_context, sanity)}; "
+        f"{right_context}={_sanity_label_for_context(right_context, sanity)}"
+    )
+
+    if similarity > 0.95:
+        return None
+
+    if left_is_unauth != right_is_unauth:
+        unauth_label, unauth_record = (
+            (left_context, left_record) if left_is_unauth else (right_context, right_record)
+        )
+        auth_label, auth_record = (
+            (right_context, right_record) if left_is_unauth else (left_context, left_record)
+        )
+
+        try:
+            unauth_status = int(unauth_record.get("status_code"))
+            auth_status = int(auth_record.get("status_code"))
+        except Exception:
+            return None
+
+        auth_health = _sanity_label_for_context(auth_label, sanity)
+        if auth_health in {"UNSTABLE_AUTH_CONTEXT", "INVALID_AUTH_CONTEXT"}:
+            return None
+
+        if unauth_status in {401, 403} and auth_status == 200:
+            return {
+                "type": "normal_auth_behavior",
+                "skip_finding": True,
+                "event_label": "NORMAL_AUTH_BEHAVIOR",
+            }
+
+        if (
+            unauth_status == 200
+            and auth_status == 200
+            and not _looks_like_public_catalog_path(url)
+            and (
+                identifier_context.get("has_identifier_signal")
+                or _contains_sensitive_keywords(left_body)
+                or _contains_sensitive_keywords(right_body)
+            )
+        ):
+            finding = _build_titled_finding(
+                "possible_public_data_exposure",
+                "Possible Public Data Exposure via auth differential analysis",
+                "high",
+                f"{unauth_label} vs {auth_label}",
+                url,
+                0.78 if auth_health == "VALID_AUTH_CONTEXT" else 0.66,
+                7.6 if auth_health == "VALID_AUTH_CONTEXT" else 6.8,
+                "Unauthenticated and authenticated requests both returned HTTP 200, but the "
+                "response content differed materially on a likely user-scoped endpoint. This may "
+                "indicate public exposure of protected data.\n"
+                + _comparison_evidence(unauth_label, unauth_record, auth_label, auth_record)
+                + f"\n{health_note}"
+                + f"\nSimilarity: {similarity:.3f}; length delta: {length_delta:.3f}"
+                + f"\nIdentifier fields: {identifier_fields}"
+            )
+            return {
+                "type": finding["type"],
+                "finding": finding,
+                "event_label": "POSSIBLE_PUBLIC_DATA_EXPOSURE",
+            }
+
+        return None
+
+    if left_status != 200 or right_status != 200:
+        return None
+
+    left_health = _sanity_label_for_context(left_context, sanity)
+    right_health = _sanity_label_for_context(right_context, sanity)
+    if any(health in {"UNSTABLE_AUTH_CONTEXT", "INVALID_AUTH_CONTEXT"} for health in (left_health, right_health)):
+        return None
+
+    if not identifier_context.get("has_identifier_signal"):
+        return None
+
+    if _looks_like_public_catalog_path(url) and not identifier_context.get("strong_ownership_signal"):
+        return None
+
+    if identifier_context.get("strong_ownership_signal") and (
+        similarity <= 0.90 or length_delta >= 0.10
+    ):
+        finding = _build_titled_finding(
+            "confirmed_bola_candidate",
+            "Possible BOLA via cross-user object access",
+            "critical",
+            f"{left_context} vs {right_context}",
+            url,
+            0.94 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 0.84,
+            9.5 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 8.6,
+            "User A and User B both received HTTP 200 for a likely user-scoped object endpoint, "
+            "and the returned content differed in ownership-related fields. This suggests broken "
+            "object-level authorization may allow access to other users' data.\n"
+            + _comparison_evidence(left_context, left_record, right_context, right_record)
+            + f"\n{health_note}"
+            + f"\nSimilarity: {similarity:.3f}; length delta: {length_delta:.3f}"
+            + f"\nIdentifier fields: {identifier_fields}"
+            + f"\nOwnership indicators: {', '.join(identifier_context.get('ownership_hits', []) or ['-'])}"
+        )
+        return {
+            "type": finding["type"],
+            "finding": finding,
+            "event_label": "CONFIRMED_BOLA_CANDIDATE",
+        }
+
+    finding = _build_titled_finding(
+        "possible_idor",
+        "Possible IDOR via cross-user object access",
+        "high",
+        f"{left_context} vs {right_context}",
+        url,
+        0.88 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 0.76,
+        8.4 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 7.4,
+        "User A and User B both received HTTP 200 for an identifier-bearing endpoint, but the "
+        "responses differed materially. This suggests an insecure direct object reference may "
+        "expose cross-user data.\n"
+        + _comparison_evidence(left_context, left_record, right_context, right_record)
+        + f"\n{health_note}"
+        + f"\nSimilarity: {similarity:.3f}; length delta: {length_delta:.3f}"
+        + f"\nIdentifier fields: {identifier_fields}"
+    )
+    return {
+        "type": finding["type"],
+        "finding": finding,
+        "event_label": "POSSIBLE_IDOR",
+    }
+
+
 def _classify_auth_diff_pair(url, base_label, base_record, compare_label, compare_record):
     try:
         base_status = int(base_record.get("status_code"))
@@ -923,10 +1146,57 @@ class AuthDiffStore:
 
 
 def _auth_context_validation_label(metrics, checked_endpoints):
+    def _context_has_placeholder_auth(context_label):
+        context_name_map = {
+            "Authenticated (User A)": "user_a",
+            "Authenticated (User B)": "user_b",
+        }
+        context_name = context_name_map.get(canonicalize_context_label(context_label))
+        if not context_name:
+            return False
+
+        try:
+            profiles = json.loads(os.environ.get("SH_AUTH_CONTEXTS", "{}") or "{}")
+        except Exception:
+            profiles = {}
+
+        profile = dict(profiles.get(context_name, {}) or {})
+        if str(profile.get("_auth_load_state") or "").strip().lower() == "placeholder":
+            return True
+
+        placeholder_markers = (
+            "YOUR_USER_A_TOKEN",
+            "YOUR_USER_B_TOKEN",
+            "<TOKEN>",
+            "PLACEHOLDER",
+            "REPLACE_ME",
+        )
+        auth_candidates = [str(profile.get("authorization") or "").strip()]
+        headers = dict(profile.get("headers", {}) or {})
+        for name, value in headers.items():
+            if str(name or "").strip().lower() == "authorization":
+                auth_candidates.append(str(value or "").strip())
+
+        return any(
+            candidate and any(marker.upper() in candidate.upper() for marker in placeholder_markers)
+            for candidate in auth_candidates
+        )
+
     protected_success_count = int(metrics.get("protected_success_count", 0) or 0)
     protected_same_as_unauth_count = int(metrics.get("protected_same_as_unauth_count", 0) or 0)
     server_error_count = int(metrics.get("server_error_count", 0) or 0)
     distinct_response_count = int(metrics.get("distinct_response_count", 0) or 0)
+    context_label = metrics.get("context_label")
+
+    if _context_has_placeholder_auth(context_label):
+        return "MALFORMED_AUTH_CONTEXT"
+
+    if (
+        protected_same_as_unauth_count >= max(1, min(2, int(checked_endpoints or 0) or 1))
+        and protected_success_count == 0
+        and distinct_response_count == 0
+    ):
+        return "INVALID_AUTH_CONTEXT"
 
     if server_error_count >= 2:
         return "UNSTABLE_AUTH_CONTEXT"
@@ -936,9 +1206,6 @@ def _auth_context_validation_label(metrics, checked_endpoints):
 
     if distinct_response_count >= max(1, min(2, int(checked_endpoints or 0) or 1)) and server_error_count == 0:
         return "VALID_AUTH_CONTEXT"
-
-    if protected_same_as_unauth_count >= max(1, min(2, int(checked_endpoints or 0) or 1)) and distinct_response_count == 0:
-        return "INVALID_AUTH_CONTEXT"
 
     return "WEAK_AUTH_CONTEXT"
 
@@ -967,12 +1234,14 @@ def evaluate_auth_context_sanity(prepared_contexts):
         "user_b_distinct": False,
         "users_distinct_from_each_other": False,
         "user_a_metrics": {
+            "context_label": "Authenticated (User A)",
             "protected_success_count": 0,
             "protected_same_as_unauth_count": 0,
             "server_error_count": 0,
             "distinct_response_count": 0,
         },
         "user_b_metrics": {
+            "context_label": "Authenticated (User B)",
             "protected_success_count": 0,
             "protected_same_as_unauth_count": 0,
             "server_error_count": 0,
@@ -1183,16 +1452,29 @@ def analyze_auth_differences(target, stored_contexts):
             if not comparison:
                 continue
 
+            access_control_finding = _classify_access_control_finding(
+                url,
+                left_context,
+                left_record,
+                right_context,
+                right_record,
+                comparison,
+                sanity
+            )
             seen_pairs.add(pair_key)
-            promotion_records.append({
-                "endpoint": normalized_url,
-                "status_a": comparison.get("base_status"),
-                "status_b": comparison.get("compare_status"),
-                "delta": comparison.get("length_delta", 0),
-                "similarity": comparison.get("similarity", 1),
-                "left_context": left_context,
-                "right_context": right_context,
-            })
+            if not (
+                access_control_finding
+                and access_control_finding.get("type") == "normal_auth_behavior"
+            ):
+                promotion_records.append({
+                    "endpoint": normalized_url,
+                    "status_a": comparison.get("base_status"),
+                    "status_b": comparison.get("compare_status"),
+                    "delta": comparison.get("length_delta", 0),
+                    "similarity": comparison.get("similarity", 1),
+                    "left_context": left_context,
+                    "right_context": right_context,
+                })
             if {left_context, right_context} == {"Authenticated (User A)", "Authenticated (User B)"}:
                 idor_records.append({
                     "url": normalized_url,
@@ -1229,11 +1511,36 @@ def analyze_auth_differences(target, stored_contexts):
                 f"similarity {comparison['similarity']:.3f} | "
                 f"delta {comparison['length_delta']:.3f}"
                 + (
-                    f" | -> {comparison['finding_type'].upper()}"
+                    f" | -> {access_control_finding['event_label']}"
+                    if access_control_finding and access_control_finding.get("event_label")
+                    else f" | -> {comparison['finding_type'].upper()}"
                     if comparison["finding_type"] and comparison["finding_type"] != "user_state_server_error_anomaly"
                     else " | compared"
                 )
             )
+
+            if access_control_finding:
+                if access_control_finding.get("skip_finding"):
+                    continue
+
+                access_control_record = dict(access_control_finding.get("finding") or {})
+                finding_key = (
+                    normalized_url,
+                    access_control_record.get("type"),
+                    left_context,
+                    right_context
+                )
+                if finding_key in seen_findings:
+                    continue
+
+                seen_findings.add(finding_key)
+                findings.append(access_control_record)
+                report_text = _format_client_ready_auth_diff_summary(access_control_record)
+                events.append("[CLIENT REPORT]")
+                events.append(report_text)
+                log_info("[CLIENT REPORT]")
+                log_info(report_text)
+                continue
 
             if not comparison["finding_type"]:
                 continue
