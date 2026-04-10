@@ -208,24 +208,7 @@ def run_scan(project_root, target, mode, auth_context_profiles=None):
     if auth_context_profiles:
         command = [
             sys.executable,
-            "-c",
-            (
-                "import json, os; "
-                "from core.scan_controller import ScanController; "
-                "from core.scanner import _extract_findings_container; "
-                "from core.reporting.report_writer import write_json_report, write_html_report; "
-                "target=os.environ['SH_TARGET']; "
-                "mode=os.environ['SH_MODE']; "
-                "profiles=json.loads(os.environ.get('SH_AUTH_CONTEXTS', '{}')); "
-                "out_dir=os.environ.get('SH_OUT_DIR', 'reports'); "
-                "controller=ScanController(target=target, mode=mode, auth_context_profiles=profiles); "
-                "scan_id, results=controller.run(); "
-                "findings_list, _, _=_extract_findings_container(results); "
-                "json_path=write_json_report(out_dir=out_dir, scan_id=scan_id, target=target, mode=mode, findings=findings_list); "
-                "print(f\"[Report] JSON saved: {json_path}\"); "
-                "html_path=write_html_report(out_dir=out_dir, scan_id=scan_id, target=target, mode=mode, findings=findings_list); "
-                "print(f\"[Report] HTML saved: {html_path}\")"
-            )
+            "tools/self_test_runner.py"
         ]
         env["SH_TARGET"] = target
         env["SH_MODE"] = mode

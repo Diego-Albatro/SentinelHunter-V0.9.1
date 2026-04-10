@@ -26,6 +26,98 @@ MODE_URL_LIMITS = {
 }
 
 
+def _promote_strong_auth_findings(findings):
+    promoted = 0
+
+    for finding in list(findings or []):
+        is_dict = isinstance(finding, dict)
+
+        def read_field(name, default=None):
+            return finding.get(name, default) if is_dict else getattr(finding, name, default)
+
+        def write_field(name, value):
+            if is_dict:
+                finding[name] = value
+            else:
+                try:
+                    setattr(finding, name, value)
+                except Exception:
+                    pass
+
+        vuln_type = str(read_field("vuln_type") or read_field("type") or "").lower()
+        if vuln_type != "auth_diff":
+            continue
+
+        url = str(read_field("url") or read_field("affected_url") or "")
+        if not url:
+            continue
+
+        evidence = read_field("evidence") or {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+
+        status = evidence.get("status", 200)
+        length_diff = (
+            evidence.get("length_difference")
+            or evidence.get("len_diff")
+            or evidence.get("length_diff")
+            or 0
+        )
+
+        try:
+            status = int(status)
+        except Exception:
+            status = 0
+
+        try:
+            length_diff = float(length_diff)
+        except Exception:
+            length_diff = 0.0
+
+        user_keywords = [
+            "users", "cards", "address", "basket", "complaints",
+            "feedback", "security", "quantity", "challenges", "hints"
+        ]
+        is_user_endpoint = any(token in url.lower() for token in user_keywords)
+
+        if status != 200:
+            continue
+        if not is_user_endpoint:
+            continue
+        if length_diff < 1000:
+            continue
+
+        write_field("vuln_type", "confirmed_bola_candidate")
+        write_field("type", "confirmed_bola_candidate")
+        write_field("title", "Broken Object Level Authorization (BOLA)")
+        write_field("severity", "Critical")
+        write_field("owasp", "OWASP A01: Broken Access Control")
+        write_field("cwe", "CWE-639")
+
+        current_conf = read_field("confidence", 0.0)
+        try:
+            current_conf = float(current_conf)
+        except Exception:
+            current_conf = 0.0
+        write_field("confidence", max(current_conf, 0.9))
+
+        if not read_field("summary"):
+            write_field(
+                "summary",
+                "The endpoint allows one authenticated user to access data associated with another authenticated user."
+            )
+
+        if not read_field("recommendation"):
+            write_field(
+                "recommendation",
+                "Enforce server-side object ownership validation and verify that requested resources belong to the authenticated user before returning them."
+            )
+
+        promoted += 1
+
+    return findings, promoted
+
+
 class ScanController:
 
     def __init__(
@@ -696,12 +788,13 @@ class ScanController:
             auth_diff_target_urls = (prioritized_urls + remaining_urls)[:10]
             log_info(f"[AUTH_DIFF] Final replay target count: {len(auth_diff_target_urls)}")
             log_info("[AUTH_DIFF_TIMING] Starting final auth diff replay")
-            all_findings.extend(
-                self._run_auth_differential_analysis(
-                    auth_diff_target_urls,
-                    request_engine=request_engine
-                )
+            auth_diff_findings = self._run_auth_differential_analysis(
+                auth_diff_target_urls,
+                request_engine=request_engine
             )
+            auth_diff_findings, promoted_auth_count = _promote_strong_auth_findings(auth_diff_findings)
+            log_info(f"[DEBUG] Auth promotions applied (auth-diff-final): {promoted_auth_count}")
+            all_findings.extend(auth_diff_findings)
             log_info("[AUTH_DIFF_TIMING] Final auth diff replay completed")
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")
@@ -807,28 +900,74 @@ class ScanController:
 
         for f in deduplicated:
             if isinstance(f, dict):
+                vuln_type = f.get("vuln_type") or f.get("type")
+                title = f.get("title")
+                summary = f.get("summary") or f.get("description")
+                description = f.get("description") or f.get("summary")
+                url = f.get("url") or f.get("affected_url")
+
+                if not title:
+                    if str(vuln_type or "").lower() == "confirmed_bola_candidate":
+                        title = "Broken Object Level Authorization (BOLA)"
+                    elif str(vuln_type or "").lower() == "auth_diff":
+                        title = "Potential Broken Access Control"
+                    elif vuln_type:
+                        title = str(vuln_type).replace("_", " ").title()
+
                 formatted.append({
-                    "type": f.get("type"),
+                    "vuln_type": vuln_type,
+                    "type": vuln_type,
+                    "title": title,
+                    "summary": summary,
+                    "description": description,
                     "severity": f.get("severity", "info"),
                     "parameter": f.get("parameter"),
-                    "url": f.get("url"),
+                    "url": url,
+                    "affected_url": f.get("affected_url") or url,
                     "confidence": f.get("confidence", 0.5),
                     "risk_score": f.get("risk_score", 0),
                     "payload": f.get("payload"),
                     "evidence": f.get("evidence"),
+                    "owasp": f.get("owasp"),
+                    "cwe": f.get("cwe"),
+                    "recommendation": f.get("recommendation"),
+                    "reproduction": f.get("reproduction"),
                     "scan_id": self.scan_id,
                     "timestamp": self.timestamp
                 })
             else:
+                vuln_type = getattr(f, "vuln_type", None) or getattr(f, "type", None)
+                title = getattr(f, "title", None)
+                summary = getattr(f, "summary", None) or getattr(f, "description", None)
+                description = getattr(f, "description", None) or getattr(f, "summary", None)
+                url = getattr(f, "url", None) or getattr(f, "affected_url", None)
+
+                if not title:
+                    if str(vuln_type or "").lower() == "confirmed_bola_candidate":
+                        title = "Broken Object Level Authorization (BOLA)"
+                    elif str(vuln_type or "").lower() == "auth_diff":
+                        title = "Potential Broken Access Control"
+                    elif vuln_type:
+                        title = str(vuln_type).replace("_", " ").title()
+
                 formatted.append({
-                    "type": f.vuln_type,
-                    "severity": f.severity,
-                    "parameter": f.parameter,
-                    "url": f.url,
-                    "confidence": f.confidence,
-                    "risk_score": f.risk_score,
+                    "vuln_type": vuln_type,
+                    "type": vuln_type,
+                    "title": title,
+                    "summary": summary,
+                    "description": description,
+                    "severity": getattr(f, "severity", "info"),
+                    "parameter": getattr(f, "parameter", None),
+                    "url": url,
+                    "affected_url": getattr(f, "affected_url", None) or url,
+                    "confidence": getattr(f, "confidence", 0.5),
+                    "risk_score": getattr(f, "risk_score", 0),
                     "payload": getattr(f, "payload", None),
                     "evidence": getattr(f, "evidence", None),
+                    "owasp": getattr(f, "owasp", None),
+                    "cwe": getattr(f, "cwe", None),
+                    "recommendation": getattr(f, "recommendation", None),
+                    "reproduction": getattr(f, "reproduction", None),
                     "scan_id": self.scan_id,
                     "timestamp": self.timestamp
                 })

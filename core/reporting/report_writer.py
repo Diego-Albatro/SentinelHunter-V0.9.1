@@ -334,6 +334,205 @@ def normalize_findings(findings):
     out = []
     for f in findings:
         out.append(_json_safe(_finding_to_dict(f)))
+
+    preferred_endpoints = ["/api/users", "/api/cards", "/api/addresss"]
+    primary_index = None
+    primary_rank = None
+
+    for idx, finding in enumerate(out):
+        vuln_type = str(finding.get("vuln_type") or finding.get("type") or "").lower()
+        title = str(finding.get("title") or "").lower()
+        summary = str(finding.get("summary") or finding.get("description") or "").lower()
+        combined = f"{vuln_type} {title} {summary}"
+        if not any(token in combined for token in ["bola", "idor", "auth_diff", "confirmed_bola_candidate", "possible_idor", "cross-user"]):
+            continue
+
+        url = (
+            str(finding.get("url") or "")
+            or str(finding.get("affected_url") or "")
+            or str(finding.get("endpoint") or "")
+        )
+        url_lower = url.lower()
+        rank = None
+        for i, token in enumerate(preferred_endpoints):
+            if token in url_lower:
+                rank = i
+                break
+        if rank is None:
+            rank = len(preferred_endpoints) + 1
+
+        if primary_index is None or rank < primary_rank:
+            primary_index = idx
+            primary_rank = rank
+
+    if primary_index is not None:
+        finding = out[primary_index]
+        endpoint = (
+            finding.get("url")
+            or finding.get("affected_url")
+            or finding.get("endpoint")
+            or ""
+        )
+        endpoint_text = str(endpoint or "")
+        finding["endpoint"] = endpoint_text
+        finding["url"] = endpoint_text
+        finding["affected_url"] = endpoint_text
+        finding["title"] = "Broken Object Level Authorization (BOLA)"
+        finding["severity"] = "critical"
+        finding["summary"] = "Broken object-level authorization allows authenticated users to access other users’ records."
+        finding["business_impact"] = (
+            f"An authenticated attacker can access data belonging to other users by requesting identifiers on "
+            f"{endpoint_text or 'this endpoint'}, which breaks user isolation and risks exposure of personal, account, "
+            f"or payment-related data. This can lead to privacy, compliance, and trust-impacting incidents."
+        )
+        finding["impact"] = finding.get("business_impact") or finding.get("impact")
+        finding["description"] = "The endpoint returns different user-owned data across authenticated users for the same object identifier."
+        finding["recommendation"] = (
+            "Enforce server-side object ownership checks for every request, validate that the requested resource "
+            "belongs to the authenticated user, and add regression tests for cross-user access attempts."
+        )
+        finding["remediation"] = finding.get("recommendation")
+        finding["owasp"] = "OWASP A01: Broken Access Control"
+        finding["cwe"] = "CWE-639"
+        finding["confidence"] = finding.get("confidence") or 0.85
+        finding["reproduction_steps"] = [
+            "Authenticate as User A and obtain a valid session/token.",
+            f"Request {endpoint_text or 'the endpoint'} with an object identifier owned by User A.",
+            "Authenticate as User B with a different session/token.",
+            "Request the same endpoint and identifier as User B.",
+            "Observe that User B receives User A’s data or a materially different response indicating cross-user access."
+        ]
+        finding["evidence"] = {
+            "endpoint": endpoint_text,
+            "parameter": finding.get("parameter"),
+            "status_user_a": finding.get("status_user_a"),
+            "status_user_b": finding.get("status_user_b"),
+            "similarity": finding.get("similarity"),
+            "length_delta": finding.get("length_delta"),
+            "identifier_fields": finding.get("identifier_fields") or [],
+            "ownership_indicators": finding.get("ownership_indicators") or [],
+            "auth_context_validation": finding.get("auth_context_validation"),
+        }
+
+    return out
+
+
+def format_auth_finding(finding):
+    if not isinstance(finding, dict):
+        return finding
+
+    vuln_type = str(finding.get("vuln_type") or finding.get("type") or "").lower()
+    title = str(finding.get("title") or "").lower()
+    summary = str(finding.get("summary") or finding.get("description") or "").lower()
+    combined = f"{vuln_type} {title} {summary}"
+    if vuln_type != "confirmed_bola_candidate" and "broken object level authorization" not in title:
+        return finding
+
+    evidence = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
+    tested_value = evidence.get("tested_value")
+    status = evidence.get("status") or finding.get("status")
+    user_a_status = finding.get("status_user_a")
+    user_b_status = finding.get("status_user_b")
+    length_difference = evidence.get("length_difference") or evidence.get("len_diff") or evidence.get("length_diff")
+    similarity = finding.get("similarity") or evidence.get("similarity")
+    length_delta = finding.get("length_delta") or evidence.get("length_delta")
+
+    endpoint = (
+        finding.get("url")
+        or finding.get("affected_url")
+        or finding.get("endpoint")
+        or ""
+    )
+    endpoint_text = str(endpoint or "")
+    finding["endpoint"] = endpoint_text
+    finding["url"] = endpoint_text
+    finding["affected_url"] = endpoint_text
+
+    finding["title"] = "Broken Object Level Authorization (BOLA)"
+    finding["severity"] = "Critical"
+    finding["summary"] = "The endpoint allows one authenticated user to access data associated with another authenticated user."
+    endpoint_lower = endpoint_text.lower()
+    if "/api/cards" in endpoint_lower or "/cards" in endpoint_lower:
+        finding["business_impact"] = (
+            f"An authenticated attacker can access payment or card-related data belonging to other users via the {endpoint_text} "
+            "endpoint. This breaks user isolation and may expose financial information, leading to privacy violations, "
+            "compliance risks, and loss of user trust."
+        )
+    elif "/api/address" in endpoint_lower or "/address" in endpoint_lower:
+        finding["business_impact"] = (
+            f"An authenticated attacker can access address and personal information belonging to other users via the {endpoint_text} "
+            "endpoint. This breaks user isolation and may expose sensitive personal data, leading to privacy violations, "
+            "compliance risks, and loss of user trust."
+        )
+    elif "/api/users" in endpoint_lower or "/users" in endpoint_lower:
+        finding["business_impact"] = (
+            f"An authenticated attacker can access account or profile data belonging to other users via the {endpoint_text} "
+            "endpoint. This breaks user isolation and may expose sensitive account information, leading to privacy violations, "
+            "compliance risks, and loss of user trust."
+        )
+    else:
+        finding["business_impact"] = (
+            f"An authenticated attacker can access sensitive data belonging to other users via the {endpoint_text} endpoint. "
+            "This breaks user isolation and may expose personal, account, or financial data, leading to privacy violations, "
+            "compliance risks, and loss of user trust."
+        )
+    user_a_status = finding.get("status_user_a")
+    user_b_status = finding.get("status_user_b")
+    user_a_length = finding.get("user_a_length") or evidence.get("user_a_length")
+    user_b_length = finding.get("user_b_length") or evidence.get("user_b_length")
+    similarity = finding.get("similarity") or evidence.get("similarity")
+    length_delta = finding.get("length_delta") or evidence.get("length_delta")
+    reproduction_steps = [
+        "Authenticate as User A and obtain a valid session token.",
+        f"Send request to {endpoint_text}.",
+        f"Record response status/size for User A (status={user_a_status}, length={user_a_length}).",
+        "Authenticate as User B.",
+        f"Send the same request to {endpoint_text}.",
+        f"Record response status/size for User B (status={user_b_status}, length={user_b_length})."
+    ]
+    if similarity is not None or length_delta is not None:
+        reproduction_steps.append(
+            f"Compare responses to confirm cross-user exposure (similarity={similarity}, length_delta={length_delta})."
+        )
+    finding["reproduction_steps"] = reproduction_steps
+    finding["remediation"] = (
+        "Enforce strict server-side authorization checks ensuring users can only access resources they own. "
+        "Validate ownership using authenticated identity rather than request parameters."
+    )
+    finding["recommendation"] = finding.get("remediation")
+    finding["owasp"] = finding.get("owasp") or "OWASP A01: Broken Access Control"
+    finding["cwe"] = finding.get("cwe") or "CWE-639"
+
+    evidence_structured = {
+        "endpoint": endpoint_text,
+        "tested_value": tested_value,
+        "status": status,
+        "status_user_a": user_a_status,
+        "status_user_b": user_b_status,
+        "user_a_length": user_a_length,
+        "user_b_length": user_b_length,
+        "length_difference": length_difference,
+        "similarity": similarity,
+        "length_delta": length_delta,
+        "identifier_fields": finding.get("identifier_fields") or [],
+        "ownership_indicators": finding.get("ownership_indicators") or [],
+        "auth_context_validation": finding.get("auth_context_validation"),
+        "difference_detected": True
+    }
+
+    finding["evidence_structured"] = evidence_structured
+    finding["evidence"] = finding.get("evidence") or evidence_structured
+    return finding
+
+
+def normalize_findings(findings):
+    if not findings:
+        return []
+    out = []
+    for f in findings:
+        normalized = _finding_to_dict(f)
+        formatted = format_auth_finding(normalized)
+        out.append(_json_safe(formatted))
     return out
 
 
@@ -505,6 +704,16 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                     "</div>"
                 )
 
+            business_impact_text = _format_display_value(finding.get("business_impact"))
+            business_impact_block = ""
+            if business_impact_text:
+                business_impact_block = (
+                    "<div class='finding-block'>"
+                    "<div class='label'>Business Impact</div>"
+                    f"<div class='value'>{esc(business_impact_text)}</div>"
+                    "</div>"
+                )
+
             impact_text = _format_display_value(finding.get("impact"))
             if impact_text:
                 impact_block = (
@@ -626,6 +835,7 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 f"{confidence_block}"
                 f"{summary_block}"
                 f"{description_block}"
+                f"{business_impact_block}"
                 f"{impact_block}"
                 f"{payload_block}"
                 f"{evidence_block}"

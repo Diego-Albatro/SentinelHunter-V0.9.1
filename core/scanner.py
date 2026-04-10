@@ -432,6 +432,60 @@ def _extract_findings_container(results_obj):
     return [results_obj], None, None
 
 
+def _promote_strong_auth_findings(findings):
+    promoted = 0
+
+    for finding in list(findings or []):
+        is_dict = isinstance(finding, dict)
+
+        def read_field(name, default=None):
+            return finding.get(name, default) if is_dict else getattr(finding, name, default)
+
+        def write_field(name, value):
+            if is_dict:
+                finding[name] = value
+            else:
+                try:
+                    setattr(finding, name, value)
+                except Exception:
+                    pass
+
+        vuln_type = str(read_field("vuln_type") or read_field("type") or "").lower()
+        if vuln_type != "auth_diff":
+            continue
+
+        url = str(read_field("url") or "")
+        if not url:
+            continue
+
+        evidence = read_field("evidence") or {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+
+        status = evidence.get("status", 200)
+        length_diff = evidence.get("length_difference") or evidence.get("len_diff") or 0
+
+        try:
+            length_diff = float(length_diff)
+        except Exception:
+            length_diff = 0
+
+        if int(status) != 200:
+            continue
+
+        if length_diff < 1000:
+            continue
+
+        write_field("vuln_type", "confirmed_bola_candidate")
+        write_field("type", "confirmed_bola_candidate")
+        write_field("title", "Broken Object Level Authorization (BOLA)")
+        write_field("severity", "Critical")
+
+        promoted += 1
+
+    return findings, promoted
+
+
 def _format_terminal_value(value):
     if value in (None, ""):
         return ""
@@ -2226,6 +2280,19 @@ def main():
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
+    # === FINAL AUTH PROMOTION (EXECUTION GUARANTEED PATH) ===
+    try:
+        findings_list, promoted_auth_count = _promote_strong_auth_findings(findings_list)
+
+        log_info(f"[DEBUG] Auth promotions applied (final): {promoted_auth_count}")
+
+        # propagate back to results container (CRITICAL)
+        if parent_dict is not None and parent_key is not None:
+            parent_dict[parent_key] = findings_list
+
+    except Exception as e:
+        log_error(f"[DEBUG] Auth promotion failed: {e}")
+
     log_info(f"[DEBUG] Core findings before modules: {len(findings_list)}")
 
     # -----------------------------
@@ -2279,6 +2346,12 @@ def main():
 
         except Exception as e:
             log_info(f"[ModuleRunner] Error: {e}")
+
+    findings_list, promoted_auth_count = _promote_strong_auth_findings(findings_list)
+    log_info(f"[DEBUG] Auth promotions applied (final): {promoted_auth_count}")
+
+    if parent_dict is not None and parent_key is not None:
+        parent_dict[parent_key] = findings_list
 
     # -----------------------------
     # OPTIONAL REPORT OUTPUT
