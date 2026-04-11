@@ -15,6 +15,7 @@ _verbose_console = False
 
 DETAILED_CONSOLE_PREFIXES = (
     "[DEBUG]",
+    "[DEBUG JWT]",
     "[Passive]",
     "[Active]",
     "[ContentType]",

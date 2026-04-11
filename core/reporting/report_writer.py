@@ -22,6 +22,19 @@ def _severity_sort_key(severity):
     return (SEVERITY_ORDER.get(sev, 99), sev)
 
 
+def _finding_sort_key(finding):
+    finding_dict = dict(finding or {})
+
+    return (
+        _severity_sort_key(finding_dict.get("severity")),
+        str(finding_dict.get("vuln_type") or finding_dict.get("type") or "").lower(),
+        str(finding_dict.get("affected_url") or finding_dict.get("url") or "").lower(),
+        str(finding_dict.get("parameter") or finding_dict.get("location") or "").lower(),
+        str(finding_dict.get("title") or "").lower(),
+        str(finding_dict.get("payload") or ""),
+    )
+
+
 def _format_display_value(value):
     if value in (None, ""):
         return ""
@@ -725,6 +738,8 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
 
+    findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
+
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index
     summary = build_summary(findings_dicts)
@@ -776,6 +791,8 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
             else:
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
+
+    findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
 
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index

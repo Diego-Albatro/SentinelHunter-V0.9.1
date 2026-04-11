@@ -73,17 +73,17 @@ Goal:
 - make scans predictable and trustworthy in front of clients
 
 Deliverables:
-- remove misleading auth log noise
-- improve runtime observability
-- configurable auth-diff replay limits by mode
-- stable output formatting
-- repeatable scan behavior
+- [x] remove misleading auth log noise
+- [x] improve runtime observability
+- [x] configurable auth-diff replay limits by mode
+- [x] stable output formatting
+- [x] repeatable scan behavior
 
 Definition of done:
-- logs are readable
-- runtime is explainable
-- balanced mode behaves consistently
-- no obvious confusion during live demos
+- [x] logs are readable
+- [x] runtime is explainable
+- [x] balanced mode behaves consistently
+- [x] no obvious confusion during live demos
 
 ### Phase 4 — Product packaging
 Goal:
@@ -152,8 +152,8 @@ These are not the immediate priority.
 - [x] report quality is client-ready and consistent for auth/BOLA findings
 - [x] reproduction steps are deterministic
 - [x] auth behavior is stable across contexts in the baseline self-test
-- [ ] logs are understandable during live demos
-- [ ] scans are repeatable with the same inputs
+- [x] logs are understandable during live demos
+- [x] scans are repeatable with the same inputs
 - [x] findings output is clean and complete for the current auth-reporting path
 - [x] operator workflow is simple and documented
 - [x] basic documentation exists for setup and delivery
@@ -169,6 +169,7 @@ These are not the immediate priority.
 - Added per-user auth evidence enrichment for fallback and active-stage auth-diff findings.
 - Added deterministic reproduction steps and request/response examples for auth, BOLA, and IDOR report output.
 - Added Phase 2 service launch package covering offer, scope, workflow, pricing, outreach, delivery, retest, and operator playbook assets.
+- Added Phase 3 operator stability improvements: auth log spam reduction, structured stage/runtime summaries, explicit auth-diff replay limits by mode, deterministic final/report finding ordering, and operator demo notes.
 - Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
 - Latest validation result: `18 passed, 0 failed`.
 
@@ -183,4 +184,4 @@ SentinelHunter reaches the first-money milestone when:
 
 ## 10. Next immediate task
 
-The next task is to use the Phase 2 service package for one real or pilot prospect: qualify scope, collect authorized test accounts, run the documented multi-context workflow, deliver the report pack, and capture feedback for the first-money milestone.
+The next task is to run a real or pilot prospect through the Phase 2 service package using the Phase 3 demo-safe workflow: qualify scope, collect authorized test accounts, run the documented multi-context scan, deliver the report pack, and capture feedback for the first-money milestone.

@@ -156,6 +156,9 @@ class StageEngine:
                 progress_callback(stage.name, total_percent)
 
             duration = round(time.time() - start_time, 2)
-            print(f"Stage '{stage.name}' completed in {duration}s")
+            log_info(
+                f"[Stage] Stage '{stage.name}' completed in {duration}s | "
+                f"findings_added={len(result)} | cumulative_findings={len(all_findings)}"
+            )
 
         return all_findings

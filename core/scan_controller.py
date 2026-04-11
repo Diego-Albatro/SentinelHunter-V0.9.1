@@ -25,6 +25,12 @@ MODE_URL_LIMITS = {
     "deep": 35,
 }
 
+AUTH_DIFF_REPLAY_LIMITS = {
+    "quick": 5,
+    "balanced": 10,
+    "deep": 20,
+}
+
 
 def _promote_strong_auth_findings(findings):
     promoted = 0
@@ -733,10 +739,15 @@ class ScanController:
         with self._lock:
             self.status = "running"
 
+        log_info("[ScanController] === Scan setup ===")
         log_info(f"[ScanController] Starting scan {self.scan_id}")
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
         log_info(f"[ScanController] Scan context: {self.scan_context_label}")
+        log_info(
+            f"[AUTH_DIFF] Replay limit for mode '{self.mode}': "
+            f"{AUTH_DIFF_REPLAY_LIMITS.get(self.mode, AUTH_DIFF_REPLAY_LIMITS['balanced'])}"
+        )
         self._auth_diff_session = AuthDiffSession(
             self.target,
             self._primary_context_label()
@@ -869,6 +880,8 @@ class ScanController:
             allow_subdomains=True
         )
 
+        log_info("[ScanController] === Crawl discovery ===")
+
         if self.no_crawl:
             log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
@@ -988,6 +1001,7 @@ class ScanController:
 
         # -----------------------------------------------------
 
+        log_info("[ScanController] === Stage execution ===")
         stages = self._build_stages()
         log_info(f"[ScanController] Final URL batch size: {len(discovered_urls)}")
         engine = StageEngine(stages)
@@ -1044,22 +1058,44 @@ class ScanController:
                 else:
                     remaining_urls.append(url)
 
-            auth_diff_target_urls = (prioritized_urls + remaining_urls)[:10]
-            log_info(f"[AUTH_DIFF] Final replay target count: {len(auth_diff_target_urls)}")
+            prioritized_urls = sorted(prioritized_urls, key=lambda value: str(value).lower())
+            remaining_urls = sorted(remaining_urls, key=lambda value: str(value).lower())
+            auth_diff_replay_limit = AUTH_DIFF_REPLAY_LIMITS.get(
+                self.mode,
+                AUTH_DIFF_REPLAY_LIMITS["balanced"]
+            )
+            auth_diff_target_urls = (prioritized_urls + remaining_urls)[:auth_diff_replay_limit]
+            log_info(
+                f"[AUTH_DIFF] Replay target selection: mode={self.mode} "
+                f"limit={auth_diff_replay_limit} prioritized={len(prioritized_urls)} "
+                f"remaining={len(remaining_urls)} selected={len(auth_diff_target_urls)}"
+            )
             log_info("[AUTH_DIFF_TIMING] Starting final auth diff replay")
+            auth_diff_replay_started = time.time()
             auth_diff_findings = self._run_auth_differential_analysis(
                 auth_diff_target_urls,
                 request_engine=request_engine
             )
             auth_diff_findings, promoted_auth_count = _promote_strong_auth_findings(auth_diff_findings)
-            log_info(f"[DEBUG] Auth promotions applied (auth-diff-final): {promoted_auth_count}")
             all_findings.extend(auth_diff_findings)
-            log_info("[AUTH_DIFF_TIMING] Final auth diff replay completed")
+            auth_diff_replay_duration = round(time.time() - auth_diff_replay_started, 2)
+            log_info(
+                f"[AUTH_DIFF] Final replay completed in {auth_diff_replay_duration}s | "
+                f"findings={len(auth_diff_findings)} | promotions={promoted_auth_count} | "
+                f"compared_endpoints={self.auth_diff_compared_endpoints}"
+            )
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")
 
         log_info("[AUTH_DIFF_TIMING] Final result assembly")
         self.results = self._finalize(all_findings)
+
+        try:
+            auth_usage_summary = request_engine.auth_context_usage_summary()
+            if auth_usage_summary and auth_usage_summary != "none":
+                log_info(f"[AUTH CTX] Request context usage summary: {auth_usage_summary}")
+        except Exception:
+            pass
 
         with self._lock:
             if self.status != "cancelled":
@@ -1070,6 +1106,32 @@ class ScanController:
         log_info(f"Scan completed: {self.scan_id}")
         log_info(f"[ScanController] Duration: {duration}s")
         log_info(f"[ScanController] Findings: {len(self.results)}")
+
+        try:
+            severity_counts = {}
+            type_counts = {}
+
+            for finding in list(self.results or []):
+                severity_key = str(finding.get("severity") or "unknown").lower()
+                type_key = str(
+                    finding.get("vuln_type") or finding.get("type") or "unknown"
+                ).lower()
+                severity_counts[severity_key] = severity_counts.get(severity_key, 0) + 1
+                type_counts[type_key] = type_counts.get(type_key, 0) + 1
+
+            severity_summary = ", ".join(
+                f"{key}={severity_counts[key]}"
+                for key in sorted(severity_counts)
+            ) or "none"
+            type_summary = ", ".join(
+                f"{key}={type_counts[key]}"
+                for key in sorted(type_counts)
+            ) or "none"
+
+            log_info(f"[Results] Findings by severity: {severity_summary}")
+            log_info(f"[Results] Findings by type: {type_summary}")
+        except Exception:
+            pass
 
         return self.scan_id, self.results
 
@@ -1560,5 +1622,29 @@ class ScanController:
             elif vuln_type == "confirmed_bola_candidate":
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
+
+        severity_order = {
+            "critical": 0,
+            "high": 1,
+            "medium": 2,
+            "low": 3,
+            "info": 4,
+            "informational": 4,
+            "unknown": 5,
+        }
+
+        formatted.sort(
+            key=lambda finding: (
+                severity_order.get(
+                    str(finding.get("severity") or "unknown").lower(),
+                    99
+                ),
+                str(finding.get("vuln_type") or finding.get("type") or "").lower(),
+                str(finding.get("affected_url") or finding.get("url") or "").lower(),
+                str(finding.get("parameter") or "").lower(),
+                str(finding.get("title") or "").lower(),
+                str(finding.get("payload") or "")
+            )
+        )
 
         return formatted

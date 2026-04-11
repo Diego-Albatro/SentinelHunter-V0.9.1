@@ -50,6 +50,7 @@ class RequestEngine:
         self.response_observer = None
         self.request_context = None
         self.auth_context = {}
+        self._auth_context_usage_counts = {}
         self._context_cookie_jars = {
             "unauth": requests.cookies.RequestsCookieJar(),
             "user_a": requests.cookies.RequestsCookieJar(),
@@ -144,7 +145,6 @@ class RequestEngine:
                 for key, value in auth_context["headers"].items():
                     if key not in headers:
                         headers[key] = value
-        print(f"[AUTH CTX] Applied headers: {_mask_auth_value(headers.get('Authorization'))}")
 
         cookie_values = {}
 
@@ -187,6 +187,28 @@ class RequestEngine:
                 headers.pop("Cookie", None)
                 self.session.headers.pop("Cookie", None)
 
+        try:
+            context_label = str(
+                getattr(self, "request_context", None)
+                or getattr(self, "_active_context_name", "")
+                or "unknown"
+            ).strip() or "unknown"
+            auth_state = (
+                "authorization"
+                if headers.get("Authorization")
+                else (
+                    "cookies"
+                    if headers.get("Cookie")
+                    else "no_auth"
+                )
+            )
+            usage_key = (context_label, auth_state)
+            self._auth_context_usage_counts[usage_key] = (
+                self._auth_context_usage_counts.get(usage_key, 0) + 1
+            )
+        except Exception:
+            pass
+
         cache_key = self._build_cache_key(
             method=method,
             url=url,
@@ -227,7 +249,7 @@ class RequestEngine:
                     None
                 )
                 if applied_auth_value and applied_auth_context.lower() not in {"", "unauth", "unauthenticated"}:
-                    logging.getLogger(__name__).info(
+                    logging.getLogger(__name__).debug(
                         "[AUTH CTX] Applied Authorization header for context: %s",
                         applied_auth_context
                     )
@@ -322,6 +344,22 @@ class RequestEngine:
             )
         except Exception:
             return
+
+    def auth_context_usage_summary(self):
+        counts = dict(getattr(self, "_auth_context_usage_counts", {}) or {})
+
+        if not counts:
+            return "none"
+
+        parts = []
+
+        for (context_label, auth_state), count in sorted(
+            counts.items(),
+            key=lambda item: (str(item[0][0]), str(item[0][1]))
+        ):
+            parts.append(f"{context_label}:{auth_state}={count}")
+
+        return ", ".join(parts) if parts else "none"
 
     # ---------------------------------------------------------
     # Convenience HTTP methods
