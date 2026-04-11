@@ -1,7 +1,9 @@
 import argparse
 import inspect
+import json
 import re
 import sys
+from pathlib import Path
 from urllib.parse import urlparse, urldefrag
 
 from rich import box
@@ -229,6 +231,281 @@ def resolve_auth_cookies(raw_values):
             )
 
     return cookies
+
+
+def _coerce_config_bool(value):
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("1", "true", "yes", "on"):
+            return True
+        if normalized in ("0", "false", "no", "off"):
+            return False
+
+    return bool(value)
+
+
+def _config_list(value):
+    if value in (None, "", []):
+        return []
+
+    if isinstance(value, (list, tuple, set)):
+        return [item for item in value if item not in (None, "")]
+
+    return [value]
+
+
+def _config_auth_headers(value):
+    if not value:
+        return []
+
+    if isinstance(value, dict):
+        return [
+            f"{name}: {header_value}"
+            for name, header_value in value.items()
+            if str(name or "").strip() and str(header_value or "").strip()
+        ]
+
+    return [str(item) for item in _config_list(value) if str(item or "").strip()]
+
+
+def _config_auth_cookies(value):
+    if not value:
+        return []
+
+    if isinstance(value, dict):
+        return [
+            f"{name}={cookie_value}"
+            for name, cookie_value in value.items()
+            if str(name or "").strip() and str(cookie_value or "").strip()
+        ]
+
+    return [str(item) for item in _config_list(value) if str(item or "").strip()]
+
+
+def _resolve_config_path(config_path, raw_path):
+    path = Path(str(raw_path or "")).expanduser()
+
+    if path.is_absolute():
+        return path
+
+    return (Path(config_path).resolve().parent / path).resolve()
+
+
+def _cookie_string_to_mapping(cookie_value):
+    cookie_map = {}
+
+    for chunk in str(cookie_value or "").split(";"):
+        part = str(chunk or "").strip()
+
+        if not part or "=" not in part:
+            continue
+
+        name, value = part.split("=", 1)
+        name = str(name or "").strip()
+
+        if name:
+            cookie_map[name] = str(value or "").strip()
+
+    return cookie_map
+
+
+def _normalize_auth_context_profile(raw_profile, config_path=None):
+    if not isinstance(raw_profile, dict):
+        return {}
+
+    profile = dict(raw_profile or {})
+
+    if profile.get("file") and config_path:
+        profile_path = _resolve_config_path(config_path, profile.get("file"))
+        with profile_path.open("r", encoding="utf-8") as handle:
+            loaded_profile = json.load(handle)
+
+        if not isinstance(loaded_profile, dict):
+            raise ValueError(f"Auth context file must contain a JSON object: {profile_path}")
+
+        profile = dict(loaded_profile)
+
+    normalized = {}
+    headers = {
+        str(name): str(value)
+        for name, value in dict(profile.get("headers") or {}).items()
+        if str(name or "").strip() and value not in (None, "")
+    }
+    authorization = str(profile.get("authorization") or "").strip()
+    token_value = str(profile.get("token") or "").strip()
+
+    if not authorization and token_value:
+        authorization = f"Bearer {token_value}"
+
+    if not authorization:
+        for name, value in list(headers.items()):
+            if str(name or "").strip().lower() == "authorization":
+                authorization = str(value or "").strip()
+                headers.pop(name, None)
+                break
+
+    if authorization:
+        normalized["authorization"] = authorization
+
+    if headers:
+        normalized["headers"] = headers
+
+    cookies = profile.get("cookies")
+    if isinstance(cookies, dict):
+        normalized["cookies"] = {
+            str(name): str(value)
+            for name, value in dict(cookies or {}).items()
+            if str(name or "").strip()
+        }
+    elif isinstance(cookies, list):
+        normalized["cookies"] = [
+            dict(item)
+            for item in list(cookies or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+    elif profile.get("cookie"):
+        normalized["cookies"] = _cookie_string_to_mapping(profile.get("cookie"))
+
+    return {
+        key: value
+        for key, value in normalized.items()
+        if value not in ({}, [], "", None)
+    }
+
+
+def load_scan_config(config_path):
+    path = Path(str(config_path or "")).expanduser().resolve()
+
+    if not path.exists():
+        raise ValueError(f"Scan config not found: {path}")
+
+    if path.suffix.lower() not in (".json",):
+        raise ValueError("Scan config support currently accepts JSON files only.")
+
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw_config = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid scan config JSON: {exc}") from exc
+
+    if not isinstance(raw_config, dict):
+        raise ValueError("Scan config must contain a JSON object.")
+
+    scan_config = raw_config.get("scan", raw_config)
+
+    if not isinstance(scan_config, dict):
+        raise ValueError("Scan config 'scan' value must contain a JSON object.")
+
+    return scan_config, path
+
+
+def apply_scan_config(args, scan_config, config_path):
+    cli_auth_material_supplied = bool(
+        getattr(args, "auth_header", None)
+        or getattr(args, "auth_cookie", None)
+    )
+
+    if not getattr(args, "url", None):
+        args.url = scan_config.get("target") or scan_config.get("url")
+
+    if not getattr(args, "mode", None) and scan_config.get("mode"):
+        args.mode = str(scan_config.get("mode")).lower()
+
+    if getattr(args, "max_urls", None) is None and scan_config.get("max_urls") is not None:
+        args.max_urls = int(scan_config.get("max_urls"))
+
+    if not getattr(args, "features", None) and scan_config.get("features"):
+        features = scan_config.get("features")
+        args.features = ",".join(str(item) for item in features) if isinstance(features, list) else str(features)
+
+    if not getattr(args, "enable_modules", False) and scan_config.get("enable_modules") is not None:
+        args.enable_modules = _coerce_config_bool(scan_config.get("enable_modules"))
+
+    if not getattr(args, "print_findings", False) and scan_config.get("print_findings") is not None:
+        args.print_findings = _coerce_config_bool(scan_config.get("print_findings"))
+
+    if not getattr(args, "verbose", False) and scan_config.get("verbose") is not None:
+        args.verbose = _coerce_config_bool(scan_config.get("verbose"))
+
+    if not getattr(args, "report", False) and scan_config.get("report") is not None:
+        args.report = _coerce_config_bool(scan_config.get("report"))
+
+    if not getattr(args, "report_formats", None) and scan_config.get("report_formats"):
+        report_formats = scan_config.get("report_formats")
+        args.report_formats = (
+            ",".join(str(item) for item in report_formats)
+            if isinstance(report_formats, list)
+            else str(report_formats)
+        )
+
+    if getattr(args, "out_dir", "reports") == "reports" and scan_config.get("out_dir"):
+        args.out_dir = str(scan_config.get("out_dir"))
+
+    if not getattr(args, "auth_label", None) and scan_config.get("auth_label"):
+        args.auth_label = str(scan_config.get("auth_label"))
+
+    if not getattr(args, "auth_header", None):
+        auth_section = scan_config.get("auth") if isinstance(scan_config.get("auth"), dict) else {}
+        auth_headers = (
+            scan_config.get("auth_headers")
+            or scan_config.get("auth_header")
+            or auth_section.get("headers")
+            or auth_section.get("header")
+        )
+        args.auth_header = _config_auth_headers(auth_headers)
+
+    if not getattr(args, "auth_cookie", None):
+        auth_section = scan_config.get("auth") if isinstance(scan_config.get("auth"), dict) else {}
+        auth_cookies = (
+            scan_config.get("auth_cookies")
+            or scan_config.get("auth_cookie")
+            or auth_section.get("cookies")
+            or auth_section.get("cookie")
+        )
+        args.auth_cookie = _config_auth_cookies(auth_cookies)
+
+    if not getattr(args, "crawl", False) and not getattr(args, "no_crawl", False):
+        if scan_config.get("no_crawl") is not None:
+            args.no_crawl = _coerce_config_bool(scan_config.get("no_crawl"))
+        elif scan_config.get("crawl") is not None:
+            args.no_crawl = not _coerce_config_bool(scan_config.get("crawl"))
+
+    auth_context_profiles = {}
+
+    if not cli_auth_material_supplied:
+        auth_contexts = scan_config.get("auth_contexts") or scan_config.get("auth_context_profiles")
+        auth_context_files = scan_config.get("auth_context_files")
+
+        if isinstance(auth_context_files, dict):
+            for context_name, context_file in auth_context_files.items():
+                if str(context_name or "").strip() not in ("user_a", "user_b"):
+                    continue
+
+                auth_context_profiles[str(context_name)] = _normalize_auth_context_profile(
+                    {"file": context_file},
+                    config_path=config_path
+                )
+
+        if isinstance(auth_contexts, dict):
+            for context_name, raw_profile in auth_contexts.items():
+                if str(context_name or "").strip() not in ("user_a", "user_b"):
+                    continue
+
+                auth_context_profiles[str(context_name)] = _normalize_auth_context_profile(
+                    raw_profile,
+                    config_path=config_path
+                )
+
+    args.auth_context_profiles = {
+        context_name: profile
+        for context_name, profile in auth_context_profiles.items()
+        if profile
+    } or None
+
+    return args
 
 
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
@@ -2068,15 +2345,20 @@ def main():
             "Run the stabilized core scan pipeline.\n"
             "A valid SentinelHunter license is required before scan execution.\n"
             "By default this runs passive, active, and enrichment stages.\n"
-            "Optional external modules remain disabled unless --enable-modules or --features modules is set."
+            "Optional external modules remain disabled unless --enable-modules or --features modules is set.\n"
+            "Use --config for repeatable packaged scan settings; explicit CLI flags override config values."
         ),
         formatter_class=argparse.RawTextHelpFormatter
     )
 
     scan_parser.add_argument(
+        "--config",
+        help="Load repeatable scan settings from a JSON config file"
+    )
+
+    scan_parser.add_argument(
         "-u", "--url",
-        required=True,
-        help="Target URL (http:// or https://)"
+        help="Target URL (http:// or https://). May also be supplied by --config."
     )
 
     scan_parser.add_argument(
@@ -2102,6 +2384,12 @@ def main():
     scan_parser.add_argument(
         "--features",
         help=FEATURE_HELP
+    )
+
+    scan_parser.add_argument(
+        "--max-urls",
+        type=int,
+        help="Override the mode URL cap for this run"
     )
 
     scan_parser.add_argument(
@@ -2185,6 +2473,18 @@ def main():
         parser.print_help()
         return 0
 
+    try:
+        scan_config_path = None
+
+        if getattr(args, "config", None):
+            scan_config, scan_config_path = load_scan_config(args.config)
+            apply_scan_config(args, scan_config, scan_config_path)
+            log_info(f"[CLI] Loaded scan config: {scan_config_path}")
+        else:
+            args.auth_context_profiles = None
+    except ValueError as exc:
+        parser.error(str(exc))
+
     license_status = LicenseManager().get_status(update_last_seen=True)
     if not license_status.valid:
         log_info(f"[License] {license_status.message} Scan blocked before execution.")
@@ -2200,6 +2500,12 @@ def main():
     # --------------------------------
     if not args.mode:
         args.mode = select_mode()
+
+    if not args.url:
+        parser.error("scan requires -u/--url or a config file with 'target' or 'url'.")
+
+    if args.mode not in ("quick", "balanced", "deep"):
+        parser.error("scan mode must be one of: quick, balanced, deep.")
 
     # -----------------------------
     # URL VALIDATION (add this)
@@ -2276,7 +2582,8 @@ def main():
         max_urls_override=getattr(args, "max_urls", None),
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
-        scan_context_label=scan_context_label
+        scan_context_label=scan_context_label,
+        auth_context_profiles=getattr(args, "auth_context_profiles", None)
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 

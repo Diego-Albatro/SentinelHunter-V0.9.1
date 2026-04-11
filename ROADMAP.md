@@ -90,16 +90,17 @@ Goal:
 - turn the internal scanner into a usable repeatable product
 
 Deliverables:
-- stable CLI contract
-- configuration file support
-- exportable findings bundle
-- reproducible scan session packaging
-- installation/setup guide
-- demo-friendly default workflows
+- [x] stable CLI contract
+- [x] configuration file support
+- [x] exportable findings bundle
+- [x] reproducible scan session packaging
+- [x] installation/setup guide
+- [x] demo-friendly default workflows
+- [x] Phase 4 product packaging index
 
 Definition of done:
-- another operator can run it reliably
-- the tool can be handed to an early customer or partner
+- [x] another operator can run it reliably
+- [x] the tool can be handed to an early customer or partner
 
 ### Phase 5 — Go-to-market assets
 Goal:
@@ -157,6 +158,9 @@ These are not the immediate priority.
 - [x] findings output is clean and complete for the current auth-reporting path
 - [x] operator workflow is simple and documented
 - [x] basic documentation exists for setup and delivery
+- [x] stable CLI contract is documented
+- [x] config-driven scan execution works
+- [x] findings/session bundle export works
 
 ## 8. Completed implementation notes
 
@@ -170,6 +174,7 @@ These are not the immediate priority.
 - Added deterministic reproduction steps and request/response examples for auth, BOLA, and IDOR report output.
 - Added Phase 2 service launch package covering offer, scope, workflow, pricing, outreach, delivery, retest, and operator playbook assets.
 - Added Phase 3 operator stability improvements: auth log spam reduction, structured stage/runtime summaries, explicit auth-diff replay limits by mode, deterministic final/report finding ordering, and operator demo notes.
+- Added Phase 4 product packaging: stable CLI contract docs, JSON config-file scan loading, example configs, findings/session bundle exporter, setup guides, demo workflows, troubleshooting, and operator handoff docs.
 - Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
 - Latest validation result: `18 passed, 0 failed`.
 
@@ -184,4 +189,4 @@ SentinelHunter reaches the first-money milestone when:
 
 ## 10. Next immediate task
 
-The next task is to run a real or pilot prospect through the Phase 2 service package using the Phase 3 demo-safe workflow: qualify scope, collect authorized test accounts, run the documented multi-context scan, deliver the report pack, and capture feedback for the first-money milestone.
+The next task is to run a real or pilot prospect through the Phase 2 service package using the Phase 3 demo-safe workflow and Phase 4 packaged product flow: qualify scope, collect authorized test accounts, run a documented config-driven scan, export the session bundle, deliver the report pack, and capture feedback for the first-money milestone.

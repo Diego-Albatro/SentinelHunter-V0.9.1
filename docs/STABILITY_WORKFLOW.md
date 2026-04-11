@@ -22,6 +22,6 @@ The script uses the current working tree through `python -m core.scanner`, so it
 
 ## Baseline Rules
 
-- Thresholds live in [tools/baseline_expected.json](/F:/Codex/SentinelHunter/tools/baseline_expected.json).
+- Thresholds live in [tools/baseline_expected.json](../tools/baseline_expected.json).
 - The baseline is threshold-based, not exact-count based.
 - Failures should be treated as regressions until proven otherwise.
