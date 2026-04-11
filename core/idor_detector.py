@@ -385,6 +385,9 @@ class IDORDetector:
                     changed_sensitive_fields,
                     test_context_label
                 )
+                baseline_length = len(normalized_baseline)
+                test_length = len(normalized_test)
+                length_delta = abs(baseline_length - test_length)
 
                 log_info(f"[IDOR] Confirmed sensitive object-access change for param={param}")
                 cls._log_summary(param, 1, 0, auth_context)
@@ -394,7 +397,21 @@ class IDORDetector:
                     "param": param,
                     "url": test_url,
                     "payload": test_object,
-                    "evidence": evidence,
+                    "evidence": {
+                        "summary": evidence,
+                        "tested_value": test_object,
+                        "status": test_status,
+                        "user_a_status": baseline_status,
+                        "user_b_status": test_status,
+                        "status_user_a": baseline_status,
+                        "status_user_b": test_status,
+                        "user_a_length": baseline_length,
+                        "user_b_length": test_length,
+                        "length_delta": length_delta,
+                        "length_difference": length_delta,
+                        "similarity": round(similarity, 4),
+                        "auth_context_validation": "authenticated_guest_denied"
+                    },
                     "confidence": 0.9
                 }
 

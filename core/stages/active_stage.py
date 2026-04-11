@@ -982,22 +982,47 @@ class ActiveStage:
                             f"[DIFF] param={key} value={test_value} "
                             f"status={mutated_status} len_diff={length_diff}"
                         )
-                        findings.append({
-                            "type": "auth_diff",
-                            "title": "Broken Object Level Authorization (BOLA)",
-                            "severity": "critical",
-                            "endpoint": url,
-                            "url": url,
-                            "parameter": key,
-                            "evidence": {
+                        response_user_a = baseline_response
+                        response_user_b = resp2
+
+                        user_a_length = len(response_user_a.get("body") or "")
+                        user_b_length = len(response_user_b.get("body") or "")
+
+                        length_delta = abs(user_a_length - user_b_length)
+
+                        if user_a_length > 0 and user_b_length > 0:
+                            similarity = round(min(user_a_length, user_b_length) / max(user_a_length, user_b_length), 4)
+                        else:
+                            similarity = None
+
+                        finding = Finding(
+                            vuln_type="auth_diff",
+                            url=url,
+                            parameter=key,
+                            severity="High",
+                            confidence=0.8,
+                            risk_score=calculate_risk(
+                                get_base_score("high"),
+                                0.8
+                            ),
+                            evidence={
                                 "tested_value": test_value,
-                                "status": mutated_status,
-                                "length_difference": length_diff
-                            },
-                            "description": "Different responses observed across authenticated contexts for the same object identifier.",
-                            "impact": "An attacker may access or infer other users' data.",
-                            "recommendation": "Enforce strict object-level authorization checks."
-                        })
+                                "status": response_user_a.get("status_code"),
+                                "length_difference": length_diff,
+
+                                "status_user_a": response_user_a.get("status_code"),
+                                "status_user_b": response_user_b.get("status_code"),
+
+                                "user_a_length": user_a_length,
+                                "user_b_length": user_b_length,
+
+                                "length_delta": length_delta,
+                                "similarity": similarity,
+
+                                "auth_context_validation": "multi_context_auth_observed"
+                            }
+                        )
+                        findings.append(validate_finding(finding))
 
         def request_with_params(url, params=None):
             request_parsed = urlparse(url)

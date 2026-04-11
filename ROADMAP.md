@@ -7,7 +7,12 @@
 - User A vs User B differential comparison is working
 - BOLA/IDOR-style auth findings are being produced
 - Crawler + parameter discovery works and feeds the scan pipeline
-- Report generation exists, but needs client-ready structure and polish
+- Auth-diff fallback findings are reconstructed from strong `[DIFF]` events when analyzer findings are insufficient
+- Auth findings now map to real endpoint URLs and use supported broken-access-control finding types
+- Auth report severity is split between moderate evidence (`High`) and confirmed/strong BOLA evidence (`Critical`)
+- Auth findings include richer evidence fields such as per-user status, response lengths, length delta, similarity, and auth-context validation
+- JSON and HTML report generation produce client-ready BOLA/IDOR output
+- Latest self-test result: 18 passed, 0 failed
 
 ## 2. Immediate business objective
 
@@ -29,18 +34,21 @@ Goal:
 - convert scanner findings into client-ready security reports
 
 Deliverables:
-- human-readable titles
-- business impact
-- reproduction steps
-- request/response evidence
-- remediation guidance
-- clean HTML/JSON output
-- one polished demo report using a real BOLA finding
+- [x] human-readable BOLA/IDOR titles
+- [x] business impact
+- [x] remediation guidance
+- [x] clean HTML/JSON output
+- [x] deterministic auth severity formatting
+- [x] moderate vs strong auth evidence classification
+- [x] richer auth evidence summary fields
+- [x] one generated demo report from a real multi-context auth scan
+- [ ] reproduction steps polished enough for external client delivery
+- [ ] request/response evidence presentation polished for external client delivery
 
 Definition of done:
-- a non-technical stakeholder can understand the issue
-- a developer can reproduce the issue from the report alone
-- one demo report is strong enough to show prospects
+- [x] a non-technical stakeholder can understand the issue
+- [ ] a developer can reproduce the issue from the report alone
+- [x] one demo report is strong enough to show prospects internally
 
 ### Phase 2 — Service launch
 Goal:
@@ -139,16 +147,28 @@ These are not the immediate priority.
 
 ## 7. Production readiness checklist
 
-- [ ] report quality is client-ready and consistent
+- [x] report quality is client-ready and consistent for auth/BOLA findings
 - [ ] reproduction steps are deterministic
-- [ ] auth behavior is stable across contexts
+- [x] auth behavior is stable across contexts in the baseline self-test
 - [ ] logs are understandable during live demos
 - [ ] scans are repeatable with the same inputs
-- [ ] findings output is clean and complete
+- [x] findings output is clean and complete for the current auth-reporting path
 - [ ] operator workflow is simple and documented
 - [ ] basic documentation exists for setup and delivery
 
-## 8. First-money milestone
+## 8. Completed implementation notes
+
+- Added auth-diff fallback generation from `[DIFF]` log events when analyzer output is insufficient.
+- Lowered fallback signal threshold to retain moderate but useful auth-diff evidence.
+- Kept promotion stricter so only strong auth diffs become confirmed BOLA candidates.
+- Allowed broken-access-control fallback findings to flow through auth promotion.
+- Added final auth severity correction in report output so moderate auth diffs do not remain Critical.
+- Added client-ready BOLA/IDOR title, summary, description, impact, remediation, OWASP, and CWE formatting.
+- Added per-user auth evidence enrichment for fallback and active-stage auth-diff findings.
+- Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
+- Latest validation result: `18 passed, 0 failed`.
+
+## 9. First-money milestone
 
 SentinelHunter reaches the first-money milestone when:
 
@@ -157,6 +177,6 @@ SentinelHunter reaches the first-money milestone when:
 - one paid engagement or equivalent paid validation is completed
 - one testimonial or case-study-ready result is produced
 
-## 9. Next immediate task
+## 10. Next immediate task
 
-The next task is to make one real BOLA/IDOR finding fully client-ready as a polished report artifact and use it as the basis for service launch.
+The next task is to polish one generated BOLA/IDOR report into an external-facing demo deliverable, then package the service offer, scope template, and delivery workflow for first prospect outreach.

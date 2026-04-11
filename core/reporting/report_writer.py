@@ -428,7 +428,53 @@ def format_auth_finding(finding):
     if vuln_type != "confirmed_bola_candidate" and "broken object level authorization" not in title:
         return finding
 
-    evidence = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
+    raw_evidence = finding.get("evidence")
+    evidence = raw_evidence if isinstance(raw_evidence, dict) else {}
+    if not evidence and isinstance(raw_evidence, str):
+        parsed_evidence = {}
+        for line in raw_evidence.splitlines():
+            line_text = str(line or "").strip()
+            if line_text.startswith("Authenticated (User A):"):
+                value_text = line_text.split(":", 1)[1].strip()
+                try:
+                    parsed_evidence["status_user_a"] = int(value_text.split()[0])
+                except Exception:
+                    pass
+                if "(length " in value_text:
+                    try:
+                        parsed_evidence["user_a_length"] = int(value_text.split("(length ", 1)[1].split(",", 1)[0])
+                    except Exception:
+                        pass
+            elif line_text.startswith("Authenticated (User B):"):
+                value_text = line_text.split(":", 1)[1].strip()
+                try:
+                    parsed_evidence["status_user_b"] = int(value_text.split()[0])
+                except Exception:
+                    pass
+                if "(length " in value_text:
+                    try:
+                        parsed_evidence["user_b_length"] = int(value_text.split("(length ", 1)[1].split(",", 1)[0])
+                    except Exception:
+                        pass
+            elif line_text.startswith("Similarity:"):
+                value_text = line_text.split(":", 1)[1].strip()
+                try:
+                    parsed_evidence["similarity"] = float(value_text.split(";", 1)[0])
+                except Exception:
+                    pass
+            elif line_text.startswith("Auth context validation:"):
+                parsed_evidence["auth_context_validation"] = "multi_context_auth_observed"
+
+        if (
+            parsed_evidence.get("user_a_length") is not None
+            and parsed_evidence.get("user_b_length") is not None
+        ):
+            parsed_evidence["length_delta"] = abs(
+                parsed_evidence["user_a_length"] - parsed_evidence["user_b_length"]
+            )
+            parsed_evidence["length_difference"] = parsed_evidence["length_delta"]
+
+        evidence = parsed_evidence
     tested_value = evidence.get("tested_value")
     status = evidence.get("status") or finding.get("status")
     user_a_status = finding.get("status_user_a")
@@ -477,23 +523,59 @@ def format_auth_finding(finding):
             "compliance risks, and loss of user trust."
         )
     user_a_status = finding.get("status_user_a")
+    if user_a_status is None:
+        user_a_status = evidence.get("status_user_a")
     user_b_status = finding.get("status_user_b")
+    if user_b_status is None:
+        user_b_status = evidence.get("status_user_b")
     user_a_length = finding.get("user_a_length") or evidence.get("user_a_length")
     user_b_length = finding.get("user_b_length") or evidence.get("user_b_length")
-    similarity = finding.get("similarity") or evidence.get("similarity")
-    length_delta = finding.get("length_delta") or evidence.get("length_delta")
+    similarity = finding.get("similarity")
+    if similarity is None:
+        similarity = evidence.get("similarity")
+    length_delta = finding.get("length_delta")
+    if length_delta is None:
+        length_delta = evidence.get("length_delta")
+
+    parameter = finding.get("parameter") or finding.get("location") or "id"
+    endpoint_with_param = endpoint_text
+    if tested_value:
+        if f"?{parameter}=" not in endpoint_text and f"&{parameter}=" not in endpoint_text:
+            separator = "&" if "?" in endpoint_text else "?"
+            endpoint_with_param = f"{endpoint_text}{separator}{parameter}={tested_value}"
+
+    user_a_status_text = user_a_status if user_a_status is not None else "unknown"
+    user_b_status_text = user_b_status if user_b_status is not None else "unknown"
+    user_a_length_text = user_a_length if user_a_length is not None else "unknown"
+    user_b_length_text = user_b_length if user_b_length is not None else "unknown"
+    length_delta_text = length_delta if length_delta is not None else "unknown"
+    similarity_text = similarity if similarity is not None else "unknown"
+
+    finding["request_example"] = (
+        f"GET {endpoint_with_param}\n"
+        "Authorization: Bearer <USER_A_TOKEN>"
+    )
+    finding["response_example"] = (
+        "User A:\n"
+        f"- Status: {user_a_status_text}\n"
+        f"- Response length: {user_a_length_text}\n\n"
+        "User B:\n"
+        f"- Status: {user_b_status_text}\n"
+        f"- Response length: {user_b_length_text}\n\n"
+        "Comparison:\n"
+        f"- Length delta: {length_delta_text}\n"
+        f"- Similarity: {similarity_text}"
+    )
     reproduction_steps = [
-        "Authenticate as User A and obtain a valid session token.",
-        f"Send request to {endpoint_text}.",
-        f"Record response status/size for User A (status={user_a_status}, length={user_a_length}).",
-        "Authenticate as User B.",
-        f"Send the same request to {endpoint_text}.",
-        f"Record response status/size for User B (status={user_b_status}, length={user_b_length})."
+        "Authenticate as User A and capture a valid bearer token (<USER_A_TOKEN>).",
+        f"Send a GET request to {endpoint_with_param} using Authorization: Bearer <USER_A_TOKEN>.",
+        f"Observe response for User A: Status {user_a_status_text}, Length {user_a_length_text}.",
+        "Authenticate as User B and capture a valid bearer token (<USER_B_TOKEN>).",
+        f"Send the same GET request to {endpoint_with_param} using Authorization: Bearer <USER_B_TOKEN>.",
+        f"Observe response for User B: Status {user_b_status_text}, Length {user_b_length_text}.",
+        f"Compare responses: Length delta {length_delta_text}, Similarity {similarity_text}.",
+        "If User B accesses data belonging to User A, Broken Object Level Authorization is confirmed."
     ]
-    if similarity is not None or length_delta is not None:
-        reproduction_steps.append(
-            f"Compare responses to confirm cross-user exposure (similarity={similarity}, length_delta={length_delta})."
-        )
     finding["reproduction_steps"] = reproduction_steps
     finding["remediation"] = (
         "Enforce strict server-side authorization checks ensuring users can only access resources they own. "
@@ -503,24 +585,51 @@ def format_auth_finding(finding):
     finding["owasp"] = finding.get("owasp") or "OWASP A01: Broken Access Control"
     finding["cwe"] = finding.get("cwe") or "CWE-639"
 
+    raw_evidence = finding.get("evidence")
+
+    if isinstance(raw_evidence, dict):
+        evidence = raw_evidence
+    elif not evidence:
+        evidence = {}
+
     evidence_structured = {
-        "endpoint": endpoint_text,
-        "tested_value": tested_value,
-        "status": status,
-        "status_user_a": user_a_status,
-        "status_user_b": user_b_status,
-        "user_a_length": user_a_length,
-        "user_b_length": user_b_length,
-        "length_difference": length_difference,
-        "similarity": similarity,
-        "length_delta": length_delta,
+        "endpoint": finding.get("url"),
+        "tested_value": evidence.get("tested_value"),
+        "status": evidence.get("status"),
+        "status_user_a": evidence.get("status_user_a"),
+        "status_user_b": evidence.get("status_user_b"),
+        "user_a_length": evidence.get("user_a_length"),
+        "user_b_length": evidence.get("user_b_length"),
+        "length_difference": evidence.get("length_difference"),
+        "similarity": evidence.get("similarity"),
+        "length_delta": evidence.get("length_delta"),
         "identifier_fields": finding.get("identifier_fields") or [],
         "ownership_indicators": finding.get("ownership_indicators") or [],
-        "auth_context_validation": finding.get("auth_context_validation"),
+        "auth_context_validation": evidence.get("auth_context_validation"),
         "difference_detected": True
     }
 
-    finding["evidence_structured"] = evidence_structured
+    raw_evidence = finding.get("evidence")
+
+    if isinstance(raw_evidence, dict):
+        evidence = raw_evidence
+    elif not evidence:
+        evidence = {}
+
+    existing = finding.get("evidence_structured")
+
+    if isinstance(existing, dict):
+        existing.update({
+            "status_user_a": evidence.get("status_user_a"),
+            "status_user_b": evidence.get("status_user_b"),
+            "user_a_length": evidence.get("user_a_length"),
+            "user_b_length": evidence.get("user_b_length"),
+            "length_delta": evidence.get("length_delta"),
+            "similarity": evidence.get("similarity"),
+            "auth_context_validation": evidence.get("auth_context_validation"),
+        })
+    else:
+        finding["evidence_structured"] = evidence_structured
     finding["evidence"] = finding.get("evidence") or evidence_structured
     return finding
 
@@ -592,6 +701,30 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
     os.makedirs(out_dir, exist_ok=True)
 
     findings_dicts = normalize_findings(findings)
+    for f in findings_dicts:
+
+        vuln_type = str(f.get("vuln_type") or f.get("type") or "").lower()
+
+        if vuln_type in ("auth_diff", "idor"):
+
+            evidence = f.get("evidence") or {}
+            length_diff = 0
+
+            if isinstance(evidence, dict):
+                length_diff = (
+                    evidence.get("length_difference")
+                    or evidence.get("len_diff")
+                    or evidence.get("length_diff")
+                    or 0
+                )
+
+            if length_diff < 1000:
+                f["severity"] = "High"
+                f["title"] = "Potential Broken Object Level Authorization (BOLA / IDOR)"
+            else:
+                f["severity"] = "Critical"
+                f["title"] = "Broken Object Level Authorization (BOLA)"
+
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index
     summary = build_summary(findings_dicts)
@@ -620,6 +753,30 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
     os.makedirs(out_dir, exist_ok=True)
 
     findings_dicts = normalize_findings(findings)
+    for f in findings_dicts:
+
+        vuln_type = str(f.get("vuln_type") or f.get("type") or "").lower()
+
+        if vuln_type in ("auth_diff", "idor"):
+
+            evidence = f.get("evidence") or {}
+            length_diff = 0
+
+            if isinstance(evidence, dict):
+                length_diff = (
+                    evidence.get("length_difference")
+                    or evidence.get("len_diff")
+                    or evidence.get("length_diff")
+                    or 0
+                )
+
+            if length_diff < 1000:
+                f["severity"] = "High"
+                f["title"] = "Potential Broken Object Level Authorization (BOLA / IDOR)"
+            else:
+                f["severity"] = "Critical"
+                f["title"] = "Broken Object Level Authorization (BOLA)"
+
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index
     summary = build_summary(findings_dicts)
