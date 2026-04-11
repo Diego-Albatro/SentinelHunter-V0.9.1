@@ -42,12 +42,12 @@ Deliverables:
 - [x] moderate vs strong auth evidence classification
 - [x] richer auth evidence summary fields
 - [x] one generated demo report from a real multi-context auth scan
-- [ ] reproduction steps polished enough for external client delivery
-- [ ] request/response evidence presentation polished for external client delivery
+- [x] reproduction steps polished enough for external client delivery
+- [x] request/response evidence presentation polished for external client delivery
 
 Definition of done:
 - [x] a non-technical stakeholder can understand the issue
-- [ ] a developer can reproduce the issue from the report alone
+- [x] a developer can reproduce the issue from the report alone
 - [x] one demo report is strong enough to show prospects internally
 
 ### Phase 2 — Service launch
@@ -55,16 +55,18 @@ Goal:
 - start generating revenue before full productization
 
 Deliverables:
-- service offer definition
-- scan scope template
-- engagement workflow
-- pricing starter tiers
-- outreach message templates
-- sample deliverable pack
+- [x] service offer definition
+- [x] scan scope template
+- [x] engagement workflow
+- [x] pricing starter tiers
+- [x] outreach message templates
+- [x] sample deliverable pack
+- [x] operator playbook
+- [x] Phase 2 index
 
 Definition of done:
-- SentinelHunter can be offered as a paid API security testing service
-- one prospect can be onboarded and delivered a result without ad hoc chaos
+- [x] SentinelHunter can be offered as a paid API security testing service
+- [x] one prospect can be onboarded and delivered a result without ad hoc chaos
 
 ### Phase 3 — Operator trust & production stability
 Goal:
@@ -148,13 +150,13 @@ These are not the immediate priority.
 ## 7. Production readiness checklist
 
 - [x] report quality is client-ready and consistent for auth/BOLA findings
-- [ ] reproduction steps are deterministic
+- [x] reproduction steps are deterministic
 - [x] auth behavior is stable across contexts in the baseline self-test
 - [ ] logs are understandable during live demos
 - [ ] scans are repeatable with the same inputs
 - [x] findings output is clean and complete for the current auth-reporting path
-- [ ] operator workflow is simple and documented
-- [ ] basic documentation exists for setup and delivery
+- [x] operator workflow is simple and documented
+- [x] basic documentation exists for setup and delivery
 
 ## 8. Completed implementation notes
 
@@ -165,6 +167,8 @@ These are not the immediate priority.
 - Added final auth severity correction in report output so moderate auth diffs do not remain Critical.
 - Added client-ready BOLA/IDOR title, summary, description, impact, remediation, OWASP, and CWE formatting.
 - Added per-user auth evidence enrichment for fallback and active-stage auth-diff findings.
+- Added deterministic reproduction steps and request/response examples for auth, BOLA, and IDOR report output.
+- Added Phase 2 service launch package covering offer, scope, workflow, pricing, outreach, delivery, retest, and operator playbook assets.
 - Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
 - Latest validation result: `18 passed, 0 failed`.
 
@@ -179,4 +183,4 @@ SentinelHunter reaches the first-money milestone when:
 
 ## 10. Next immediate task
 
-The next task is to polish one generated BOLA/IDOR report into an external-facing demo deliverable, then package the service offer, scope template, and delivery workflow for first prospect outreach.
+The next task is to use the Phase 2 service package for one real or pilot prospect: qualify scope, collect authorized test accounts, run the documented multi-context workflow, deliver the report pack, and capture feedback for the first-money milestone.
