@@ -31,6 +31,7 @@ class LicenseStatus:
     issued_at: str = ""
     expires_at: str = ""
     last_seen_at: str = ""
+    state: str = ""
 
 
 class LicenseManager:
@@ -38,6 +39,8 @@ class LicenseManager:
     KEY_PREFIX = "SHLK1"
     PRODUCT_NAME = "SentinelHunter"
     PAID_TIERS = {"pro", "enterprise", "commercial", "private"}
+    TESTER_TIERS = {"tester"}
+    STATUS_STATES = {"valid", "missing", "invalid", "expired", "dev", "tester"}
     SIGNING_KEY = b"sentinelhunter-license-v1-offline"
     STATE_FILENAME = "license.state.json"
 
@@ -84,6 +87,21 @@ class LicenseManager:
 
         return parsed.astimezone(timezone.utc)
 
+    def _parse_days_valid(self, days_valid):
+        raw_value = str(days_valid or "").strip().lower()
+        if raw_value.endswith("d"):
+            raw_value = raw_value[:-1].strip()
+
+        try:
+            parsed_days = int(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Duration must be a positive number of days, such as 14 or 14d.") from exc
+
+        if parsed_days <= 0:
+            raise ValueError("Duration must be a positive number of days, such as 14 or 14d.")
+
+        return parsed_days
+
     def _build_status(
         self,
         valid,
@@ -94,10 +112,11 @@ class LicenseManager:
         payload=None
     ):
         payload = payload or {}
+        state = self._normalize_status_state(valid, reason, payload)
 
         return LicenseStatus(
             valid=bool(valid),
-            reason=reason,
+            reason=state,
             message=message,
             source=source,
             storage_path=self.license_path,
@@ -107,8 +126,34 @@ class LicenseManager:
             tier=str(payload.get("tier", "") or ""),
             customer=str(payload.get("customer", "") or ""),
             issued_at=str(payload.get("issued_at", "") or ""),
-            expires_at=str(payload.get("expires_at", "") or "")
+            expires_at=str(payload.get("expires_at", "") or ""),
+            state=state
         )
+
+    def _normalize_status_state(self, valid, reason, payload=None):
+        payload = payload or {}
+        normalized = str(reason or "").strip().lower()
+        tier = str(payload.get("tier", "") or "").strip().lower()
+
+        if valid and tier in self.TESTER_TIERS:
+            return "tester"
+
+        if valid and (
+            str(payload.get("issued_by", "") or "").lower() == "development-test"
+            or str(payload.get("license_id", "") or "").upper().startswith("DEV-")
+        ):
+            return "dev"
+
+        if normalized == "time_inconsistent":
+            return "invalid"
+
+        if normalized in self.STATUS_STATES:
+            return normalized
+
+        if valid:
+            return "valid"
+
+        return "invalid"
 
     def _load_state(self):
         if not os.path.exists(self.state_path):
@@ -256,7 +301,7 @@ class LicenseManager:
             if expires_dt <= issued_dt:
                 return self._build_status(
                     valid=False,
-                    reason="expired",
+                    reason="invalid",
                     message="Configured license is invalid.",
                     source=source,
                     raw_key=raw_key,
@@ -392,13 +437,7 @@ class LicenseManager:
                 f"{', '.join(sorted(self.PAID_TIERS))}"
             )
 
-        try:
-            days_valid = int(days_valid)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Days valid must be a positive whole number.") from exc
-
-        if days_valid <= 0:
-            raise ValueError("Days valid must be a positive whole number.")
+        days_valid = self._parse_days_valid(days_valid)
 
         issued_at = self._now()
         payload = {
@@ -409,6 +448,27 @@ class LicenseManager:
             "issued_at": self._format_timestamp(issued_at),
             "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
             "issued_by": "development-test"
+        }
+
+        return self.build_key(payload), payload
+
+    def issue_tester_key(self, tester="Private Tester", days_valid=14):
+        normalized_tester = str(tester or "").strip()
+
+        if not normalized_tester:
+            raise ValueError("Tester name is required for a tester license.")
+
+        days_valid = self._parse_days_valid(days_valid)
+
+        issued_at = self._now()
+        payload = {
+            "product": self.PRODUCT_NAME,
+            "license_id": f"TEST-{uuid4().hex[:12].upper()}",
+            "tier": "tester",
+            "customer": normalized_tester,
+            "issued_at": self._format_timestamp(issued_at),
+            "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
+            "issued_by": "private-tester"
         }
 
         return self.build_key(payload), payload

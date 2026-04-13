@@ -38,6 +38,7 @@ sentinelhunter license activate "<your-license-key>"
 Checkpoint:
 
 - the output shows `License activated successfully.`
+- private testers may receive a tester key; this should activate normally and show `Mode: Tester`
 
 ## 3. Confirm License Status
 

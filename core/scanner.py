@@ -163,7 +163,7 @@ def _should_suppress_banner(argv):
     return (
         len(argv) >= 4 and
         argv[1] == "license" and
-        argv[2] == "issue-dev" and
+        argv[2] in ("issue-dev", "issue-tester") and
         "--plain" in argv[3:]
     )
 
@@ -2536,24 +2536,63 @@ def _render_terminal_findings(scan_id, findings_list):
 def _render_license_status(status, title="License Status"):
     status_table = Table(show_header=False, box=None, pad_edge=False)
     status_table.add_column(style="bold cyan")
-    status_table.add_column()
+    status_table.add_column(overflow="fold")
 
-    status_table.add_row("Status", "valid" if status.valid else "not valid")
-    status_table.add_row("Message", status.message)
+    state = str(getattr(status, "state", "") or status.reason or "").lower()
+    if state not in {"valid", "missing", "invalid", "expired", "dev", "tester"}:
+        state = "valid" if status.valid else "invalid"
+    if status.valid and str(status.tier or "").lower() == "tester":
+        state = "tester"
+
+    if state == "dev":
+        mode = "Development/Test"
+    elif state == "tester":
+        mode = "Tester"
+    elif state == "valid":
+        mode = "Licensed"
+    elif state == "missing":
+        mode = "Tester (no license found)"
+    elif state == "expired":
+        mode = "Expired"
+    else:
+        mode = "Unlicensed"
+
+    display_state = "VALID" if state == "tester" else state.upper()
+
+    status_table.add_row("Status", display_state)
+    status_table.add_row("Mode", mode)
+    if status.tier:
+        status_table.add_row("Tier", status.tier.upper())
+    if status.expires_at:
+        status_table.add_row("Expires", status.expires_at)
+    elif status.valid:
+        status_table.add_row("Expires", "perpetual")
+    if status.license_id:
+        status_table.add_row("License ID", status.license_id)
+    if status.customer:
+        status_table.add_row("Customer", status.customer)
+    if status.issued_at:
+        status_table.add_row("Issued", status.issued_at)
+    if status.last_seen_at:
+        status_table.add_row("Last validated", status.last_seen_at)
     status_table.add_row("Source", status.source)
     if status.source == "license file":
         status_table.add_row("Storage", status.storage_path)
-    if status.last_seen_at:
-        status_table.add_row("Last validated", status.last_seen_at)
-
-    if status.valid:
-        status_table.add_row("License ID", status.license_id or "-")
-        status_table.add_row("Tier", status.tier or "-")
-        status_table.add_row("Customer", status.customer or "-")
-        status_table.add_row("Issued", status.issued_at or "-")
-        status_table.add_row("Expires", status.expires_at or "perpetual")
-    elif status.source != "license file":
+    elif not status.valid:
         status_table.add_row("License file", status.storage_path)
+
+    if status.message:
+        status_table.add_row("Message", status.message)
+
+    if not status.valid:
+        if state == "missing":
+            hint = "Run 'sentinelhunter license activate <key>' to activate a license."
+        elif state == "expired":
+            hint = "Request a renewed key, then run 'sentinelhunter license activate <key>'."
+        else:
+            hint = "Check the key, then run 'sentinelhunter license activate <key>'."
+        status_table.add_row("Next step", hint)
+        status_table.add_row("Check", "Run 'sentinelhunter license status' to check your license.")
 
     RESULTS_CONSOLE.print(
         Panel(
@@ -2569,8 +2608,8 @@ def _render_license_requirement(status):
         "A valid SentinelHunter license is required before scanning.",
         status.message,
         "",
-        "Use `sentinelhunter license status` to inspect local license state.",
-        "Use `sentinelhunter license activate <key>` to store a license locally."
+        "Run 'sentinelhunter license status' to check your license.",
+        "Run 'sentinelhunter license activate <key>' to activate a license."
     ]
 
     RESULTS_CONSOLE.print(
@@ -2580,6 +2619,61 @@ def _render_license_requirement(status):
             border_style="red"
         )
     )
+
+
+def _resolve_issue_duration(args):
+    return getattr(args, "duration", None) or getattr(args, "days_valid", None)
+
+
+def _write_issued_license_metadata(output_path, license_type, payload, raw_key):
+    if not output_path:
+        return None
+
+    output_file = Path(output_path)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "license_type": license_type,
+        "tier": payload.get("tier"),
+        "name": payload.get("customer"),
+        "license_id": payload.get("license_id"),
+        "issued_at": payload.get("issued_at"),
+        "expires_at": payload.get("expires_at"),
+        "issued_by": payload.get("issued_by"),
+        "key": raw_key,
+    }
+    output_file.write_text(
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8"
+    )
+    return output_file
+
+
+def _render_issued_license(title, subtitle, license_type, name_label, payload, raw_key, output_path=None):
+    detail_table = Table(show_header=False, box=None, pad_edge=False)
+    detail_table.add_column(style="bold cyan")
+    detail_table.add_column(overflow="fold")
+    detail_table.add_row("Message", f"{license_type} license generated.")
+    detail_table.add_row("License type", license_type)
+    detail_table.add_row("Tier", str(payload.get("tier") or "").upper())
+    detail_table.add_row(name_label, str(payload.get("customer") or ""))
+    detail_table.add_row("License ID", str(payload.get("license_id") or ""))
+    detail_table.add_row("Issued", str(payload.get("issued_at") or ""))
+    detail_table.add_row("Expires", str(payload.get("expires_at") or ""))
+    detail_table.add_row("Key", raw_key)
+
+    if output_path:
+        detail_table.add_row("Saved metadata", str(output_path))
+
+    RESULTS_CONSOLE.print(
+        Panel(
+            detail_table,
+            title=title,
+            subtitle=subtitle,
+            border_style="yellow"
+        )
+    )
+    sys.stdout.write("Copy the full key below for activation.\n")
+    sys.stdout.write(f"Full Key: {raw_key}\n")
 
 
 def _handle_license_command(args):
@@ -2594,7 +2688,7 @@ def _handle_license_command(args):
             raw_key, payload = manager.issue_development_key(
                 customer=args.customer,
                 tier=args.tier,
-                days_valid=args.days_valid
+                days_valid=_resolve_issue_duration(args)
             )
         except ValueError as exc:
             RESULTS_CONSOLE.print(
@@ -2606,31 +2700,74 @@ def _handle_license_command(args):
             )
             return 1
 
+        try:
+            output_path = _write_issued_license_metadata(
+                getattr(args, "output", None),
+                "Development Test",
+                payload,
+                raw_key,
+            )
+        except OSError as exc:
+            RESULTS_CONSOLE.print(Panel(str(exc), title="Development Test License", border_style="red"))
+            return 1
+
         if args.plain:
             sys.stdout.write(raw_key)
             sys.stdout.write("\n")
             return 0
 
-        detail_table = Table(show_header=False, box=None, pad_edge=False)
-        detail_table.add_column(style="bold cyan")
-        detail_table.add_column(overflow="fold")
-        detail_table.add_row("Message", "Development test license generated.")
-        detail_table.add_row("Tier", payload["tier"])
-        detail_table.add_row("Customer", payload["customer"])
-        detail_table.add_row("Expires", payload["expires_at"])
-        detail_table.add_row("License ID", payload["license_id"])
-        detail_table.add_row("Key", raw_key)
-
-        RESULTS_CONSOLE.print(
-            Panel(
-                detail_table,
-                title="Development Test License",
-                subtitle="For development/testing only",
-                border_style="yellow"
-            )
+        _render_issued_license(
+            "Development Test License",
+            "For development/testing only",
+            "Development Test",
+            "Customer",
+            payload,
+            raw_key,
+            output_path=output_path,
         )
-        sys.stdout.write("Copy the full key below for activation.\n")
-        sys.stdout.write(f"Full Key: {raw_key}\n")
+        return 0
+
+    if args.license_command == "issue-tester":
+        try:
+            raw_key, payload = manager.issue_tester_key(
+                tester=args.tester,
+                days_valid=_resolve_issue_duration(args)
+            )
+        except ValueError as exc:
+            RESULTS_CONSOLE.print(
+                Panel(
+                    str(exc),
+                    title="Tester License",
+                    border_style="red"
+                )
+            )
+            return 1
+
+        try:
+            output_path = _write_issued_license_metadata(
+                getattr(args, "output", None),
+                "Tester",
+                payload,
+                raw_key,
+            )
+        except OSError as exc:
+            RESULTS_CONSOLE.print(Panel(str(exc), title="Tester License", border_style="red"))
+            return 1
+
+        if args.plain:
+            sys.stdout.write(raw_key)
+            sys.stdout.write("\n")
+            return 0
+
+        _render_issued_license(
+            "Tester License",
+            "For private evaluation only",
+            "Tester",
+            "Tester",
+            payload,
+            raw_key,
+            output_path=output_path,
+        )
         return 0
 
     if args.license_command == "activate":
@@ -2651,13 +2788,7 @@ def _handle_license_command(args):
 
         status = manager.activate(raw_key)
         if not status.valid:
-            RESULTS_CONSOLE.print(
-                Panel(
-                    "The provided license key is invalid or expired.",
-                    title="License Activation",
-                    border_style="red"
-                )
-            )
+            _render_license_status(status, title="License Activation Failed")
             return 1
 
         _render_license_status(status, title="License Activated")
@@ -2982,6 +3113,7 @@ def main():
             "  sentinelhunter                    # interactive launcher\n"
             "  sentinelhunter license status\n"
             "  sentinelhunter license issue-dev --customer \"Local Test\"\n"
+            "  sentinelhunter license issue-tester --tester \"Private Tester\"\n"
             "  sentinelhunter license activate <key>\n"
             "  sentinelhunter scan -u https://target.com -m balanced --print-findings\n"
             "  sentinelhunter scan -u https://target.com --no-crawl --features core,misconfig\n"
@@ -3053,14 +3185,56 @@ def main():
     )
     issue_dev_parser.add_argument(
         "--days-valid",
-        type=int,
         default=30,
-        help="Number of days before the development test license expires (default: 30)"
+        help="Number of days before the development test license expires; accepts values such as 30 or 30d (default: 30)"
+    )
+    issue_dev_parser.add_argument(
+        "--duration",
+        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
     )
     issue_dev_parser.add_argument(
         "--plain",
         action="store_true",
         help="Print only the generated development test key"
+    )
+    issue_dev_parser.add_argument(
+        "--output",
+        help="Optional JSON path for generated key metadata"
+    )
+
+    issue_tester_parser = license_subparsers.add_parser(
+        "issue-tester",
+        help="Issue a private tester key",
+        description=(
+            "Issue a private tester license key for controlled evaluation.\n"
+            "Tester keys activate normal scan access but remain distinct from paid/pro licenses."
+        ),
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    issue_tester_parser.add_argument(
+        "--tester",
+        "--customer",
+        dest="tester",
+        default="Private Tester",
+        help="Tester or customer label for the tester license"
+    )
+    issue_tester_parser.add_argument(
+        "--days-valid",
+        default=14,
+        help="Number of days before the tester license expires; accepts values such as 14 or 14d (default: 14)"
+    )
+    issue_tester_parser.add_argument(
+        "--duration",
+        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
+    )
+    issue_tester_parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Print only the generated tester key"
+    )
+    issue_tester_parser.add_argument(
+        "--output",
+        help="Optional JSON path for generated key metadata"
     )
 
     bundle_parser = subparsers.add_parser(

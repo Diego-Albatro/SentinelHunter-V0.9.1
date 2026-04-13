@@ -1,5 +1,9 @@
 ﻿# SentinelHunter Revenue & Production Roadmap
 
+## Roadmap status
+
+The core engineering roadmap is complete through Phase 11. Ongoing work now splits into post-engineering execution tracks, including service delivery, first-money operations, and the separate [Key & Access Roadmap](docs/key_access_roadmap.md) for tester keys, licensing UX, and future paid access.
+
 ## 1. Current proven capabilities
 
 - Authenticated scan pipeline works end-to-end
@@ -207,3 +211,9 @@ SentinelHunter reaches the first-money milestone when:
 ## 10. Next immediate task
 
 The next task is to use the Phase 9 service-operations workflow with one real or pilot prospect: collect an authorized engagement manifest, run a safe preset-driven endpoint scan, generate a reviewed handoff package, inspect/export the bundle, deliver the primary artifact, and capture feedback for the first-money milestone.
+
+## 11. Separate access roadmap
+
+The [Key & Access Roadmap](docs/key_access_roadmap.md) tracks licensing, private tester access, key issuance, access-tier policy, and future paid distribution readiness.
+
+This roadmap is intentionally separate from the completed engineering phases. It acknowledges the existing offline license manager, active CLI license commands, scan-path license gating, module-runner free/pro behavior, and private paid-release docs, then defines how those pieces should evolve into a tester-friendly and commercially usable access model.
