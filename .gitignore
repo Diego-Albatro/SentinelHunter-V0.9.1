@@ -1,60 +1,108 @@
-# Python cache
+# =========================
+# Python Core
+# =========================
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*.so
 
-# Build and packaging
-build/
-dist/
-*.egg-info/
-.eggs/
-pip-wheel-metadata/
-site/
-
-# Virtual environments
-.venv/
+# =========================
+# Virtual Environments
+# =========================
 venv/
-.env
-.env.*
-.pypirc
+env/
+.env/
+.venv/
 
-# Test and coverage output
-.coverage
-.coverage.*
-htmlcov/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.tox/
-.nox/
+# =========================
+# OS Files
+# =========================
+.DS_Store
+Thumbs.db
+desktop.ini
 
-# Logs and runtime output
-*.log
+# =========================
+# Logs
+# =========================
 logs/
+*.log
+
+# =========================
+# Reports & Scan Outputs
+# =========================
 reports/
-results/
-bundles/
-cache/
-diff_report.html
+*.html
+*.json
 
-# Databases
-*.db
-*.sqlite
+# (Optional) Keep sample reports only:
+# !reports/sample_*.json
+# !reports/sample_*.html
 
-# Certificates and keys
-certs/
-*.key
-*.crt
-*.pem
+# =========================
+# Delivery Bundles / Workspaces
+# =========================
+delivery_bundles/
+imported_workspaces/
+workspace_export/
+*.zip
 
-# Local SentinelHunter state
+# =========================
+# Registry / Runtime State
+# =========================
 .sentinelhunter/
+*.registry.json
 
-# Editor settings
+# =========================
+# Sensitive Files (CRITICAL)
+# =========================
+user_a.json
+user_b.json
+cookies.json
+*.cookies.json
+
+# Tokens / Keys
+*.key
+*.pem
+*.crt
+*.pfx
+
+# =========================
+# Local Config Overrides
+# =========================
+*.local.json
+*.env.local
+
+# =========================
+# Test / Temp Files
+# =========================
+tmp/
+temp/
+*.tmp
+
+# =========================
+# IDE / Editor
+# =========================
 .vscode/
 .idea/
 
-# OS files
-.DS_Store
-Thumbs.db
+# =========================
+# Build / Cache
+# =========================
+.cache/
+dist/
+build/
+
+# =========================
+# Coverage / Testing
+# =========================
+.coverage
+htmlcov/
+.pytest_cache/
+
+# =========================
+# Misc
+# =========================
+*.bak
+*.swp
+*.swo

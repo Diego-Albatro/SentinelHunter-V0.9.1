@@ -31,6 +31,181 @@ AUTH_DIFF_REPLAY_LIMITS = {
     "deep": 20,
 }
 
+AUTH_VALIDATION_FINDING_TYPES = {
+    "auth_diff",
+    "broken_access_control",
+    "confirmed_bola_candidate",
+    "idor",
+    "idor_possible",
+    "possible_idor",
+}
+
+AUTH_NOISE_MARKERS = {
+    "cache_artifact",
+    "cache_hit",
+    "csrf_token_churn",
+    "dynamic_content",
+    "generic_diff",
+    "random_dynamic_content",
+    "reflected_marker_only",
+    "session_noise",
+    "timing_only",
+    "unstable_response",
+}
+
+
+def _read_finding_field(finding, name, default=None):
+    if isinstance(finding, dict):
+        return finding.get(name, default)
+
+    return getattr(finding, name, default)
+
+
+def _write_finding_field(finding, name, value):
+    if isinstance(finding, dict):
+        finding[name] = value
+        return
+
+    try:
+        setattr(finding, name, value)
+    except Exception:
+        pass
+
+
+def _finding_evidence_dict(finding):
+    evidence = _read_finding_field(finding, "evidence") or {}
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def _to_float(value, default=0.0):
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+
+def _auth_length_delta(evidence):
+    return _to_float(
+        evidence.get("length_delta")
+        or evidence.get("length_difference")
+        or evidence.get("len_diff")
+        or evidence.get("length_diff")
+        or 0,
+        default=0.0
+    )
+
+
+def _auth_validation_decision(finding):
+    vuln_type = str(
+        _read_finding_field(finding, "vuln_type")
+        or _read_finding_field(finding, "type")
+        or ""
+    ).lower()
+
+    if vuln_type not in AUTH_VALIDATION_FINDING_TYPES:
+        return True, "not_applicable", "non_auth_finding"
+
+    evidence = _finding_evidence_dict(finding)
+    noise_marker = str(
+        evidence.get("noise_reason")
+        or evidence.get("suppression_reason")
+        or evidence.get("difference_type")
+        or evidence.get("validation_failure")
+        or ""
+    ).strip().lower()
+
+    if noise_marker in AUTH_NOISE_MARKERS:
+        return False, "suppressed_noise", noise_marker
+
+    status_user_a = _to_int(
+        evidence.get("status_user_a")
+        or evidence.get("user_a_status")
+    )
+    status_user_b = _to_int(
+        evidence.get("status_user_b")
+        or evidence.get("user_b_status")
+    )
+    similarity_raw = evidence.get("similarity")
+    similarity = None if similarity_raw is None else _to_float(similarity_raw, default=1.0)
+    length_delta = _auth_length_delta(evidence)
+    auth_context_validation = str(evidence.get("auth_context_validation") or "").strip()
+
+    statuses_present = status_user_a is not None and status_user_b is not None
+    statuses_differ = statuses_present and status_user_a != status_user_b
+    both_success = statuses_present and 200 <= status_user_a < 300 and 200 <= status_user_b < 300
+    one_success = statuses_present and (
+        (200 <= status_user_a < 300) != (200 <= status_user_b < 300)
+    )
+    material_body_delta = (
+        length_delta >= 1000
+        and (similarity is None or similarity <= 0.95)
+    )
+    meaningful_context = (
+        auth_context_validation == "multi_context_auth_observed"
+        or statuses_present
+        or evidence.get("user_a_length") is not None
+        or evidence.get("user_b_length") is not None
+    )
+
+    if vuln_type == "confirmed_bola_candidate" and material_body_delta and meaningful_context:
+        return True, "validated", "confirmed_bola_material_cross_context_delta"
+
+    if both_success and material_body_delta and meaningful_context:
+        return True, "validated", "cross_user_protected_content_delta"
+
+    if one_success and (material_body_delta or length_delta >= 500) and meaningful_context:
+        return True, "validated", "cross_context_authorization_boundary_difference"
+
+    if statuses_differ and material_body_delta and meaningful_context:
+        return True, "validated", "material_status_and_body_difference"
+
+    if length_delta >= 1000 and meaningful_context:
+        return True, "validated", "material_cross_context_length_delta"
+
+    if similarity is not None and similarity >= 0.98 and length_delta < 1000:
+        return False, "suppressed_noise", "cosmetic_or_near_identical_response"
+
+    return False, "suppressed_noise", "insufficient_cross_context_evidence"
+
+
+def _annotate_auth_validation(finding, status, reason):
+    evidence = _finding_evidence_dict(finding)
+    if not isinstance(finding, dict) and not evidence:
+        return
+
+    evidence = dict(evidence or {})
+    evidence["validation_status"] = status
+    evidence["validation_reason"] = reason
+    evidence["reportability"] = (
+        "client_reportable" if status == "validated" else "suppressed"
+    )
+    _write_finding_field(finding, "evidence", evidence)
+
+
+def _filter_reportable_findings(findings):
+    reportable = []
+    suppressed = 0
+
+    for finding in list(findings or []):
+        keep, status, reason = _auth_validation_decision(finding)
+
+        if status != "not_applicable":
+            _annotate_auth_validation(finding, status, reason)
+
+        if keep:
+            reportable.append(finding)
+        else:
+            suppressed += 1
+
+    return reportable, suppressed
+
 
 def _promote_strong_auth_findings(findings):
     promoted = 0
@@ -138,19 +313,24 @@ class ScanController:
         auth_headers=None,
         auth_cookies=None,
         scan_context_label=None,
-        auth_context_profiles=None
+        auth_context_profiles=None,
+        controlled_execution=False
     ):
         self.target = target
         self.profile = profile
-        self.mode = mode.lower()
-        self.no_crawl = no_crawl
+        self.controlled_execution = bool(controlled_execution)
+        self.mode = "quick" if self.controlled_execution else mode.lower()
+        self.no_crawl = True if self.controlled_execution else no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
-        self.max_urls_override = (
-            int(max_urls_override)
-            if max_urls_override is not None and int(max_urls_override) > 0
-            else None
-        )
+        if self.controlled_execution:
+            self.max_urls_override = 1
+        else:
+            self.max_urls_override = (
+                int(max_urls_override)
+                if max_urls_override is not None and int(max_urls_override) > 0
+                else None
+            )
         self.auth_headers = dict(auth_headers or {})
         self.auth_cookies = dict(auth_cookies or {})
         self.auth_context_profiles = dict(auth_context_profiles or {})
@@ -479,6 +659,12 @@ class ScanController:
             except Exception:
                 continue
 
+        findings, suppressed_auth_findings = _filter_reportable_findings(findings)
+        if suppressed_auth_findings:
+            log_info(
+                f"[AUTH_DIFF] Suppressed noisy auth findings: {suppressed_auth_findings}"
+            )
+
         if findings and len(findings) >= 3:
             return findings
 
@@ -690,6 +876,12 @@ class ScanController:
         if fallback_findings:
             log_info(f"[DEBUG] Fallback auth findings generated: {len(fallback_findings)}")
 
+        fallback_findings, suppressed_fallback_findings = _filter_reportable_findings(fallback_findings)
+        if suppressed_fallback_findings:
+            log_info(
+                f"[AUTH_DIFF] Suppressed noisy fallback auth findings: {suppressed_fallback_findings}"
+            )
+
         return fallback_findings
 
     # ---------------------------------------------------------
@@ -744,6 +936,12 @@ class ScanController:
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
         log_info(f"[ScanController] Scan context: {self.scan_context_label}")
+        if self.controlled_execution:
+            log_info(
+                "[SAFE_MODE] Controlled real-target execution active | "
+                "mode=quick | crawl=disabled | url_limit=1 | "
+                "pacing=conservative | validation_filtering=active"
+            )
         log_info(
             f"[AUTH_DIFF] Replay limit for mode '{self.mode}': "
             f"{AUTH_DIFF_REPLAY_LIMITS.get(self.mode, AUTH_DIFF_REPLAY_LIMITS['balanced'])}"
@@ -763,7 +961,7 @@ class ScanController:
         temp_engine = RequestEngine(
             timeout=10,
             retries=0,
-            requests_per_second=2,
+            requests_per_second=1 if self.controlled_execution else 2,
             proxies=None,
             verify_ssl=False
         )
@@ -802,6 +1000,11 @@ class ScanController:
         else:
             rps = 2
             retries = 0
+
+        if self.controlled_execution:
+            rps = 1
+            retries = 0
+            log_info("[SAFE_MODE] Conservative request pacing enforced: 1 rps | retries=0")
 
         log_info(f"[ScanController] Request scaling -> {rps} rps | retries={retries}")
 
@@ -1077,17 +1280,23 @@ class ScanController:
                 request_engine=request_engine
             )
             auth_diff_findings, promoted_auth_count = _promote_strong_auth_findings(auth_diff_findings)
+            auth_diff_findings, suppressed_auth_count = _filter_reportable_findings(auth_diff_findings)
             all_findings.extend(auth_diff_findings)
             auth_diff_replay_duration = round(time.time() - auth_diff_replay_started, 2)
             log_info(
                 f"[AUTH_DIFF] Final replay completed in {auth_diff_replay_duration}s | "
                 f"findings={len(auth_diff_findings)} | promotions={promoted_auth_count} | "
-                f"compared_endpoints={self.auth_diff_compared_endpoints}"
+                f"suppressed={suppressed_auth_count} | compared_endpoints={self.auth_diff_compared_endpoints}"
             )
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")
 
         log_info("[AUTH_DIFF_TIMING] Final result assembly")
+        all_findings, suppressed_final_count = _filter_reportable_findings(all_findings)
+        if suppressed_final_count:
+            log_info(
+                f"[VALIDATION] Suppressed non-reportable auth/noise findings: {suppressed_final_count}"
+            )
         self.results = self._finalize(all_findings)
 
         try:
@@ -1318,6 +1527,8 @@ class ScanController:
                     similarity = f.get("similarity")
                     length_delta = f.get("length_delta")
                     auth_context_validation = f.get("auth_context_validation")
+                    validation_status = f.get("validation_status")
+                    validation_reason = f.get("validation_reason")
                     evidence_summary = dict(f.get("evidence_summary") or {})
 
                     if isinstance(evidence, dict):
@@ -1333,15 +1544,26 @@ class ScanController:
                                 length_delta = evidence.get("delta")
                         if not auth_context_validation:
                             auth_context_validation = evidence.get("auth_context_validation")
+                        if not validation_status:
+                            validation_status = evidence.get("validation_status")
+                        if not validation_reason:
+                            validation_reason = evidence.get("validation_reason")
 
                     if not auth_context_validation and self.multi_context_enabled:
                         auth_context_validation = "multi_context_auth_observed"
+
+                    if not validation_status:
+                        _, validation_status, validation_reason = _auth_validation_decision(f)
+                        if validation_status == "not_applicable":
+                            validation_status = "validated"
 
                     formatted_finding["status_user_a"] = status_user_a
                     formatted_finding["status_user_b"] = status_user_b
                     formatted_finding["similarity"] = similarity
                     formatted_finding["length_delta"] = length_delta
                     formatted_finding["auth_context_validation"] = auth_context_validation
+                    formatted_finding["validation_status"] = validation_status
+                    formatted_finding["validation_reason"] = validation_reason
 
                     if status_user_a is not None:
                         evidence_summary["status_user_a"] = status_user_a
@@ -1353,6 +1575,17 @@ class ScanController:
                         evidence_summary["length_delta"] = length_delta
                     if auth_context_validation:
                         evidence_summary["auth_context_validation"] = auth_context_validation
+                    if validation_status:
+                        evidence_summary["validation_status"] = validation_status
+                    if validation_reason:
+                        evidence_summary["validation_reason"] = validation_reason
+
+                    if isinstance(evidence, dict):
+                        evidence["validation_status"] = validation_status
+                        if validation_reason:
+                            evidence["validation_reason"] = validation_reason
+                        evidence.setdefault("reportability", "client_reportable")
+                        formatted_finding["evidence"] = evidence
 
                     formatted_finding["evidence_summary"] = evidence_summary
                 formatted.append(formatted_finding)
@@ -1421,6 +1654,8 @@ class ScanController:
                     similarity = getattr(f, "similarity", None)
                     length_delta = getattr(f, "length_delta", None)
                     auth_context_validation = getattr(f, "auth_context_validation", None)
+                    validation_status = getattr(f, "validation_status", None)
+                    validation_reason = getattr(f, "validation_reason", None)
                     evidence_summary = dict(getattr(f, "evidence_summary", None) or {})
 
                     if isinstance(evidence, dict):
@@ -1436,15 +1671,26 @@ class ScanController:
                                 length_delta = evidence.get("delta")
                         if not auth_context_validation:
                             auth_context_validation = evidence.get("auth_context_validation")
+                        if not validation_status:
+                            validation_status = evidence.get("validation_status")
+                        if not validation_reason:
+                            validation_reason = evidence.get("validation_reason")
 
                     if not auth_context_validation and self.multi_context_enabled:
                         auth_context_validation = "multi_context_auth_observed"
+
+                    if not validation_status:
+                        _, validation_status, validation_reason = _auth_validation_decision(f)
+                        if validation_status == "not_applicable":
+                            validation_status = "validated"
 
                     formatted_finding["status_user_a"] = status_user_a
                     formatted_finding["status_user_b"] = status_user_b
                     formatted_finding["similarity"] = similarity
                     formatted_finding["length_delta"] = length_delta
                     formatted_finding["auth_context_validation"] = auth_context_validation
+                    formatted_finding["validation_status"] = validation_status
+                    formatted_finding["validation_reason"] = validation_reason
 
                     if status_user_a is not None:
                         evidence_summary["status_user_a"] = status_user_a
@@ -1456,6 +1702,17 @@ class ScanController:
                         evidence_summary["length_delta"] = length_delta
                     if auth_context_validation:
                         evidence_summary["auth_context_validation"] = auth_context_validation
+                    if validation_status:
+                        evidence_summary["validation_status"] = validation_status
+                    if validation_reason:
+                        evidence_summary["validation_reason"] = validation_reason
+
+                    if isinstance(evidence, dict):
+                        evidence["validation_status"] = validation_status
+                        if validation_reason:
+                            evidence["validation_reason"] = validation_reason
+                        evidence.setdefault("reportability", "client_reportable")
+                        formatted_finding["evidence"] = evidence
 
                     formatted_finding["evidence_summary"] = evidence_summary
                 formatted.append(formatted_finding)

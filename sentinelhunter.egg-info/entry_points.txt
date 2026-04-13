@@ -1,0 +1,2 @@
+[console_scripts]
+sentinelhunter = sentinelhunter.cli:main

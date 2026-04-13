@@ -4,6 +4,7 @@ import os
 import json
 import html
 from datetime import datetime
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 SEVERITY_ORDER = {
@@ -658,6 +659,483 @@ def normalize_findings(findings):
     return out
 
 
+def _is_suppressed_report_finding(finding):
+    if not isinstance(finding, dict):
+        return False
+
+    evidence = finding.get("evidence") or {}
+    evidence = evidence if isinstance(evidence, dict) else {}
+    status = str(
+        finding.get("validation_status")
+        or evidence.get("validation_status")
+        or ""
+    ).lower()
+    reportability = str(
+        finding.get("reportability")
+        or evidence.get("reportability")
+        or ""
+    ).lower()
+
+    return status == "suppressed" or reportability == "suppressed"
+
+
+AUTH_DELIVERY_TYPES = {
+    "auth_diff",
+    "idor",
+    "broken_access_control",
+    "confirmed_bola_candidate",
+    "possible_idor",
+    "auth_bypass",
+    "privilege_escalation",
+}
+
+SENSITIVE_KEY_MARKERS = (
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "session",
+    "api_key",
+    "apikey",
+    "password",
+    "credential",
+)
+
+
+def _finding_type(finding):
+    return str(finding.get("vuln_type") or finding.get("type") or "").lower()
+
+
+def _is_auth_delivery_finding(finding):
+    finding_type = _finding_type(finding)
+    title = str(finding.get("title") or "").lower()
+    summary = str(finding.get("summary") or finding.get("description") or "").lower()
+    combined = f"{finding_type} {title} {summary}"
+    return (
+        finding_type in AUTH_DELIVERY_TYPES
+        or "broken object level authorization" in combined
+        or "bola" in combined
+        or "idor" in combined
+        or "cross-user" in combined
+    )
+
+
+def _safe_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _first_present(*values):
+    for value in values:
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _has_sensitive_key(key):
+    key_text = str(key or "").lower()
+    return any(marker in key_text for marker in SENSITIVE_KEY_MARKERS)
+
+
+def _redact_url_secrets(value):
+    text = str(value or "")
+    if "?" not in text:
+        return text
+
+    try:
+        split = urlsplit(text)
+        pairs = []
+        changed = False
+        for key, item_value in parse_qsl(split.query, keep_blank_values=True):
+            if _has_sensitive_key(key):
+                pairs.append((key, "<REDACTED>"))
+                changed = True
+            else:
+                pairs.append((key, item_value))
+        if changed:
+            return urlunsplit((split.scheme, split.netloc, split.path, urlencode(pairs), split.fragment))
+    except Exception:
+        pass
+
+    return text
+
+
+def _redact_sensitive_string(value, key_name=""):
+    text = str(value or "")
+    if "<USER_A_TOKEN>" in text or "<USER_B_TOKEN>" in text:
+        return text
+    if _has_sensitive_key(key_name):
+        return "<REDACTED>"
+
+    redacted_lines = []
+    for line in text.splitlines():
+        lower_line = line.lower()
+        stripped = line.strip()
+        if "authorization:" in lower_line and "bearer" in lower_line:
+            redacted_lines.append("Authorization: Bearer <REDACTED>")
+        elif stripped.lower().startswith("cookie:"):
+            redacted_lines.append("Cookie: <REDACTED>")
+        elif any(marker in lower_line for marker in ("access_token=", "refresh_token=", "id_token=", "session=", "jwt=", "api_key=", "apikey=")):
+            redacted_lines.append("<REDACTED>")
+        elif len(stripped) > 80 and any(marker in lower_line for marker in ("eyj", "bearer ", " token", "secret")):
+            redacted_lines.append("<REDACTED>")
+        else:
+            redacted_lines.append(_redact_url_secrets(line))
+
+    return "\n".join(redacted_lines)
+
+
+def _redact_sensitive(value, key_name=""):
+    if isinstance(value, dict):
+        return {
+            str(key): _redact_sensitive(item_value, key)
+            for key, item_value in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive(item_value, key_name) for item_value in value]
+    if isinstance(value, tuple):
+        return [_redact_sensitive(item_value, key_name) for item_value in value]
+    if isinstance(value, str):
+        return _redact_sensitive_string(value, key_name)
+    return value
+
+
+def _response_delta_fields(finding):
+    evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = _safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _safe_dict(finding.get("evidence_structured"))
+
+    return {
+        "status_user_a": _first_present(
+            finding.get("status_user_a"),
+            evidence.get("status_user_a"),
+            evidence_summary.get("status_user_a"),
+            evidence_structured.get("status_user_a"),
+        ),
+        "status_user_b": _first_present(
+            finding.get("status_user_b"),
+            evidence.get("status_user_b"),
+            evidence_summary.get("status_user_b"),
+            evidence_structured.get("status_user_b"),
+        ),
+        "user_a_length": _first_present(
+            finding.get("user_a_length"),
+            evidence.get("user_a_length"),
+            evidence_summary.get("user_a_length"),
+            evidence_structured.get("user_a_length"),
+        ),
+        "user_b_length": _first_present(
+            finding.get("user_b_length"),
+            evidence.get("user_b_length"),
+            evidence_summary.get("user_b_length"),
+            evidence_structured.get("user_b_length"),
+        ),
+        "length_delta": _first_present(
+            finding.get("length_delta"),
+            evidence.get("length_delta"),
+            evidence.get("length_difference"),
+            evidence.get("len_diff"),
+            evidence.get("length_diff"),
+            evidence_summary.get("length_delta"),
+            evidence_summary.get("length_difference"),
+            evidence_structured.get("length_delta"),
+            evidence_structured.get("length_difference"),
+        ),
+        "similarity": _first_present(
+            finding.get("similarity"),
+            evidence.get("similarity"),
+            evidence_summary.get("similarity"),
+            evidence_structured.get("similarity"),
+        ),
+    }
+
+
+def _apply_delivery_evidence_context(finding):
+    if not isinstance(finding, dict):
+        return finding
+
+    evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = dict(_safe_dict(finding.get("evidence_summary")))
+    evidence_structured = dict(_safe_dict(finding.get("evidence_structured")))
+    endpoint = str(
+        finding.get("affected_url")
+        or finding.get("endpoint")
+        or finding.get("url")
+        or ""
+    )
+    parameter = finding.get("parameter") or finding.get("location")
+    validation_status = _first_present(
+        finding.get("validation_status"),
+        evidence.get("validation_status"),
+        evidence_summary.get("validation_status"),
+        evidence_structured.get("validation_status"),
+    )
+    validation_reason = _first_present(
+        finding.get("validation_reason"),
+        evidence.get("validation_reason"),
+        evidence_summary.get("validation_reason"),
+        evidence_structured.get("validation_reason"),
+    )
+    reportability = _first_present(
+        finding.get("reportability"),
+        evidence.get("reportability"),
+        evidence_summary.get("reportability"),
+        evidence_structured.get("reportability"),
+    )
+    auth_context_validation = _first_present(
+        finding.get("auth_context_validation"),
+        evidence.get("auth_context_validation"),
+        evidence_summary.get("auth_context_validation"),
+        evidence_structured.get("auth_context_validation"),
+    )
+    response_delta = _response_delta_fields(finding)
+    request_context = "multi-user authenticated comparison" if _is_auth_delivery_finding(finding) else "validated scanner observation"
+    auth_context_relationship = None
+    if _is_auth_delivery_finding(finding):
+        auth_context_relationship = "Authenticated User A vs Authenticated User B"
+
+    evidence_summary.update({
+        "affected_endpoint": endpoint or evidence_summary.get("affected_endpoint"),
+        "parameter": parameter or evidence_summary.get("parameter"),
+        "request_context": request_context,
+        "auth_context_relationship": auth_context_relationship or evidence_summary.get("auth_context_relationship"),
+        "auth_context_validation": auth_context_validation,
+        "validation_status": validation_status,
+        "validation_reason": validation_reason,
+        "reportability": reportability,
+        "status_user_a": response_delta.get("status_user_a"),
+        "status_user_b": response_delta.get("status_user_b"),
+        "user_a_length": response_delta.get("user_a_length"),
+        "user_b_length": response_delta.get("user_b_length"),
+        "length_delta": response_delta.get("length_delta"),
+        "similarity": response_delta.get("similarity"),
+    })
+    evidence_summary = {
+        key: value
+        for key, value in evidence_summary.items()
+        if value not in (None, "")
+    }
+
+    evidence_structured.update({
+        "endpoint": endpoint or evidence_structured.get("endpoint"),
+        "parameter": parameter or evidence_structured.get("parameter"),
+        "request_context": request_context,
+        "auth_context_relationship": auth_context_relationship or evidence_structured.get("auth_context_relationship"),
+        "auth_context_validation": auth_context_validation,
+        "validation_status": validation_status,
+        "validation_reason": validation_reason,
+        "reportability": reportability,
+        "status_user_a": response_delta.get("status_user_a"),
+        "status_user_b": response_delta.get("status_user_b"),
+        "user_a_length": response_delta.get("user_a_length"),
+        "user_b_length": response_delta.get("user_b_length"),
+        "length_delta": response_delta.get("length_delta"),
+        "similarity": response_delta.get("similarity"),
+    })
+    evidence_structured = {
+        key: value
+        for key, value in evidence_structured.items()
+        if value not in (None, "")
+    }
+
+    finding["evidence_summary"] = _redact_sensitive(evidence_summary, "evidence_summary")
+    if evidence_structured:
+        finding["evidence_structured"] = _redact_sensitive(evidence_structured, "evidence_structured")
+    if finding.get("evidence") is not None:
+        finding["evidence"] = _redact_sensitive(finding.get("evidence"), "evidence")
+    finding["request_example"] = _redact_sensitive(finding.get("request_example"), "request_example")
+    finding["response_example"] = _redact_sensitive(finding.get("response_example"), "response_example")
+    finding["reproduction_steps"] = _redact_sensitive(finding.get("reproduction_steps"), "reproduction_steps")
+    finding["payload"] = _redact_sensitive(finding.get("payload"), "payload")
+    finding["url"] = _redact_url_secrets(finding.get("url") or "")
+    finding["affected_url"] = _redact_url_secrets(finding.get("affected_url") or "")
+    if finding.get("endpoint"):
+        finding["endpoint"] = _redact_url_secrets(finding.get("endpoint") or "")
+    finding["evidence_text"] = _format_display_value(finding.get("evidence"))
+    return finding
+
+
+def _remediation_text_for_finding(finding):
+    finding_type = _finding_type(finding)
+    combined = " ".join([
+        finding_type,
+        str(finding.get("title") or ""),
+        str(finding.get("summary") or ""),
+        str(finding.get("description") or ""),
+    ]).lower()
+
+    if _is_auth_delivery_finding(finding):
+        return (
+            "Enforce deny-by-default, server-side authorization for every object access. "
+            "Validate that the requested resource belongs to the authenticated user, bind authorization decisions to "
+            "server-side identity/session state rather than client-supplied identifiers, and return HTTP 403 for "
+            "cross-user access attempts. Add regression tests that replay User A and User B requests against the same "
+            "object reference."
+        )
+    if "privilege" in combined or "role" in combined:
+        return (
+            "Enforce role and permission checks server-side for each privileged action, deny unauthorized roles by "
+            "default, and add tests that verify lower-privileged users cannot reach administrative or elevated paths."
+        )
+    if "improper_authentication" in combined or "authentication" in combined or "auth_bypass" in combined:
+        return (
+            "Require authenticated sessions for protected routes, validate session binding on every request, expire "
+            "invalid or replayed credentials, and ensure unauthenticated requests receive HTTP 401 or HTTP 403."
+        )
+    if "sensitive" in combined or "secret" in combined or "information disclosure" in combined:
+        return (
+            "Minimize data returned by the endpoint, remove secrets and unnecessary personal data from responses, "
+            "move sensitive values server-side, and rotate any exposed credentials or tokens."
+        )
+    return None
+
+
+def _looks_generic_remediation(value):
+    text = str(value or "").strip().lower()
+    return not text or text in ("n/a", "none", "fix this", "remediate", "review manually") or len(text) < 30
+
+
+def _apply_delivery_remediation(finding):
+    remediation = _remediation_text_for_finding(finding)
+    if not remediation:
+        return finding
+
+    if _is_auth_delivery_finding(finding) or _looks_generic_remediation(finding.get("recommendation")):
+        finding["recommendation"] = remediation
+    if _is_auth_delivery_finding(finding) or _looks_generic_remediation(finding.get("remediation")):
+        finding["remediation"] = remediation
+    return finding
+
+
+def _tested_value_for_finding(finding):
+    evidence = _safe_dict(finding.get("evidence"))
+    value = _first_present(
+        evidence.get("tested_value"),
+        evidence.get("value"),
+        finding.get("payload"),
+    )
+    if value not in (None, ""):
+        return str(value)
+
+    endpoint = str(finding.get("affected_url") or finding.get("url") or "")
+    parameter = str(finding.get("parameter") or finding.get("location") or "")
+    if not endpoint or not parameter:
+        return ""
+
+    try:
+        for key, item_value in parse_qsl(urlsplit(endpoint).query, keep_blank_values=True):
+            if key.lower() == parameter.lower():
+                return str(item_value)
+    except Exception:
+        return ""
+    return ""
+
+
+def _canonical_endpoint_for_delivery_key(finding):
+    endpoint = str(finding.get("affected_url") or finding.get("url") or finding.get("endpoint") or "").strip()
+    if not endpoint:
+        return ""
+
+    try:
+        split = urlsplit(endpoint)
+        tested_value = _tested_value_for_finding(finding)
+        query = ""
+        if not tested_value:
+            query = urlencode(sorted(parse_qsl(split.query, keep_blank_values=True)))
+        return urlunsplit((
+            split.scheme.lower(),
+            split.netloc.lower(),
+            split.path.rstrip("/").lower(),
+            query,
+            "",
+        ))
+    except Exception:
+        return endpoint.rstrip("/").lower()
+
+
+def _delivery_dedup_key(finding):
+    finding_type = _finding_type(finding)
+    if _is_auth_delivery_finding(finding):
+        family = "auth_access_control"
+    else:
+        family = finding_type
+    return (
+        family,
+        _canonical_endpoint_for_delivery_key(finding),
+        str(finding.get("parameter") or finding.get("location") or "").lower(),
+        _tested_value_for_finding(finding).lower(),
+        str(_safe_dict(finding.get("evidence")).get("validation_reason") or "").lower(),
+    )
+
+
+def _finding_quality_sort_key(finding):
+    confidence = finding.get("confidence") or 0
+    risk_score = finding.get("risk_score") or 0
+    try:
+        confidence = float(confidence)
+    except Exception:
+        confidence = 0
+    try:
+        risk_score = float(risk_score)
+    except Exception:
+        risk_score = 0
+
+    return (
+        _severity_sort_key(finding.get("severity"))[0],
+        -risk_score,
+        -confidence,
+    )
+
+
+def _merge_duplicate_delivery_finding(existing, candidate):
+    winner, duplicate = existing, candidate
+    if _finding_quality_sort_key(candidate) < _finding_quality_sort_key(existing):
+        winner, duplicate = candidate, existing
+
+    evidence_summary = dict(_safe_dict(winner.get("evidence_summary")))
+    duplicate_summary = _safe_dict(duplicate.get("evidence_summary"))
+    consolidated_count = int(evidence_summary.get("consolidated_instances") or 1)
+    consolidated_count += int(duplicate_summary.get("consolidated_instances") or 1)
+    evidence_summary["consolidated_instances"] = consolidated_count
+
+    urls = {
+        str(value)
+        for value in (
+            evidence_summary.get("affected_endpoint"),
+            duplicate_summary.get("affected_endpoint"),
+            winner.get("affected_url"),
+            duplicate.get("affected_url"),
+            winner.get("url"),
+            duplicate.get("url"),
+        )
+        if value
+    }
+    if len(urls) > 1:
+        evidence_summary["consolidated_affected_endpoints"] = sorted(urls)
+
+    winner["evidence_summary"] = evidence_summary
+    return winner
+
+
+def _consolidate_delivery_findings(findings_dicts):
+    by_key = {}
+    for finding in findings_dicts:
+        key = _delivery_dedup_key(finding)
+        if key in by_key:
+            by_key[key] = _merge_duplicate_delivery_finding(by_key[key], finding)
+        else:
+            by_key[key] = finding
+    return list(by_key.values())
+
+
+def _prepare_delivery_findings(findings_dicts):
+    prepared = []
+    for finding in findings_dicts:
+        _apply_delivery_evidence_context(finding)
+        _apply_delivery_remediation(finding)
+        prepared.append(finding)
+    return _consolidate_delivery_findings(prepared)
+
+
 def build_summary(findings_dicts):
     """
     Summary counts by severity + type.
@@ -665,17 +1143,34 @@ def build_summary(findings_dicts):
     by_sev = {}
     by_type = {}
 
+    validated_findings = 0
+    validated_auth_findings = 0
+
     for f in findings_dicts:
         sev = (f.get("severity") or "unknown").lower()
         typ = (f.get("vuln_type") or "unknown").lower()
+        evidence = _safe_dict(f.get("evidence"))
+        validation_status = str(
+            f.get("validation_status")
+            or evidence.get("validation_status")
+            or _safe_dict(f.get("evidence_summary")).get("validation_status")
+            or ""
+        ).lower()
 
         by_sev[sev] = by_sev.get(sev, 0) + 1
         by_type[typ] = by_type.get(typ, 0) + 1
+        if validation_status == "validated":
+            validated_findings += 1
+            if _is_auth_delivery_finding(f):
+                validated_auth_findings += 1
 
     return {
         "total": len(findings_dicts),
         "by_severity": dict(sorted(by_sev.items(), key=lambda x: (-x[1], x[0]))),
         "by_type": dict(sorted(by_type.items(), key=lambda x: (-x[1], x[0]))),
+        "validated_findings": validated_findings,
+        "validated_auth_findings": validated_auth_findings,
+        "delivery_ready": bool(findings_dicts),
     }
 
 
@@ -713,7 +1208,11 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
 
     os.makedirs(out_dir, exist_ok=True)
 
-    findings_dicts = normalize_findings(findings)
+    findings_dicts = [
+        finding
+        for finding in normalize_findings(findings)
+        if not _is_suppressed_report_finding(finding)
+    ]
     for f in findings_dicts:
 
         vuln_type = str(f.get("vuln_type") or f.get("type") or "").lower()
@@ -738,6 +1237,7 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
 
+    findings_dicts = _prepare_delivery_findings(findings_dicts)
     findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
 
     for index, finding in enumerate(findings_dicts, start=1):
@@ -767,7 +1267,11 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
 
     os.makedirs(out_dir, exist_ok=True)
 
-    findings_dicts = normalize_findings(findings)
+    findings_dicts = [
+        finding
+        for finding in normalize_findings(findings)
+        if not _is_suppressed_report_finding(finding)
+    ]
     for f in findings_dicts:
 
         vuln_type = str(f.get("vuln_type") or f.get("type") or "").lower()
@@ -792,6 +1296,7 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
 
+    findings_dicts = _prepare_delivery_findings(findings_dicts)
     findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
 
     for index, finding in enumerate(findings_dicts, start=1):
@@ -812,6 +1317,12 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
         f"<li><b>{esc(k)}</b>: {esc(v)}</li>"
         for k, v in (summary.get("by_type") or {}).items()
     )
+
+    delivery_lines = "".join([
+        f"<li><b>Validated findings</b>: {esc(summary.get('validated_findings'))}</li>",
+        f"<li><b>Validated auth findings</b>: {esc(summary.get('validated_auth_findings'))}</li>",
+        f"<li><b>Delivery ready</b>: {esc(summary.get('delivery_ready'))}</li>",
+    ])
 
     finding_sections = []
 
@@ -1204,6 +1715,11 @@ font-family: Consolas, "Courier New", monospace;
 <div>
 <h3>By type</h3>
 <ul class="summary-list">{type_lines}</ul>
+</div>
+
+<div>
+<h3>Delivery readiness</h3>
+<ul class="summary-list">{delivery_lines}</ul>
 </div>
 
 </div>

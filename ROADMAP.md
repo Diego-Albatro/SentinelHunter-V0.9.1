@@ -107,15 +107,18 @@ Goal:
 - create the minimum assets needed to win paying customers
 
 Deliverables:
-- landing page copy
-- one-page capability sheet
-- short demo script
-- outreach copy
-- case-study format
-- sample findings screenshots
+- [x] landing page copy
+- [x] one-page capability sheet
+- [x] short demo script
+- [x] outreach copy
+- [x] case-study format
+- [x] sample findings screenshot-ready guidance
+- [x] Phase 5 GTM index
 
 Definition of done:
-- there is a simple but credible way to present SentinelHunter publicly
+- [x] there is a simple but credible way to present SentinelHunter publicly
+- [x] a prospect can understand what SentinelHunter does, why it matters, what they receive, and how to book or start a pilot
+- [x] an operator can run a short demo without improvising the story
 
 ### Phase 6 — Product expansion later
 Goal:
@@ -161,6 +164,13 @@ These are not the immediate priority.
 - [x] stable CLI contract is documented
 - [x] config-driven scan execution works
 - [x] findings/session bundle export works
+- [x] controlled real-target-safe execution is available for narrow endpoint validation
+- [x] validated findings carry client-usable evidence and remediation context
+- [x] delivery bundles include repeatable service handoff artifacts
+- [x] engagement manifests, review states, package integrity, and bundle inspection support disciplined service operations
+- [x] product run registry and run navigation commands support multi-run operations
+- [x] product profiles, registry export/import, local run index, and conservative cleanup support scale-ready operator workflow
+- [x] portable workspace export/import supports cross-environment bundle rehydration and integrity validation
 
 ## 8. Completed implementation notes
 
@@ -175,6 +185,13 @@ These are not the immediate priority.
 - Added Phase 2 service launch package covering offer, scope, workflow, pricing, outreach, delivery, retest, and operator playbook assets.
 - Added Phase 3 operator stability improvements: auth log spam reduction, structured stage/runtime summaries, explicit auth-diff replay limits by mode, deterministic final/report finding ordering, and operator demo notes.
 - Added Phase 4 product packaging: stable CLI contract docs, JSON config-file scan loading, example configs, findings/session bundle exporter, setup guides, demo workflows, troubleshooting, and operator handoff docs.
+- Added Phase 5 go-to-market assets: landing page copy, capability sheet, demo script, outreach copy, pilot offer, buyer objections, case-study template, screenshot guidance, and GTM index.
+- Added Phase 6 real-world hardening: controlled endpoint-safe execution, validation-oriented auth-diff gating, false-positive suppression, report hardening, and safe runtime signals.
+- Added Phase 7 client delivery layer: cleaner evidence packaging, improved remediation guidance, final finding consolidation, clearer report summaries, and delivery-readiness logging.
+- Added Phase 8 service packaging: engagement presets, delivery bundle generation, run metadata, operator workflow summaries, organized evidence exports, and handoff-ready bundle notes.
+- Added Phase 9 monetization/service operations: engagement manifests, conservative review states, client handoff package discipline, executive/technical summaries, service runbooks, commercial metadata, zip export, checksums, and bundle inspection.
+- Added Phase 10 productization foundation: persistent run registry, run list/detail/filter/export/import commands, product profiles, local run index generation, conservative registry cleanup, and an internal product registry service layer for future UI/API work.
+- Added Phase 11 portable workspaces: selected/full workspace zip export, bundle-inclusive archive structure, checksum validation, safe extraction, path rehydration into new registries, workspace inspection, and tamper detection.
 - Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
 - Latest validation result: `18 passed, 0 failed`.
 
@@ -189,4 +206,4 @@ SentinelHunter reaches the first-money milestone when:
 
 ## 10. Next immediate task
 
-The next task is to run a real or pilot prospect through the Phase 2 service package using the Phase 3 demo-safe workflow and Phase 4 packaged product flow: qualify scope, collect authorized test accounts, run a documented config-driven scan, export the session bundle, deliver the report pack, and capture feedback for the first-money milestone.
+The next task is to use the Phase 9 service-operations workflow with one real or pilot prospect: collect an authorized engagement manifest, run a safe preset-driven endpoint scan, generate a reviewed handoff package, inspect/export the bundle, deliver the primary artifact, and capture feedback for the first-money milestone.

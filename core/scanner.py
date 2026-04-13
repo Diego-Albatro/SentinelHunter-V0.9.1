@@ -12,7 +12,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from core.license_manager import LicenseManager
-from core.scan_controller import MODE_URL_LIMITS, ScanController
+from core.scan_controller import MODE_URL_LIMITS, ScanController, _filter_reportable_findings
 from core.logger import log_info, set_verbose
 from core.cli_gui import launch_scan_wizard, select_mode
 
@@ -78,6 +78,50 @@ DEFAULT_FEATURE_GROUPS = {
     "advanced"
 }
 SUPPORTED_REPORT_FORMATS = {"json", "html"}
+ENGAGEMENT_PRESETS = {
+    "auth-validation": {
+        "mode": "balanced",
+        "no_crawl": False,
+        "max_urls": 20,
+        "features": "default",
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": True,
+    },
+    "client-delivery": {
+        "mode": "quick",
+        "real_target_safe": True,
+        "no_crawl": True,
+        "max_urls": 1,
+        "features": "default",
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": True,
+    },
+    "local-lab": {
+        "mode": "quick",
+        "no_crawl": True,
+        "max_urls": 1,
+        "features": "core",
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": False,
+    },
+    "api-endpoint-review": {
+        "mode": "quick",
+        "real_target_safe": True,
+        "no_crawl": True,
+        "max_urls": 1,
+        "features": "core,misconfig",
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": True,
+    },
+}
+ENGAGEMENT_PRESET_HELP = (
+    "Repeatable service workflow preset. Supported values: "
+    + ", ".join(sorted(ENGAGEMENT_PRESETS))
+)
 RESULTS_CONSOLE = Console()
 ID_SEGMENT_RE = re.compile(r"^\d+$")
 UUID_SEGMENT_RE = re.compile(
@@ -118,6 +162,104 @@ def parse_csv_arg(raw_value):
         for item in str(raw_value or "").split(",")
         if item.strip()
     ]
+
+
+def resolve_engagement_preset(raw_name):
+    if not raw_name:
+        return None, {}
+
+    preset_name = str(raw_name or "").strip().lower().replace("_", "-")
+    if preset_name not in ENGAGEMENT_PRESETS:
+        allowed = ", ".join(sorted(ENGAGEMENT_PRESETS))
+        raise ValueError(f"Unknown engagement preset '{raw_name}'. Supported presets: {allowed}.")
+
+    return preset_name, dict(ENGAGEMENT_PRESETS[preset_name])
+
+
+def apply_engagement_preset(args, raw_name):
+    preset_name, preset = resolve_engagement_preset(raw_name)
+    if not preset_name:
+        return args
+
+    args.engagement_preset = preset_name
+
+    if preset.get("real_target_safe"):
+        args.real_target_safe = True
+
+    if not getattr(args, "mode", None) and preset.get("mode"):
+        args.mode = str(preset.get("mode")).lower()
+
+    if getattr(args, "max_urls", None) is None and preset.get("max_urls") is not None:
+        args.max_urls = int(preset.get("max_urls"))
+
+    if not getattr(args, "features", None) and preset.get("features"):
+        args.features = str(preset.get("features"))
+
+    if not getattr(args, "report", False) and preset.get("report") is not None:
+        args.report = bool(preset.get("report"))
+
+    if not getattr(args, "report_formats", None) and preset.get("report_formats"):
+        args.report_formats = str(preset.get("report_formats"))
+
+    if not getattr(args, "delivery_bundle", False) and preset.get("delivery_bundle") is not None:
+        args.delivery_bundle = bool(preset.get("delivery_bundle"))
+
+    if not getattr(args, "crawl", False) and not getattr(args, "no_crawl", False):
+        if preset.get("no_crawl") is not None:
+            args.no_crawl = bool(preset.get("no_crawl"))
+            args.crawl = not args.no_crawl
+        elif preset.get("crawl") is not None:
+            args.crawl = bool(preset.get("crawl"))
+            args.no_crawl = not args.crawl
+
+    return args
+
+
+def apply_product_profile(args, profile):
+    if not isinstance(profile, dict):
+        return args
+
+    if profile.get("name"):
+        args.product_profile = str(profile.get("name"))
+
+    if not getattr(args, "engagement_preset", None):
+        preset_value = profile.get("engagement_preset") or profile.get("preset")
+        if preset_value:
+            args.engagement_preset = str(preset_value)
+
+    if not getattr(args, "review_state", None) and profile.get("review_state"):
+        args.review_state = str(profile.get("review_state"))
+
+    if not getattr(args, "pricing_tier", None) and profile.get("pricing_tier"):
+        args.pricing_tier = str(profile.get("pricing_tier"))
+
+    if not getattr(args, "service_tags", None) and profile.get("service_tags"):
+        service_tags = profile.get("service_tags")
+        args.service_tags = (
+            ",".join(str(item) for item in service_tags)
+            if isinstance(service_tags, list)
+            else str(service_tags)
+        )
+
+    if getattr(args, "out_dir", "reports") == "reports" and profile.get("out_dir"):
+        args.out_dir = str(profile.get("out_dir"))
+
+    if getattr(args, "bundle_dir", "delivery_bundles") == "delivery_bundles" and profile.get("bundle_dir"):
+        args.bundle_dir = str(profile.get("bundle_dir"))
+
+    if getattr(args, "registry_path", ".sentinelhunter/run_registry.json") == ".sentinelhunter/run_registry.json" and profile.get("registry_path"):
+        args.registry_path = str(profile.get("registry_path"))
+
+    if not getattr(args, "delivery_bundle", False) and profile.get("delivery_bundle") is not None:
+        args.delivery_bundle = bool(profile.get("delivery_bundle"))
+
+    if not getattr(args, "export_zip", False) and profile.get("export_zip") is not None:
+        args.export_zip = bool(profile.get("export_zip"))
+
+    if not getattr(args, "real_target_safe", False) and profile.get("real_target_safe") is not None:
+        args.real_target_safe = bool(profile.get("real_target_safe"))
+
+    return args
 
 
 def resolve_feature_groups(raw_value):
@@ -444,6 +586,63 @@ def apply_scan_config(args, scan_config, config_path):
     if getattr(args, "out_dir", "reports") == "reports" and scan_config.get("out_dir"):
         args.out_dir = str(scan_config.get("out_dir"))
 
+    if not getattr(args, "engagement_preset", None):
+        preset_value = scan_config.get("engagement_preset") or scan_config.get("preset")
+        if preset_value:
+            args.engagement_preset = str(preset_value)
+
+    if not getattr(args, "delivery_bundle", False):
+        bundle_value = (
+            scan_config.get("delivery_bundle")
+            if scan_config.get("delivery_bundle") is not None
+            else scan_config.get("bundle")
+        )
+        if bundle_value is not None:
+            args.delivery_bundle = _coerce_config_bool(bundle_value)
+
+    if getattr(args, "bundle_dir", "delivery_bundles") == "delivery_bundles" and scan_config.get("bundle_dir"):
+        args.bundle_dir = str(scan_config.get("bundle_dir"))
+
+    if not getattr(args, "engagement_manifest", None) and scan_config.get("engagement_manifest"):
+        args.engagement_manifest = str(scan_config.get("engagement_manifest"))
+
+    if not getattr(args, "product_profile", None) and scan_config.get("product_profile"):
+        args.product_profile = str(scan_config.get("product_profile"))
+
+    if getattr(args, "profiles_file", "configs/product_profiles.json") == "configs/product_profiles.json" and scan_config.get("profiles_file"):
+        args.profiles_file = str(scan_config.get("profiles_file"))
+
+    if getattr(args, "registry_path", ".sentinelhunter/run_registry.json") == ".sentinelhunter/run_registry.json" and scan_config.get("registry_path"):
+        args.registry_path = str(scan_config.get("registry_path"))
+
+    if not getattr(args, "review_state", None) and scan_config.get("review_state"):
+        args.review_state = str(scan_config.get("review_state"))
+
+    if not getattr(args, "pricing_tier", None) and scan_config.get("pricing_tier"):
+        args.pricing_tier = str(scan_config.get("pricing_tier"))
+
+    if not getattr(args, "service_tags", None) and scan_config.get("service_tags"):
+        service_tags = scan_config.get("service_tags")
+        args.service_tags = (
+            ",".join(str(item) for item in service_tags)
+            if isinstance(service_tags, list)
+            else str(service_tags)
+        )
+
+    if not getattr(args, "export_zip", False):
+        export_zip_value = scan_config.get("export_zip")
+        if export_zip_value is not None:
+            args.export_zip = _coerce_config_bool(export_zip_value)
+
+    if not getattr(args, "real_target_safe", False):
+        safe_mode_value = (
+            scan_config.get("real_target_safe")
+            if scan_config.get("real_target_safe") is not None
+            else scan_config.get("controlled_execution")
+        )
+        if safe_mode_value is not None:
+            args.real_target_safe = _coerce_config_bool(safe_mode_value)
+
     if not getattr(args, "auth_label", None) and scan_config.get("auth_label"):
         args.auth_label = str(scan_config.get("auth_label"))
 
@@ -505,6 +704,36 @@ def apply_scan_config(args, scan_config, config_path):
         if profile
     } or None
 
+    return args
+
+
+def validate_real_target_safe_target(target):
+    parsed = urlparse(str(target or "").strip())
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False, "Use a full http:// or https:// endpoint URL."
+
+    path = parsed.path or ""
+    if path in ("", "/"):
+        return (
+            False,
+            "Root or bare-domain targets are blocked in real-target-safe mode because they can trigger broad probing."
+        )
+
+    if path.lower() in ("/home", "/index", "/index.html", "/default.aspx"):
+        return (
+            False,
+            "Homepage-style targets are blocked in real-target-safe mode; provide a specific API or page endpoint."
+        )
+
+    return True, "accepted"
+
+
+def apply_real_target_safe_overrides(args):
+    args.mode = "quick"
+    args.no_crawl = True
+    args.crawl = False
+    args.max_urls = 1
     return args
 
 
@@ -651,7 +880,8 @@ def run_scan(
     auth_headers=None,
     auth_cookies=None,
     scan_context_label="Unauthenticated",
-    auth_context_profiles=None
+    auth_context_profiles=None,
+    controlled_execution=False
 ):
     if auth_context_profiles is None:
         try:
@@ -671,7 +901,8 @@ def run_scan(
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
         scan_context_label=scan_context_label,
-        auth_context_profiles=auth_context_profiles
+        auth_context_profiles=auth_context_profiles,
+        controlled_execution=controlled_execution
     )
     scan_id, results = controller.run()
     workflow_context = {
@@ -684,7 +915,8 @@ def run_scan(
         "auth_diff_message": str(getattr(controller, "auth_diff_message", "") or ""),
         "auth_diff_compared_endpoints": int(
             getattr(controller, "auth_diff_compared_endpoints", 0) or 0
-        )
+        ),
+        "controlled_execution": bool(getattr(controller, "controlled_execution", False))
     }
     return scan_id, results, workflow_context
 
@@ -2237,6 +2469,301 @@ def _handle_license_command(args):
     return 1
 
 
+def _render_bundle_inspect(summary):
+    detail_table = Table(show_header=False, box=None, pad_edge=False)
+    detail_table.add_column(style="bold cyan")
+    detail_table.add_column(overflow="fold")
+    detail_table.add_row("Bundle", str(summary.get("bundle_path") or ""))
+    detail_table.add_row("Scan ID", str(summary.get("scan_id") or ""))
+    detail_table.add_row("Target", str(summary.get("target") or ""))
+    detail_table.add_row("Preset", str(summary.get("preset") or "none"))
+    detail_table.add_row("Review state", str(summary.get("review_state") or ""))
+    detail_table.add_row("Delivery ready", str(summary.get("delivery_ready")))
+    detail_table.add_row("Handoff ready", str(summary.get("handoff_ready")))
+    detail_table.add_row("Primary artifact", str(summary.get("primary_artifact") or ""))
+    detail_table.add_row("Validated findings", str(summary.get("validated_findings") or 0))
+    detail_table.add_row("Validated auth findings", str(summary.get("validated_auth_findings") or 0))
+    detail_table.add_row("Suppressed findings", str(summary.get("suppressed_findings") or 0))
+    integrity = summary.get("integrity") or {}
+    detail_table.add_row(
+        "Integrity",
+        f"verified={integrity.get('verified')} files_checked={integrity.get('files_checked')}"
+    )
+    if summary.get("archive_path"):
+        detail_table.add_row("Archive", str(summary.get("archive_path")))
+
+    RESULTS_CONSOLE.print(
+        Panel(
+            detail_table,
+            title="Delivery Bundle Status",
+            border_style="cyan" if summary.get("handoff_ready") else "yellow"
+        )
+    )
+
+
+def _handle_bundle_command(args):
+    if args.bundle_command == "inspect":
+        try:
+            from core.reporting.delivery_bundle import inspect_delivery_bundle
+
+            summary = inspect_delivery_bundle(args.bundle_path)
+        except ValueError as exc:
+            RESULTS_CONSOLE.print(
+                Panel(str(exc), title="Bundle Inspect Failed", border_style="red")
+            )
+            return 1
+
+        _render_bundle_inspect(summary)
+        return 0
+
+    RESULTS_CONSOLE.print("Use `sentinelhunter bundle --help` for available bundle commands.")
+    return 1
+
+
+def _parse_filter_bool(value):
+    if value is None:
+        return None
+    lowered = str(value).strip().lower()
+    if lowered in ("true", "yes", "1"):
+        return True
+    if lowered in ("false", "no", "0"):
+        return False
+    raise ValueError("Expected true or false.")
+
+
+def _render_runs_list(runs, title="Run Registry"):
+    table = Table(box=box.SIMPLE_HEAVY)
+    table.add_column("Run ID", overflow="fold")
+    table.add_column("Target", overflow="fold")
+    table.add_column("Preset")
+    table.add_column("Review")
+    table.add_column("Ready")
+    table.add_column("Validated", justify="right")
+    table.add_column("Bundle", overflow="fold")
+
+    for run in runs:
+        table.add_row(
+            str(run.get("run_id") or ""),
+            str(run.get("target") or ""),
+            str(run.get("preset") or "none"),
+            str(run.get("review_state") or ""),
+            str(run.get("delivery_ready")),
+            str(run.get("validated_findings") or 0),
+            str(run.get("bundle_path") or ""),
+        )
+
+    RESULTS_CONSOLE.print(Panel(table, title=title, border_style="cyan"))
+
+
+def _render_run_detail(run):
+    detail_table = Table(show_header=False, box=None, pad_edge=False)
+    detail_table.add_column(style="bold cyan")
+    detail_table.add_column(overflow="fold")
+    detail_table.add_row("Run ID", str(run.get("run_id") or ""))
+    detail_table.add_row("Target", str(run.get("target") or ""))
+    detail_table.add_row("Timestamp", str(run.get("timestamp") or ""))
+    detail_table.add_row("Preset", str(run.get("preset") or "none"))
+    detail_table.add_row("Mode", str(run.get("mode") or ""))
+    detail_table.add_row("Safe mode", str(run.get("safe_mode")))
+    detail_table.add_row("Review state", str(run.get("review_state") or ""))
+    detail_table.add_row("Delivery ready", str(run.get("delivery_ready")))
+    detail_table.add_row("Handoff ready", str(run.get("handoff_ready")))
+    detail_table.add_row("Validated findings", str(run.get("validated_findings") or 0))
+    detail_table.add_row("Validated auth findings", str(run.get("validated_auth_findings") or 0))
+    detail_table.add_row("Suppressed findings", str(run.get("suppressed_findings") or 0))
+    detail_table.add_row("Bundle", str(run.get("bundle_path") or ""))
+    detail_table.add_row("Primary artifact", str(run.get("primary_artifact_path") or ""))
+    if run.get("archive_path"):
+        detail_table.add_row("Archive", str(run.get("archive_path")))
+
+    RESULTS_CONSOLE.print(Panel(detail_table, title="Run Detail", border_style="cyan"))
+
+
+def _handle_runs_command(args):
+    try:
+        from core.product_registry import (
+            cleanup_candidates,
+            export_registry,
+            generate_dashboard,
+            get_run,
+            import_registry,
+            list_runs,
+            load_product_profiles,
+        )
+
+        registry_path = getattr(args, "registry_path", None)
+
+        if args.runs_command == "list":
+            runs = list_runs(
+                registry_path=registry_path,
+                review_state=getattr(args, "review_state", None),
+                preset=getattr(args, "preset", None),
+                target=getattr(args, "target", None),
+                delivery_ready=_parse_filter_bool(getattr(args, "delivery_ready", None)),
+                include_archived=getattr(args, "include_archived", False),
+            )
+            _render_runs_list(runs, title=f"Run Registry ({len(runs)} shown)")
+            return 0
+
+        if args.runs_command == "detail":
+            _render_run_detail(get_run(args.run_id, registry_path=registry_path))
+            return 0
+
+        if args.runs_command == "export":
+            filters = {
+                "review_state": getattr(args, "review_state", None),
+                "preset": getattr(args, "preset", None),
+                "target": getattr(args, "target", None),
+                "delivery_ready": _parse_filter_bool(getattr(args, "delivery_ready", None)),
+                "include_archived": getattr(args, "include_archived", False),
+            }
+            destination, count = export_registry(
+                args.destination,
+                registry_path=registry_path,
+                filters=filters,
+            )
+            RESULTS_CONSOLE.print(f"Exported {count} run records to {destination}")
+            return 0
+
+        if args.runs_command == "import":
+            path, count = import_registry(args.source, registry_path=registry_path)
+            RESULTS_CONSOLE.print(f"Imported {count} run records into {path}")
+            return 0
+
+        if args.runs_command == "dashboard":
+            output_path, count = generate_dashboard(
+                output_path=getattr(args, "output", None),
+                registry_path=registry_path,
+                limit=getattr(args, "limit", 50),
+            )
+            RESULTS_CONSOLE.print(f"Generated run index for {count} runs: {output_path}")
+            return 0
+
+        if args.runs_command == "cleanup":
+            candidates = cleanup_candidates(
+                registry_path=registry_path,
+                older_than_days=getattr(args, "older_than_days", None),
+                review_state=getattr(args, "review_state", None),
+                delivery_ready=_parse_filter_bool(getattr(args, "delivery_ready", None)),
+                mark_archived=getattr(args, "mark_archived", False),
+            )
+            _render_runs_list(candidates, title=f"Cleanup Candidates ({len(candidates)} shown)")
+            if getattr(args, "mark_archived", False):
+                RESULTS_CONSOLE.print(f"Marked {len(candidates)} run records as archived.")
+            return 0
+
+        if args.runs_command == "profiles":
+            profiles, profile_path = load_product_profiles(getattr(args, "profiles_file", None))
+            table = Table(box=box.SIMPLE_HEAVY)
+            table.add_column("Profile")
+            table.add_column("Preset")
+            table.add_column("Review")
+            table.add_column("Bundle")
+            table.add_column("Zip")
+            for name, profile in sorted(profiles.items()):
+                table.add_row(
+                    str(name),
+                    str(profile.get("preset") or profile.get("engagement_preset") or ""),
+                    str(profile.get("review_state") or ""),
+                    str(profile.get("delivery_bundle")),
+                    str(profile.get("export_zip")),
+                )
+            RESULTS_CONSOLE.print(Panel(table, title=f"Product Profiles: {profile_path}", border_style="cyan"))
+            return 0
+
+    except ValueError as exc:
+        RESULTS_CONSOLE.print(Panel(str(exc), title="Run Registry", border_style="red"))
+        return 1
+
+    RESULTS_CONSOLE.print("Use `sentinelhunter runs --help` for available run commands.")
+    return 1
+
+
+def _render_workspace_inspect(summary):
+    detail_table = Table(show_header=False, box=None, pad_edge=False)
+    detail_table.add_column(style="bold cyan")
+    detail_table.add_column(overflow="fold")
+    detail_table.add_row("Archive", str(summary.get("archive_path") or ""))
+    detail_table.add_row("Schema", str(summary.get("workspace_schema_version") or ""))
+    detail_table.add_row("Run count", str(summary.get("run_count") or 0))
+    detail_table.add_row("Run IDs", ", ".join(str(item) for item in summary.get("run_ids") or []))
+    detail_table.add_row("Targets", ", ".join(str(item) for item in summary.get("targets") or []))
+    detail_table.add_row("Presets", ", ".join(str(item) for item in summary.get("presets") or []))
+    detail_table.add_row("Validated findings", str(summary.get("validated_findings") or 0))
+    detail_table.add_row("Validated auth findings", str(summary.get("validated_auth_findings") or 0))
+    detail_table.add_row("Suppressed findings", str(summary.get("suppressed_findings") or 0))
+    integrity = summary.get("integrity") or {}
+    detail_table.add_row(
+        "Integrity",
+        f"verified={integrity.get('verified')} files_checked={integrity.get('files_checked')}"
+    )
+    unavailable = [
+        path for path, available in (summary.get("bundle_availability") or {}).items()
+        if not available
+    ]
+    detail_table.add_row("Bundle availability", "ok" if not unavailable else f"missing={len(unavailable)}")
+
+    RESULTS_CONSOLE.print(
+        Panel(
+            detail_table,
+            title="Portable Workspace",
+            border_style="cyan" if integrity.get("verified") and not unavailable else "yellow"
+        )
+    )
+
+
+def _handle_workspace_command(args):
+    try:
+        from core.workspace_portability import (
+            export_workspace,
+            import_workspace,
+            inspect_workspace_archive,
+        )
+
+        if args.workspace_command == "export":
+            run_ids = getattr(args, "run_id", None) or []
+            summary = export_workspace(
+                args.archive,
+                registry_path=getattr(args, "registry_path", None),
+                run_ids=run_ids,
+                filters={
+                    "review_state": getattr(args, "review_state", None),
+                    "preset": getattr(args, "preset", None),
+                    "target": getattr(args, "target", None),
+                    "delivery_ready": _parse_filter_bool(getattr(args, "delivery_ready", None)),
+                    "include_archived": getattr(args, "include_archived", False),
+                },
+            )
+            RESULTS_CONSOLE.print(
+                f"Exported {summary.get('run_count')} runs to {summary.get('archive_path')} "
+                f"(integrity_verified={summary.get('integrity', {}).get('verified')})"
+            )
+            return 0
+
+        if args.workspace_command == "import":
+            summary = import_workspace(
+                args.archive,
+                destination_dir=getattr(args, "destination_dir", "imported_workspaces"),
+                registry_path=getattr(args, "registry_path", None),
+            )
+            RESULTS_CONSOLE.print(
+                f"Imported {summary.get('run_count')} runs into {summary.get('registry_path')} "
+                f"from {summary.get('workspace_path')}"
+            )
+            return 0
+
+        if args.workspace_command == "inspect":
+            _render_workspace_inspect(inspect_workspace_archive(args.archive))
+            return 0
+
+    except ValueError as exc:
+        RESULTS_CONSOLE.print(Panel(str(exc), title="Workspace", border_style="red"))
+        return 1
+
+    RESULTS_CONSOLE.print("Use `sentinelhunter workspace --help` for available workspace commands.")
+    return 1
+
+
 def main():
 
     # --------------------------------
@@ -2338,6 +2865,106 @@ def main():
         help="Print only the generated development test key"
     )
 
+    bundle_parser = subparsers.add_parser(
+        "bundle",
+        help="Inspect service delivery bundles",
+        description="Inspect an existing SentinelHunter delivery bundle without running a scan.",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    bundle_subparsers = bundle_parser.add_subparsers(dest="bundle_command")
+    inspect_parser = bundle_subparsers.add_parser(
+        "inspect",
+        help="Show readiness, review state, and integrity for a delivery bundle",
+        description="Show readiness, review state, and integrity for a delivery bundle."
+    )
+    inspect_parser.add_argument(
+        "bundle_path",
+        help="Path to a sentinelhunter_<scan_id> delivery bundle directory"
+    )
+
+    runs_parser = subparsers.add_parser(
+        "runs",
+        help="List, inspect, export, and manage saved product run records",
+        description="Work with the local SentinelHunter run registry.",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    runs_subparsers = runs_parser.add_subparsers(dest="runs_command")
+
+    list_runs_parser = runs_subparsers.add_parser("list", help="List saved runs")
+    list_runs_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+    list_runs_parser.add_argument("--review-state")
+    list_runs_parser.add_argument("--preset")
+    list_runs_parser.add_argument("--target")
+    list_runs_parser.add_argument("--delivery-ready", choices=["true", "false"])
+    list_runs_parser.add_argument("--include-archived", action="store_true")
+
+    detail_run_parser = runs_subparsers.add_parser("detail", help="Show details for one saved run")
+    detail_run_parser.add_argument("run_id")
+    detail_run_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+
+    export_runs_parser = runs_subparsers.add_parser("export", help="Export sanitized run registry records")
+    export_runs_parser.add_argument("destination")
+    export_runs_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+    export_runs_parser.add_argument("--review-state")
+    export_runs_parser.add_argument("--preset")
+    export_runs_parser.add_argument("--target")
+    export_runs_parser.add_argument("--delivery-ready", choices=["true", "false"])
+    export_runs_parser.add_argument("--include-archived", action="store_true")
+
+    import_runs_parser = runs_subparsers.add_parser("import", help="Import sanitized run registry records")
+    import_runs_parser.add_argument("source")
+    import_runs_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+
+    dashboard_parser = runs_subparsers.add_parser("dashboard", help="Generate a local HTML run index")
+    dashboard_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+    dashboard_parser.add_argument("--output", default=".sentinelhunter/run_index.html")
+    dashboard_parser.add_argument("--limit", type=int, default=50)
+
+    cleanup_parser = runs_subparsers.add_parser("cleanup", help="List or archive old registry records")
+    cleanup_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+    cleanup_parser.add_argument("--older-than-days", type=int)
+    cleanup_parser.add_argument("--review-state")
+    cleanup_parser.add_argument("--delivery-ready", choices=["true", "false"])
+    cleanup_parser.add_argument("--mark-archived", action="store_true")
+
+    profiles_parser = runs_subparsers.add_parser("profiles", help="List product profiles")
+    profiles_parser.add_argument("--profiles-file", default="configs/product_profiles.json")
+
+    workspace_parser = subparsers.add_parser(
+        "workspace",
+        help="Export, import, and inspect portable workspaces",
+        description="Package registry records plus delivery bundles for cross-environment handoff.",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    workspace_subparsers = workspace_parser.add_subparsers(dest="workspace_command")
+
+    workspace_export_parser = workspace_subparsers.add_parser(
+        "export",
+        help="Export selected or filtered runs into a portable workspace zip"
+    )
+    workspace_export_parser.add_argument("archive")
+    workspace_export_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+    workspace_export_parser.add_argument("--run-id", action="append")
+    workspace_export_parser.add_argument("--review-state")
+    workspace_export_parser.add_argument("--preset")
+    workspace_export_parser.add_argument("--target")
+    workspace_export_parser.add_argument("--delivery-ready", choices=["true", "false"])
+    workspace_export_parser.add_argument("--include-archived", action="store_true")
+
+    workspace_import_parser = workspace_subparsers.add_parser(
+        "import",
+        help="Import and rehydrate a portable workspace zip"
+    )
+    workspace_import_parser.add_argument("archive")
+    workspace_import_parser.add_argument("--destination-dir", default="imported_workspaces")
+    workspace_import_parser.add_argument("--registry-path", default=".sentinelhunter/run_registry.json")
+
+    workspace_inspect_parser = workspace_subparsers.add_parser(
+        "inspect",
+        help="Inspect a portable workspace zip without importing it"
+    )
+    workspace_inspect_parser.add_argument("archive")
+
     scan_parser = subparsers.add_parser(
         "scan",
         help="Run the stabilized core scan pipeline",
@@ -2354,6 +2981,24 @@ def main():
     scan_parser.add_argument(
         "--config",
         help="Load repeatable scan settings from a JSON config file"
+    )
+
+    scan_parser.add_argument(
+        "--engagement-preset",
+        "--preset",
+        dest="engagement_preset",
+        help=ENGAGEMENT_PRESET_HELP
+    )
+
+    scan_parser.add_argument(
+        "--product-profile",
+        help="Apply a named product profile from --profiles-file"
+    )
+
+    scan_parser.add_argument(
+        "--profiles-file",
+        default="configs/product_profiles.json",
+        help="JSON file containing reusable product profiles"
     )
 
     scan_parser.add_argument(
@@ -2393,6 +3038,15 @@ def main():
     )
 
     scan_parser.add_argument(
+        "--real-target-safe",
+        action="store_true",
+        help=(
+            "Enable controlled real-target execution: requires a specific endpoint, "
+            "forces quick mode, disables crawl, limits the scan to one URL, and uses conservative pacing."
+        )
+    )
+
+    scan_parser.add_argument(
         "--enable-modules",
         action="store_true",
         help="Compatibility alias for including the optional external module layer"
@@ -2419,6 +3073,51 @@ def main():
     scan_parser.add_argument(
         "--report-formats",
         help=REPORT_FORMATS_HELP
+    )
+
+    scan_parser.add_argument(
+        "--delivery-bundle",
+        action="store_true",
+        help="Create a sanitized service-delivery bundle after reports are generated"
+    )
+
+    scan_parser.add_argument(
+        "--bundle-dir",
+        default="delivery_bundles",
+        help="Directory for delivery bundles when --delivery-bundle or a bundle preset is active"
+    )
+
+    scan_parser.add_argument(
+        "--registry-path",
+        default=".sentinelhunter/run_registry.json",
+        help="Machine-readable run registry updated after delivery bundle generation"
+    )
+
+    scan_parser.add_argument(
+        "--engagement-manifest",
+        help="Load service engagement metadata from a JSON manifest"
+    )
+
+    scan_parser.add_argument(
+        "--review-state",
+        choices=["internal_review", "approved_for_client", "on_hold"],
+        help="Delivery review state for generated bundles (default: internal_review)"
+    )
+
+    scan_parser.add_argument(
+        "--pricing-tier",
+        help="Optional service package or pricing tier label for bundle metadata"
+    )
+
+    scan_parser.add_argument(
+        "--service-tags",
+        help="Comma-separated internal service classification tags for bundle metadata"
+    )
+
+    scan_parser.add_argument(
+        "--export-zip",
+        action="store_true",
+        help="Export the generated delivery bundle as a zip archive with checksum metadata"
     )
 
     scan_parser.add_argument(
@@ -2466,6 +3165,15 @@ def main():
     if args.command == "license":
         return _handle_license_command(args)
 
+    if args.command == "bundle":
+        return _handle_bundle_command(args)
+
+    if args.command == "runs":
+        return _handle_runs_command(args)
+
+    if args.command == "workspace":
+        return _handle_workspace_command(args)
+
     # --------------------------------
     # COMMAND CHECK
     # --------------------------------
@@ -2482,6 +3190,55 @@ def main():
             log_info(f"[CLI] Loaded scan config: {scan_config_path}")
         else:
             args.auth_context_profiles = None
+
+        product_profile = None
+        product_profile_path = None
+        if getattr(args, "product_profile", None):
+            from core.product_registry import resolve_product_profile
+
+            product_profile, product_profile_path = resolve_product_profile(
+                args.product_profile,
+                getattr(args, "profiles_file", None),
+            )
+            apply_product_profile(args, product_profile)
+            log_info(f"[CLI] Loaded product profile: {args.product_profile} from {product_profile_path}")
+
+        if getattr(args, "engagement_preset", None):
+            apply_engagement_preset(args, args.engagement_preset)
+
+        engagement_manifest = None
+        engagement_manifest_path = None
+        if getattr(args, "engagement_manifest", None):
+            from core.reporting.delivery_bundle import load_engagement_manifest
+
+            engagement_manifest, engagement_manifest_path = load_engagement_manifest(
+                args.engagement_manifest
+            )
+            log_info(f"[CLI] Loaded engagement manifest: {engagement_manifest_path}")
+            if not getattr(args, "url", None):
+                args.url = engagement_manifest.get("target") or engagement_manifest.get("url")
+            if not getattr(args, "engagement_preset", None):
+                args.engagement_preset = (
+                    engagement_manifest.get("preset")
+                    or engagement_manifest.get("engagement_preset")
+                )
+                if getattr(args, "engagement_preset", None):
+                    apply_engagement_preset(args, args.engagement_preset)
+            if not getattr(args, "review_state", None):
+                args.review_state = engagement_manifest.get("review_state")
+            if not getattr(args, "pricing_tier", None):
+                args.pricing_tier = engagement_manifest.get("pricing_tier")
+            if not getattr(args, "service_tags", None):
+                tags = engagement_manifest.get("service_tags") or engagement_manifest.get("tags")
+                if tags:
+                    args.service_tags = ",".join(str(item) for item in tags) if isinstance(tags, list) else str(tags)
+            if engagement_manifest.get("bundle_dir") and getattr(args, "bundle_dir", "delivery_bundles") == "delivery_bundles":
+                args.bundle_dir = str(engagement_manifest.get("bundle_dir"))
+            if engagement_manifest.get("out_dir") and getattr(args, "out_dir", "reports") == "reports":
+                args.out_dir = str(engagement_manifest.get("out_dir"))
+        else:
+            engagement_manifest = None
+            engagement_manifest_path = None
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -2498,7 +3255,9 @@ def main():
     # --------------------------------
     # CLI GUI MODE SELECTOR
     # --------------------------------
-    if not args.mode:
+    if getattr(args, "real_target_safe", False):
+        apply_real_target_safe_overrides(args)
+    elif not args.mode:
         args.mode = select_mode()
 
     if not args.url:
@@ -2533,11 +3292,33 @@ def main():
         )
         return 1
 
+    if getattr(args, "real_target_safe", False):
+        safe_target_ok, safe_target_reason = validate_real_target_safe_target(args.url)
+        if not safe_target_ok:
+            RESULTS_CONSOLE.print(
+                Panel(
+                    "\n".join([
+                        safe_target_reason,
+                        "Real-target-safe mode requires a narrow endpoint, such as:",
+                        "  https://api.example.com/v1/users/123",
+                        "  https://app.example.com/account/profile",
+                        "Use normal scan mode for authorized broader crawling."
+                    ]),
+                    title="Broad Target Blocked",
+                    border_style="red"
+                )
+            )
+            return 1
+
+        apply_real_target_safe_overrides(args)
+
     try:
         selected_feature_groups = resolve_feature_groups(args.features)
         report_formats = resolve_report_formats(args.report, args.report_formats)
         if not report_formats:
             report_formats = ["json", "html"]
+        if getattr(args, "delivery_bundle", False) and "json" not in report_formats:
+            report_formats.insert(0, "json")
         auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
         auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
     except ValueError as exc:
@@ -2568,6 +3349,20 @@ def main():
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
     log_info(f"[CLI] Report formats: {','.join(report_formats) if report_formats else 'none'}")
     log_info(f"[CLI] Scan context: {scan_context_label}")
+    if getattr(args, "engagement_preset", None):
+        log_info(f"[CLI] Engagement preset: {args.engagement_preset}")
+    if getattr(args, "delivery_bundle", False):
+        log_info(f"[CLI] Delivery bundle: enabled -> {args.bundle_dir}")
+        log_info(
+            "[CLI] Handoff review state: "
+            f"{getattr(args, 'review_state', None) or 'internal_review'}"
+        )
+    if getattr(args, "real_target_safe", False):
+        log_info(
+            "[SAFE_MODE] Real-target-safe guardrails active | "
+            "target=narrow-endpoint | mode=quick | crawl=disabled | "
+            "url_limit=1 | validation_filtering=active"
+        )
 
 
     # -----------------------------
@@ -2583,7 +3378,8 @@ def main():
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
         scan_context_label=scan_context_label,
-        auth_context_profiles=getattr(args, "auth_context_profiles", None)
+        auth_context_profiles=getattr(args, "auth_context_profiles", None),
+        controlled_execution=getattr(args, "real_target_safe", False)
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
@@ -2657,6 +3453,57 @@ def main():
     findings_list, promoted_auth_count = _promote_strong_auth_findings(findings_list)
     log_info(f"[DEBUG] Auth promotions applied (final): {promoted_auth_count}")
 
+    findings_list, suppressed_validation_count = _filter_reportable_findings(findings_list)
+    if suppressed_validation_count:
+        log_info(
+            f"[VALIDATION] Suppressed non-reportable auth/noise findings: {suppressed_validation_count}"
+        )
+
+    delivery_validated_count = 0
+    delivery_auth_validated_count = 0
+    for finding in list(findings_list or []):
+        if isinstance(finding, dict):
+            evidence = finding.get("evidence") or {}
+            evidence = evidence if isinstance(evidence, dict) else {}
+            vuln_type = str(finding.get("vuln_type") or finding.get("type") or "").lower()
+            validation_status = str(
+                finding.get("validation_status")
+                or evidence.get("validation_status")
+                or ""
+            ).lower()
+        else:
+            raw_evidence = getattr(finding, "evidence", None)
+            evidence = raw_evidence if isinstance(raw_evidence, dict) else {}
+            vuln_type = str(
+                getattr(finding, "vuln_type", None)
+                or getattr(finding, "type", None)
+                or ""
+            ).lower()
+            validation_status = str(
+                getattr(finding, "validation_status", None)
+                or evidence.get("validation_status")
+                or ""
+            ).lower()
+
+        if validation_status == "validated":
+            delivery_validated_count += 1
+            if vuln_type in (
+                "auth_diff",
+                "idor",
+                "broken_access_control",
+                "confirmed_bola_candidate",
+                "possible_idor",
+            ):
+                delivery_auth_validated_count += 1
+
+    log_info(
+        "[Delivery] Client-ready summary: "
+        f"reportable={len(findings_list)} "
+        f"validated={delivery_validated_count} "
+        f"validated_auth={delivery_auth_validated_count} "
+        f"suppressed={suppressed_validation_count}"
+    )
+
     if parent_dict is not None and parent_key is not None:
         parent_dict[parent_key] = findings_list
 
@@ -2668,6 +3515,7 @@ def main():
             log_info(f"[Report] Starting generation (findings_count={len(findings_list)})")
             from core.reporting.report_writer import write_json_report, write_html_report
 
+            report_paths = {}
             if "json" in report_formats:
                 json_path = write_json_report(
                     out_dir=args.out_dir,
@@ -2676,6 +3524,7 @@ def main():
                     mode=args.mode,
                     findings=findings_list
                 )
+                report_paths["json"] = json_path
                 log_info(f"[Report] JSON saved: {json_path}")
 
             if "html" in report_formats:
@@ -2686,7 +3535,55 @@ def main():
                     mode=args.mode,
                     findings=findings_list
                 )
+                report_paths["html"] = html_path
                 log_info(f"[Report] HTML saved: {html_path}")
+
+            if getattr(args, "delivery_bundle", False):
+                from core.reporting.delivery_bundle import create_delivery_bundle
+
+                bundle_info = create_delivery_bundle(
+                    bundle_dir=args.bundle_dir,
+                    scan_id=scan_id,
+                    target=args.url,
+                    mode=args.mode,
+                    report_paths=report_paths,
+                    preset=getattr(args, "engagement_preset", None),
+                    safe_mode=getattr(args, "real_target_safe", False),
+                    crawl_enabled=not getattr(args, "no_crawl", False),
+                    suppressed_count=suppressed_validation_count,
+                    engagement_manifest=engagement_manifest,
+                    review_state=getattr(args, "review_state", None),
+                    pricing_tier=getattr(args, "pricing_tier", None),
+                    service_tags=getattr(args, "service_tags", None),
+                    export_zip=getattr(args, "export_zip", False),
+                )
+                log_info(
+                    "[Delivery] Bundle ready: "
+                    f"{bundle_info.get('bundle_path')} "
+                    f"| delivery_ready={bundle_info.get('delivery_ready')} "
+                    f"| review_state={bundle_info.get('review_state')} "
+                    f"| validated={bundle_info.get('validated_findings')} "
+                    f"| validated_auth={bundle_info.get('validated_auth_findings')}"
+                )
+                log_info(f"[Delivery] Primary artifact: {bundle_info.get('primary_report_path')}")
+                if bundle_info.get("archive_path"):
+                    log_info(f"[Delivery] Zip archive: {bundle_info.get('archive_path')}")
+                try:
+                    from core.product_registry import register_bundle
+
+                    registry_entry, registry_path = register_bundle(
+                        bundle_info.get("bundle_path"),
+                        registry_path=getattr(args, "registry_path", None),
+                    )
+                    log_info(
+                        "[Product] Run registered: "
+                        f"{registry_entry.get('run_id')} -> {registry_path}"
+                    )
+                except Exception as registry_error:
+                    log_info(
+                        "[Product] Run registry update failed: "
+                        f"{type(registry_error).__name__}: {registry_error!r}"
+                    )
 
         except Exception as e:
             log_info(f"[Report] Failed to generate report: {type(e).__name__}: {e!r}")

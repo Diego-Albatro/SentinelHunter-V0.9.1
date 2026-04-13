@@ -1,6 +1,78 @@
 # Exportable Findings Bundle
 
-Phase 4 adds a repeatable bundle command that packages generated reports and review metadata into one inspectable session folder.
+SentinelHunter supports two bundle paths:
+
+- Phase 8 in-scan delivery bundles via `--delivery-bundle` or bundle-capable presets.
+- Phase 4 post-run session packaging via `tools\package_scan_session.py`.
+
+Use Phase 8 bundles for service handoff immediately after a scan. Use Phase 4 session packaging when you already have a report and want to package it later.
+
+## In-Scan Delivery Bundle
+
+```powershell
+python -m core.scanner scan -u https://api.example.com/v1/users/123 --preset client-delivery
+```
+
+The preset writes reports and a sanitized bundle under `delivery_bundles/`.
+
+```text
+delivery_bundles/
+  sentinelhunter_<scan_id>/
+    README.md
+    reports/
+      report_<scan_id>.json
+      report_<scan_id>.html
+    evidence/
+      evidence_index.json
+      auth_diff_evidence.json
+    summaries/
+      operator_summary.md
+      findings_summary.json
+      executive_summary.md
+      technical_summary.md
+      service_runbook.md
+    run_metadata/
+      metadata.json
+      service_metadata.json
+      deliverable_manifest.json
+      checksums.json
+    handoff/
+      HANDOFF.md
+      PRIMARY_ARTIFACT.txt
+```
+
+The bundle contains sanitized copies of the report artifacts, concise evidence summaries, and a machine-readable run metadata record.
+
+If `--export-zip` is supplied, SentinelHunter also writes a portable zip archive next to the bundle directory.
+
+Use the inspect command to verify readiness and integrity:
+
+```powershell
+python -m core.scanner bundle inspect delivery_bundles/example_client/sentinelhunter_<scan_id>
+```
+
+Bundle-capable scans are also recorded in the product run registry:
+
+```text
+.sentinelhunter/run_registry.json
+```
+
+Use these commands when managing many runs:
+
+```powershell
+python -m core.scanner runs list
+python -m core.scanner runs detail <run_id>
+python -m core.scanner runs export .sentinelhunter/run_registry_export.json
+python -m core.scanner runs dashboard
+```
+
+For cross-environment handoff, use a portable workspace instead of registry export alone:
+
+```powershell
+python -m core.scanner workspace export .sentinelhunter/workspace_export.zip --run-id <run_id>
+python -m core.scanner workspace inspect .sentinelhunter/workspace_export.zip
+python -m core.scanner workspace import .sentinelhunter/workspace_export.zip --registry-path .sentinelhunter/imported_registry.json
+```
 
 ## Bundle Command
 
