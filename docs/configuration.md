@@ -80,6 +80,10 @@ The config root may be either the scan object directly or an object with a `scan
 - `auth_label`: Label for a single authenticated context.
 - `auth_context_files`: User A/User B auth profile files for multi-context auth-diff scans.
 - `auth_contexts`: Inline User A/User B auth profiles.
+- `bounty_mode`: Enable low-noise bounty/VDP execution.
+- `bounty_header`: Optional program-required researcher identification header.
+- `bounty_scope`: Allowed host/root scope rules for Bounty Mode.
+- `bounty_max_rps`: Bounty Mode request-rate ceiling, capped at 3 rps.
 
 ## Auth Context Files
 
@@ -109,6 +113,7 @@ Do not commit real client tokens or session cookies. Keep real auth files outsid
 - `configs/example_scan.json`: Template for a balanced authenticated API scan.
 - `configs/demo_localhost_scan.json`: Runnable local smoke-test config for `http://localhost:3000` with no secrets.
 - `configs/client_delivery_endpoint.json`: Endpoint-safe client delivery preset example.
+- `configs/bounty_mode.example.json`: Low-noise bug bounty / VDP endpoint validation example.
 - `configs/engagement_manifest.example.json`: Service engagement metadata example.
 - `configs/product_profiles.json`: Product-level operator workflow profiles.
 - `configs/auth_context_user_a.example.json`: Placeholder User A auth profile.
@@ -120,6 +125,7 @@ Do not commit real client tokens or session cookies. Keep real auth files outsid
 - `api-endpoint-review`: Same safe endpoint restrictions with focused `core,misconfig` coverage.
 - `auth-validation`: Balanced multi-context auth validation with JSON/HTML reports and delivery bundle output.
 - `local-lab`: Quick no-crawl local smoke workflow with bundle output disabled by default.
+- `bounty-safe`: Low-noise bug bounty / VDP endpoint validation with real-target-safe guardrails, no crawl, one URL, and JSON/HTML plus delivery bundle output.
 
 ## Product Profiles
 

@@ -34,6 +34,7 @@ logs/
 reports/
 *.html
 *.json
+!configs/bounty_mode.example.json
 
 # (Optional) Keep sample reports only:
 # !reports/sample_*.json

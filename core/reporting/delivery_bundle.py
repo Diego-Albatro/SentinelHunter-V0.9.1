@@ -497,6 +497,7 @@ def create_delivery_bundle(
     pricing_tier=None,
     service_tags=None,
     export_zip=False,
+    execution_context=None,
 ):
     report_payload = _load_report_payload(report_paths)
     sanitized_payload = _redact_sensitive(report_payload)
@@ -587,6 +588,10 @@ def create_delivery_bundle(
         },
         "handoff_ready": bool(bundled_reports.get("json")) and bool(summary),
     }
+    execution_context = _redact_sensitive(_safe_dict(execution_context))
+    if execution_context:
+        metadata["execution_context"] = execution_context
+        metadata["bounty_mode"] = bool(execution_context.get("bounty_mode"))
 
     metadata["delivery_ready"] = bool(metadata["delivery_ready"]) and resolved_review_state != "on_hold"
     metadata["handoff_ready"] = bool(metadata["handoff_ready"]) and resolved_review_state != "on_hold"
@@ -598,6 +603,7 @@ def create_delivery_bundle(
         "review_state": resolved_review_state,
         "pricing_tier": engagement.get("pricing_tier"),
         "service_tags": engagement.get("service_tags"),
+        "execution_context": metadata.get("execution_context"),
     })
     _write_json(metadata_dir / "deliverable_manifest.json", {
         "scan_id": safe_scan_id,
@@ -607,6 +613,7 @@ def create_delivery_bundle(
         "reports": bundled_reports,
         "summaries": metadata["summaries"],
         "evidence": metadata["evidence"],
+        "execution_context": metadata.get("execution_context"),
     })
     (summaries_dir / "operator_summary.md").write_text(
         _redact_text(_build_operator_summary_text(metadata, bundled_reports)),

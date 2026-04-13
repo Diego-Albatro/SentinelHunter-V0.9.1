@@ -1054,6 +1054,81 @@ def _apply_delivery_remediation(finding):
     return finding
 
 
+def _endpoint_with_tested_value(endpoint, parameter, tested_value):
+    endpoint_text = str(endpoint or "").strip()
+    parameter_text = str(parameter or "id").strip() or "id"
+    if not endpoint_text or tested_value in (None, ""):
+        return endpoint_text
+
+    if f"?{parameter_text}=" in endpoint_text or f"&{parameter_text}=" in endpoint_text:
+        return endpoint_text
+
+    separator = "&" if "?" in endpoint_text else "?"
+    return f"{endpoint_text}{separator}{parameter_text}={tested_value}"
+
+
+def _apply_bounty_poc_context(finding):
+    if not isinstance(finding, dict):
+        return finding
+
+    evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = dict(_safe_dict(finding.get("evidence_summary")))
+    validation_status = str(
+        finding.get("validation_status")
+        or evidence.get("validation_status")
+        or evidence_summary.get("validation_status")
+        or ""
+    ).lower()
+    if validation_status != "validated":
+        return finding
+
+    endpoint = _redact_url_secrets(_preferred_finding_url(finding) or "")
+    parameter = finding.get("parameter") or finding.get("location") or "id"
+    tested_value = _tested_value_for_finding(finding)
+    endpoint_with_param = _endpoint_with_tested_value(endpoint, parameter, tested_value)
+    response_delta = _response_delta_fields(finding)
+    response_summary = {
+        "status_user_a": response_delta.get("status_user_a"),
+        "status_user_b": response_delta.get("status_user_b"),
+        "user_a_length": response_delta.get("user_a_length"),
+        "user_b_length": response_delta.get("user_b_length"),
+        "length_delta": response_delta.get("length_delta"),
+        "similarity": response_delta.get("similarity"),
+    }
+    response_summary = {
+        key: value
+        for key, value in response_summary.items()
+        if value not in (None, "")
+    }
+
+    curl_example = (
+        f"curl -i -X GET \"{endpoint_with_param}\" "
+        "-H \"Authorization: Bearer <USER_A_TOKEN>\""
+    )
+    finding["curl_replay_example"] = _redact_sensitive(curl_example, "curl_replay_example")
+    finding["bounty_poc"] = _redact_sensitive({
+        "submission_mode": "bounty",
+        "affected_endpoint": endpoint_with_param,
+        "title": finding.get("title"),
+        "exploit_scenario": (
+            "Replay the same object-reference request as two authorized test users and compare the "
+            "server-side authorization result before submitting externally."
+        ),
+        "minimal_request": finding.get("request_example") or (
+            f"GET {endpoint_with_param}\n"
+            "Authorization: Bearer <USER_A_TOKEN>"
+        ),
+        "curl_replay": curl_example,
+        "response_comparison": response_summary,
+        "reproduction_steps": finding.get("reproduction_steps") or [],
+    }, "bounty_poc")
+
+    evidence_summary["submission_mode"] = "bounty"
+    evidence_summary["poc_available"] = True
+    finding["evidence_summary"] = evidence_summary
+    return finding
+
+
 def _tested_value_for_finding(finding):
     evidence = _safe_dict(finding.get("evidence"))
     value = _first_present(
@@ -1175,11 +1250,13 @@ def _consolidate_delivery_findings(findings_dicts):
     return list(by_key.values())
 
 
-def _prepare_delivery_findings(findings_dicts):
+def _prepare_delivery_findings(findings_dicts, bounty_mode=False):
     prepared = []
     for finding in findings_dicts:
         _apply_delivery_evidence_context(finding)
         _apply_delivery_remediation(finding)
+        if bounty_mode:
+            _apply_bounty_poc_context(finding)
         prepared.append(finding)
     return _consolidate_delivery_findings(prepared)
 
@@ -1252,7 +1329,7 @@ def _group_findings_by_severity(findings_dicts):
     ]
 
 
-def write_json_report(out_dir, scan_id, target, mode, findings):
+def write_json_report(out_dir, scan_id, target, mode, findings, execution_context=None):
 
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1285,7 +1362,9 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
 
-    findings_dicts = _prepare_delivery_findings(findings_dicts)
+    execution_context = _redact_sensitive(_safe_dict(execution_context), "execution_context")
+    bounty_mode = bool(execution_context.get("bounty_mode"))
+    findings_dicts = _prepare_delivery_findings(findings_dicts, bounty_mode=bounty_mode)
     findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
 
     for index, finding in enumerate(findings_dicts, start=1):
@@ -1302,6 +1381,8 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
         "finding_groups": finding_groups,
         "findings": findings_dicts,
     }
+    if execution_context:
+        payload["execution_context"] = execution_context
 
     path = os.path.join(out_dir, f"report_{scan_id}.json")
 
@@ -1311,7 +1392,7 @@ def write_json_report(out_dir, scan_id, target, mode, findings):
     return path
 
 
-def write_html_report(out_dir, scan_id, target, mode, findings):
+def write_html_report(out_dir, scan_id, target, mode, findings, execution_context=None):
 
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1344,7 +1425,9 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
                 f["severity"] = "Critical"
                 f["title"] = "Broken Object Level Authorization (BOLA)"
 
-    findings_dicts = _prepare_delivery_findings(findings_dicts)
+    execution_context = _redact_sensitive(_safe_dict(execution_context), "execution_context")
+    bounty_mode = bool(execution_context.get("bounty_mode"))
+    findings_dicts = _prepare_delivery_findings(findings_dicts, bounty_mode=bounty_mode)
     findings_dicts = sorted(findings_dicts, key=_finding_sort_key)
 
     for index, finding in enumerate(findings_dicts, start=1):
@@ -1371,6 +1454,14 @@ def write_html_report(out_dir, scan_id, target, mode, findings):
         f"<li><b>Validated auth findings</b>: {esc(summary.get('validated_auth_findings'))}</li>",
         f"<li><b>Delivery ready</b>: {esc(summary.get('delivery_ready'))}</li>",
     ])
+    execution_lines = ""
+    if execution_context:
+        execution_lines = "".join([
+            f"<li><b>Bounty Mode</b>: {esc(execution_context.get('bounty_mode'))}</li>",
+            f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
+            f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
+            f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
+        ])
 
     finding_sections = []
 
@@ -1769,6 +1860,8 @@ font-family: Consolas, "Courier New", monospace;
 <h3>Delivery readiness</h3>
 <ul class="summary-list">{delivery_lines}</ul>
 </div>
+
+{f'<div><h3>Execution context</h3><ul class="summary-list">{execution_lines}</ul></div>' if execution_lines else ''}
 
 </div>
 </div>

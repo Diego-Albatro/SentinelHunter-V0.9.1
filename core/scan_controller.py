@@ -312,17 +312,28 @@ class ScanController:
         max_urls_override=None,
         auth_headers=None,
         auth_cookies=None,
+        extra_headers=None,
         scan_context_label=None,
         auth_context_profiles=None,
-        controlled_execution=False
+        controlled_execution=False,
+        bounty_mode=False,
+        bounty_context=None,
+        request_rate_limit=None
     ):
         self.target = target
         self.profile = profile
         self.controlled_execution = bool(controlled_execution)
+        self.bounty_mode = bool(bounty_mode)
+        self.bounty_context = dict(bounty_context or {})
         self.mode = "quick" if self.controlled_execution else mode.lower()
         self.no_crawl = True if self.controlled_execution else no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
+        self.extra_headers = dict(extra_headers or {})
+        try:
+            self.request_rate_limit = float(request_rate_limit) if request_rate_limit else None
+        except Exception:
+            self.request_rate_limit = None
         if self.controlled_execution:
             self.max_urls_override = 1
         else:
@@ -382,6 +393,12 @@ class ScanController:
     def _apply_auth_context(self, request_engine):
         if request_engine is None:
             return
+
+        try:
+            if self.extra_headers:
+                request_engine.update_headers(dict(self.extra_headers))
+        except Exception:
+            pass
 
         try:
             request_engine.load_cookies("unauth", {}, target=self.target)
@@ -491,6 +508,12 @@ class ScanController:
             verify_ssl=getattr(template_engine, "verify_ssl", False)
         )
         engine.request_context = self._context_label_for_name(context_name)
+
+        try:
+            if self.extra_headers:
+                engine.update_headers(dict(self.extra_headers))
+        except Exception:
+            pass
 
         try:
             context_headers = dict(context_profile.get("headers") or {})
@@ -942,6 +965,11 @@ class ScanController:
                 "mode=quick | crawl=disabled | url_limit=1 | "
                 "pacing=conservative | validation_filtering=active"
             )
+        if self.bounty_mode:
+            log_info(
+                "[BOUNTY] Program-aware safeguards active | "
+                "exact_endpoint_only | low_noise | auth_diff_priority | sanitized_poc_output"
+            )
         log_info(
             f"[AUTH_DIFF] Replay limit for mode '{self.mode}': "
             f"{AUTH_DIFF_REPLAY_LIMITS.get(self.mode, AUTH_DIFF_REPLAY_LIMITS['balanced'])}"
@@ -961,7 +989,10 @@ class ScanController:
         temp_engine = RequestEngine(
             timeout=10,
             retries=0,
-            requests_per_second=1 if self.controlled_execution else 2,
+            requests_per_second=min(
+                1 if self.controlled_execution else 2,
+                self.request_rate_limit or (1 if self.controlled_execution else 2)
+            ),
             proxies=None,
             verify_ssl=False
         )
@@ -1004,7 +1035,12 @@ class ScanController:
         if self.controlled_execution:
             rps = 1
             retries = 0
-            log_info("[SAFE_MODE] Conservative request pacing enforced: 1 rps | retries=0")
+        if self.request_rate_limit:
+            rps = min(rps, self.request_rate_limit)
+        if self.controlled_execution:
+            log_info(f"[SAFE_MODE] Conservative request pacing enforced: {rps:g} rps | retries=0")
+        if self.bounty_mode:
+            log_info(f"[BOUNTY] Effective request pacing ceiling: {rps:g} rps")
 
         log_info(f"[ScanController] Request scaling -> {rps} rps | retries={retries}")
 

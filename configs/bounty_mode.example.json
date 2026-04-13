@@ -1,0 +1,25 @@
+{
+  "scan": {
+    "preset": "bounty-safe",
+    "target": "https://api.example.com/v1/users/123",
+    "bounty_mode": true,
+    "bounty_header": "X-HackerOne-Research: <researcher_username>",
+    "bounty_scope": [
+      "api.example.com",
+      "https://api.example.com/v1"
+    ],
+    "bounty_max_rps": 3,
+    "auth_context_files": {
+      "user_a": "auth_context_user_a.example.json",
+      "user_b": "auth_context_user_b.example.json"
+    },
+    "report_formats": [
+      "json",
+      "html"
+    ],
+    "out_dir": "reports/bounty_mode",
+    "bundle_dir": "delivery_bundles/bounty_mode",
+    "delivery_bundle": true,
+    "export_zip": true
+  }
+}

@@ -277,6 +277,14 @@ def _ask_path(prompt, default=None, required=True, allow_back=True):
         console.print(f"[red]A path is required, or type {'b to go back, ' if allow_back else ''}q to cancel.[/red]")
 
 
+def _ask_optional_text(prompt, default=None, allow_back=True):
+    value = _prompt_text(_nav_prompt(prompt, allow_back=allow_back), default=default)
+    nav_value = _handle_nav_text(value, allow_back=allow_back)
+    if _is_back(nav_value) or _is_cancel(nav_value):
+        return nav_value
+    return nav_value
+
+
 def _select_crawl_mode(allow_back=False, default="1"):
     choice = _ask_choice(
         "Crawl Behavior",
@@ -418,6 +426,10 @@ def _base_scan_config():
         "auth_header": None,
         "auth_cookie": None,
         "auth_label": None,
+        "bounty_mode": False,
+        "bounty_header": None,
+        "bounty_scope": None,
+        "bounty_max_rps": None,
         "out_dir": "reports",
         "auth_context_profiles": None,
     }
@@ -444,6 +456,10 @@ def _render_run_summary(config):
             ("URL limit", config.get("max_urls")),
             ("Crawl", "exact target only" if config.get("no_crawl") else "same-origin crawl enabled"),
             ("Safe mode", "enabled" if config.get("real_target_safe") else "not enabled"),
+            ("Bounty Mode", "enabled" if config.get("bounty_mode") else None),
+            ("Researcher header", "configured" if config.get("bounty_header") else ("not configured" if config.get("bounty_mode") else None)),
+            ("Bounty scope", ", ".join(config.get("bounty_scope") or []) if config.get("bounty_scope") else None),
+            ("Bounty RPS cap", config.get("bounty_max_rps")),
             ("Preset", config.get("engagement_preset")),
             ("Product profile", config.get("product_profile")),
             ("Reports", config.get("report_formats") or "disabled"),
@@ -601,6 +617,96 @@ def _client_delivery_workflow(default_out_dir):
         result = _confirm_or_cancel(config)
         if _is_back(result):
             step = 0
+            continue
+        return result
+
+
+def _bounty_mode_workflow(default_out_dir):
+    state = {
+        "out_dir": default_out_dir,
+        "bounty_max_rps": 3.0,
+    }
+    step = 0
+    while True:
+        if step == 0:
+            target = _ask_target_url(
+                "Bounty/VDP target endpoint",
+                default=state.get("target"),
+                allow_back=True,
+            )
+            if _is_back(target):
+                return BACK
+            if target is None:
+                return None
+            state["target"] = target
+            safe_target_ok, safe_target_reason = _validate_real_target_safe_target(target)
+            if not safe_target_ok:
+                _render_real_target_safe_notice(target, block_reason=safe_target_reason)
+                return None
+            _render_real_target_safe_notice(target)
+            step = 1
+            continue
+
+        if step == 1:
+            researcher_header = _ask_optional_text(
+                "Researcher header (Name: value, blank if not required)",
+                default=state.get("researcher_header"),
+                allow_back=True,
+            )
+            if _is_back(researcher_header):
+                step = 0
+                continue
+            if _is_cancel(researcher_header):
+                return None
+            state["researcher_header"] = researcher_header
+            step = 2
+            continue
+
+        if step == 2:
+            scope_rules = _ask_optional_text(
+                "Allowed bounty scope rules (comma-separated, blank for none)",
+                default=state.get("scope_rules"),
+                allow_back=True,
+            )
+            if _is_back(scope_rules):
+                step = 1
+                continue
+            if _is_cancel(scope_rules):
+                return None
+            state["scope_rules"] = scope_rules
+            step = 3
+            continue
+
+        scope_items = [
+            item.strip()
+            for item in str(state.get("scope_rules") or "").split(",")
+            if item.strip()
+        ]
+        config = _base_scan_config()
+        config.update({
+            "workflow_label": "Bounty / VDP Endpoint Validation",
+            "url": state["target"],
+            "mode": "quick",
+            "mode_label": "bounty-safe quick validation",
+            "crawl": False,
+            "no_crawl": True,
+            "features": "core,auth,misconfig",
+            "max_urls": 1,
+            "real_target_safe": True,
+            "bounty_mode": True,
+            "bounty_header": [state["researcher_header"]] if state.get("researcher_header") else None,
+            "bounty_scope": scope_items or None,
+            "bounty_max_rps": state.get("bounty_max_rps"),
+            "engagement_preset": "bounty-safe",
+            "delivery_bundle": True,
+            "bundle_dir": "delivery_bundles/bounty_mode",
+            "out_dir": state.get("out_dir") or default_out_dir,
+            "review_state": "internal_review",
+            "export_zip": True,
+        })
+        result = _confirm_or_cancel(config, prompt="Start bounty-safe endpoint validation?")
+        if _is_back(result):
+            step = 2
             continue
         return result
 
@@ -1438,6 +1544,7 @@ def launch_scan_wizard(default_out_dir="reports", supported_feature_groups=None)
                 ("5", "Bundle / Workspace Operations"),
                 ("6", "Run Registry Operations"),
                 ("7", "Advanced Custom Scan"),
+                ("8", "Bounty / VDP Endpoint Validation"),
             ],
             "Select workflow",
             default="1",
@@ -1458,8 +1565,10 @@ def launch_scan_wizard(default_out_dir="reports", supported_feature_groups=None)
             result = _bundle_workspace_workflow()
         elif choice == "6":
             result = _run_registry_workflow()
-        else:
+        elif choice == "7":
             result = _advanced_custom_workflow(default_out_dir, supported_feature_groups)
+        else:
+            result = _bounty_mode_workflow(default_out_dir)
 
         if _is_back(result):
             continue

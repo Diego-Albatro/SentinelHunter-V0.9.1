@@ -78,6 +78,7 @@ DEFAULT_FEATURE_GROUPS = {
     "advanced"
 }
 SUPPORTED_REPORT_FORMATS = {"json", "html"}
+BOUNTY_SAFE_MAX_RPS = 3.0
 ENGAGEMENT_PRESETS = {
     "auth-validation": {
         "mode": "balanced",
@@ -113,6 +114,17 @@ ENGAGEMENT_PRESETS = {
         "no_crawl": True,
         "max_urls": 1,
         "features": "core,misconfig",
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": True,
+    },
+    "bounty-safe": {
+        "mode": "quick",
+        "real_target_safe": True,
+        "bounty_mode": True,
+        "no_crawl": True,
+        "max_urls": 1,
+        "features": "core,auth,misconfig",
         "report": True,
         "report_formats": "json,html",
         "delivery_bundle": True,
@@ -186,6 +198,9 @@ def apply_engagement_preset(args, raw_name):
     if preset.get("real_target_safe"):
         args.real_target_safe = True
 
+    if preset.get("bounty_mode"):
+        args.bounty_mode = True
+
     if not getattr(args, "mode", None) and preset.get("mode"):
         args.mode = str(preset.get("mode")).lower()
 
@@ -203,6 +218,9 @@ def apply_engagement_preset(args, raw_name):
 
     if not getattr(args, "delivery_bundle", False) and preset.get("delivery_bundle") is not None:
         args.delivery_bundle = bool(preset.get("delivery_bundle"))
+
+    if getattr(args, "bounty_max_rps", None) is None and preset.get("bounty_max_rps") is not None:
+        args.bounty_max_rps = float(preset.get("bounty_max_rps"))
 
     if not getattr(args, "crawl", False) and not getattr(args, "no_crawl", False):
         if preset.get("no_crawl") is not None:
@@ -258,6 +276,18 @@ def apply_product_profile(args, profile):
 
     if not getattr(args, "real_target_safe", False) and profile.get("real_target_safe") is not None:
         args.real_target_safe = bool(profile.get("real_target_safe"))
+
+    if not getattr(args, "bounty_mode", False) and profile.get("bounty_mode") is not None:
+        args.bounty_mode = bool(profile.get("bounty_mode"))
+
+    if not getattr(args, "bounty_header", None) and profile.get("bounty_header"):
+        args.bounty_header = _config_auth_headers(profile.get("bounty_header"))
+
+    if not getattr(args, "bounty_scope", None) and profile.get("bounty_scope"):
+        args.bounty_scope = [str(item) for item in _config_list(profile.get("bounty_scope")) if str(item or "").strip()]
+
+    if getattr(args, "bounty_max_rps", None) is None and profile.get("bounty_max_rps") is not None:
+        args.bounty_max_rps = float(profile.get("bounty_max_rps"))
 
     return args
 
@@ -629,6 +659,47 @@ def apply_scan_config(args, scan_config, config_path):
             else str(service_tags)
         )
 
+    bounty_section = scan_config.get("bounty") if isinstance(scan_config.get("bounty"), dict) else {}
+    if not getattr(args, "bounty_mode", False):
+        bounty_mode_value = (
+            scan_config.get("bounty_mode")
+            if scan_config.get("bounty_mode") is not None
+            else bounty_section.get("enabled")
+        )
+        if bounty_mode_value is not None:
+            args.bounty_mode = _coerce_config_bool(bounty_mode_value)
+
+    if not getattr(args, "bounty_header", None):
+        bounty_headers = (
+            scan_config.get("bounty_header")
+            or scan_config.get("bounty_researcher_header")
+            or scan_config.get("researcher_header")
+            or bounty_section.get("headers")
+            or bounty_section.get("header")
+            or bounty_section.get("researcher_header")
+        )
+        args.bounty_header = _config_auth_headers(bounty_headers)
+
+    if not getattr(args, "bounty_scope", None):
+        bounty_scope = (
+            scan_config.get("bounty_scope")
+            or scan_config.get("scope_rules")
+            or scan_config.get("allowed_scope")
+            or bounty_section.get("scope")
+            or bounty_section.get("scope_rules")
+            or bounty_section.get("allowed_scope")
+        )
+        args.bounty_scope = _normalize_bounty_scope_items(bounty_scope)
+
+    if getattr(args, "bounty_max_rps", None) is None:
+        bounty_rps = (
+            scan_config.get("bounty_max_rps")
+            if scan_config.get("bounty_max_rps") is not None
+            else bounty_section.get("max_rps")
+        )
+        if bounty_rps is not None:
+            args.bounty_max_rps = float(bounty_rps)
+
     if not getattr(args, "export_zip", False):
         export_zip_value = scan_config.get("export_zip")
         if export_zip_value is not None:
@@ -735,6 +806,123 @@ def apply_real_target_safe_overrides(args):
     args.crawl = False
     args.max_urls = 1
     return args
+
+
+def _normalize_bounty_scope_items(raw_value):
+    items = []
+    for item in _config_list(raw_value):
+        if isinstance(item, dict):
+            value = item.get("value") or item.get("scope") or item.get("host") or item.get("root")
+        else:
+            value = item
+        value_text = str(value or "").strip()
+        if value_text:
+            items.append(value_text)
+    return items
+
+
+def _bounty_scope_matches(parsed_target, raw_scope):
+    scope = str(raw_scope or "").strip()
+    if not scope:
+        return False
+
+    target_host = str(parsed_target.hostname or "").lower()
+    target_path = parsed_target.path or "/"
+    if not target_host:
+        return False
+
+    parsed_scope = urlparse(scope if "://" in scope else f"//{scope}")
+    scope_host = str(parsed_scope.hostname or parsed_scope.netloc or scope).lower()
+    scope_path = parsed_scope.path or ""
+
+    if "/" in scope_host:
+        scope_host, scope_path_from_host = scope_host.split("/", 1)
+        scope_path = f"/{scope_path_from_host}"
+
+    host_matches = False
+    if scope_host.startswith("*."):
+        base_host = scope_host[2:]
+        host_matches = target_host == base_host or target_host.endswith(f".{base_host}")
+    else:
+        host_matches = target_host == scope_host
+
+    if not host_matches:
+        return False
+
+    if scope_path and scope_path != "/":
+        normalized_scope_path = scope_path.rstrip("/")
+        return target_path == normalized_scope_path or target_path.startswith(f"{normalized_scope_path}/")
+
+    return True
+
+
+def validate_bounty_scope(target, scope_rules):
+    rules = _normalize_bounty_scope_items(scope_rules)
+    if not rules:
+        return True, "accepted"
+
+    parsed = urlparse(str(target or "").strip())
+    for rule in rules:
+        if _bounty_scope_matches(parsed, rule):
+            return True, "accepted"
+
+    return (
+        False,
+        "Target is outside the configured bounty scope. Provide an exact in-scope endpoint or update the allowed scope rules."
+    )
+
+
+def _coerce_bounty_rps(value):
+    if value in (None, ""):
+        return BOUNTY_SAFE_MAX_RPS
+    try:
+        parsed_value = float(value)
+    except Exception:
+        parsed_value = BOUNTY_SAFE_MAX_RPS
+    if parsed_value <= 0:
+        parsed_value = BOUNTY_SAFE_MAX_RPS
+    return min(parsed_value, BOUNTY_SAFE_MAX_RPS)
+
+
+def apply_bounty_mode_overrides(args):
+    args.bounty_mode = True
+    args.real_target_safe = True
+    args.mode = "quick"
+    args.no_crawl = True
+    args.crawl = False
+    args.max_urls = 1
+    args.bounty_max_rps = _coerce_bounty_rps(getattr(args, "bounty_max_rps", None))
+
+    if not getattr(args, "features", None):
+        args.features = "core,auth,misconfig"
+    if not getattr(args, "report", False):
+        args.report = True
+    if not getattr(args, "report_formats", None):
+        args.report_formats = "json,html"
+    if not getattr(args, "delivery_bundle", False):
+        args.delivery_bundle = True
+    if not getattr(args, "engagement_preset", None):
+        args.engagement_preset = "bounty-safe"
+
+    return args
+
+
+def _bounty_report_context(args):
+    if not getattr(args, "bounty_mode", False):
+        return None
+
+    return {
+        "bounty_mode": True,
+        "preset": getattr(args, "engagement_preset", None),
+        "safe_mode": bool(getattr(args, "real_target_safe", False)),
+        "crawl_enabled": not bool(getattr(args, "no_crawl", False)),
+        "max_urls": getattr(args, "max_urls", None),
+        "researcher_header_configured": bool(getattr(args, "bounty_header", None)),
+        "scope_rules": list(getattr(args, "bounty_scope", None) or []),
+        "request_rate_limit_rps": getattr(args, "bounty_max_rps", None),
+        "targeting": "exact endpoint only",
+        "validation_focus": "auth-diff, BOLA/IDOR, and high-signal endpoint validation",
+    }
 
 
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
@@ -879,9 +1067,13 @@ def run_scan(
     max_urls_override=None,
     auth_headers=None,
     auth_cookies=None,
+    extra_headers=None,
     scan_context_label="Unauthenticated",
     auth_context_profiles=None,
-    controlled_execution=False
+    controlled_execution=False,
+    bounty_mode=False,
+    bounty_context=None,
+    request_rate_limit=None
 ):
     if auth_context_profiles is None:
         try:
@@ -900,9 +1092,13 @@ def run_scan(
         max_urls_override=max_urls_override,
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
+        extra_headers=extra_headers,
         scan_context_label=scan_context_label,
         auth_context_profiles=auth_context_profiles,
-        controlled_execution=controlled_execution
+        controlled_execution=controlled_execution,
+        bounty_mode=bounty_mode,
+        bounty_context=bounty_context,
+        request_rate_limit=request_rate_limit
     )
     scan_id, results = controller.run()
     workflow_context = {
@@ -916,7 +1112,9 @@ def run_scan(
         "auth_diff_compared_endpoints": int(
             getattr(controller, "auth_diff_compared_endpoints", 0) or 0
         ),
-        "controlled_execution": bool(getattr(controller, "controlled_execution", False))
+        "controlled_execution": bool(getattr(controller, "controlled_execution", False)),
+        "bounty_mode": bool(getattr(controller, "bounty_mode", False)),
+        "bounty_context": dict(getattr(controller, "bounty_context", {}) or {})
     }
     return scan_id, results, workflow_context
 
@@ -3047,6 +3245,33 @@ def main():
     )
 
     scan_parser.add_argument(
+        "--bounty-mode",
+        action="store_true",
+        help=(
+            "Enable low-noise bug bounty/VDP execution: narrow endpoint only, quick mode, "
+            "crawl disabled, high-signal validation, and bounty-ready PoC output."
+        )
+    )
+
+    scan_parser.add_argument(
+        "--bounty-header",
+        action="append",
+        help="Apply a program-required researcher header, e.g. 'X-HackerOne-Research: <username>'"
+    )
+
+    scan_parser.add_argument(
+        "--bounty-scope",
+        action="append",
+        help="Allowed bounty scope rule. Supports exact hosts, wildcard hosts like '*.example.com', or approved roots."
+    )
+
+    scan_parser.add_argument(
+        "--bounty-max-rps",
+        type=float,
+        help="Bounty Mode request-rate ceiling. Values above 3 rps are capped in Bounty Mode."
+    )
+
+    scan_parser.add_argument(
         "--enable-modules",
         action="store_true",
         help="Compatibility alias for including the optional external module layer"
@@ -3227,11 +3452,50 @@ def main():
                 args.bundle_dir = str(engagement_manifest.get("bundle_dir"))
             if engagement_manifest.get("out_dir") and getattr(args, "out_dir", "reports") == "reports":
                 args.out_dir = str(engagement_manifest.get("out_dir"))
+            bounty_section = engagement_manifest.get("bounty") if isinstance(engagement_manifest.get("bounty"), dict) else {}
+            if not getattr(args, "bounty_mode", False):
+                bounty_mode_value = (
+                    engagement_manifest.get("bounty_mode")
+                    if engagement_manifest.get("bounty_mode") is not None
+                    else bounty_section.get("enabled")
+                )
+                if bounty_mode_value is not None:
+                    args.bounty_mode = _coerce_config_bool(bounty_mode_value)
+            if not getattr(args, "bounty_header", None):
+                bounty_headers = (
+                    engagement_manifest.get("bounty_header")
+                    or engagement_manifest.get("researcher_header")
+                    or bounty_section.get("headers")
+                    or bounty_section.get("header")
+                    or bounty_section.get("researcher_header")
+                )
+                args.bounty_header = _config_auth_headers(bounty_headers)
+            if not getattr(args, "bounty_scope", None):
+                bounty_scope = (
+                    engagement_manifest.get("bounty_scope")
+                    or engagement_manifest.get("scope_rules")
+                    or engagement_manifest.get("allowed_scope")
+                    or bounty_section.get("scope")
+                    or bounty_section.get("scope_rules")
+                    or bounty_section.get("allowed_scope")
+                )
+                args.bounty_scope = _normalize_bounty_scope_items(bounty_scope)
+            if getattr(args, "bounty_max_rps", None) is None:
+                bounty_rps = (
+                    engagement_manifest.get("bounty_max_rps")
+                    if engagement_manifest.get("bounty_max_rps") is not None
+                    else bounty_section.get("max_rps")
+                )
+                if bounty_rps is not None:
+                    args.bounty_max_rps = float(bounty_rps)
         else:
             engagement_manifest = None
             engagement_manifest_path = None
     except ValueError as exc:
         parser.error(str(exc))
+
+    if getattr(args, "bounty_mode", False):
+        apply_bounty_mode_overrides(args)
 
     license_status = LicenseManager().get_status(update_last_seen=True)
     if not license_status.valid:
@@ -3291,6 +3555,25 @@ def main():
         )
         return 1
 
+    if getattr(args, "bounty_mode", False):
+        bounty_scope_ok, bounty_scope_reason = validate_bounty_scope(
+            args.url,
+            getattr(args, "bounty_scope", None)
+        )
+        if not bounty_scope_ok:
+            RESULTS_CONSOLE.print(
+                Panel(
+                    "\n".join([
+                        bounty_scope_reason,
+                        "Bounty Mode only runs against explicitly allowed program scope.",
+                        "Use --bounty-scope api.example.com or --bounty-scope https://api.example.com/v1/ for approved targets."
+                    ]),
+                    title="Bounty Scope Blocked",
+                    border_style="red"
+                )
+            )
+            return 1
+
     if getattr(args, "real_target_safe", False):
         safe_target_ok, safe_target_reason = validate_real_target_safe_target(args.url)
         if not safe_target_ok:
@@ -3320,12 +3603,25 @@ def main():
             report_formats.insert(0, "json")
         auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
         auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
+        bounty_headers = resolve_auth_headers(getattr(args, "bounty_header", None))
     except ValueError as exc:
         parser.error(str(exc))
 
     modules_enabled = args.enable_modules or (
         selected_feature_groups is not None and "modules" in selected_feature_groups
     )
+    if getattr(args, "bounty_mode", False) and modules_enabled:
+        RESULTS_CONSOLE.print(
+            Panel(
+                "\n".join([
+                    "Bounty Mode blocks the optional module layer because it can expand request volume and payload behavior.",
+                    "Run without --enable-modules / features=modules, or use a normal authorized scan outside Bounty Mode."
+                ]),
+                title="Bounty Mode Guardrail",
+                border_style="red"
+            )
+        )
+        return 1
     scan_context_label = build_scan_context_label(
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
@@ -3362,6 +3658,14 @@ def main():
             "target=narrow-endpoint | mode=quick | crawl=disabled | "
             "url_limit=1 | validation_filtering=active"
         )
+    if getattr(args, "bounty_mode", False):
+        log_info(
+            "[BOUNTY] Bounty Mode active | "
+            "target=exact-endpoint | crawl=disabled | max_urls=1 | "
+            f"rps_cap={getattr(args, 'bounty_max_rps', BOUNTY_SAFE_MAX_RPS)} | "
+            f"researcher_header={'configured' if bounty_headers else 'not_configured'} | "
+            f"scope_rules={len(getattr(args, 'bounty_scope', None) or [])}"
+        )
 
 
     # -----------------------------
@@ -3376,9 +3680,13 @@ def main():
         max_urls_override=getattr(args, "max_urls", None),
         auth_headers=auth_headers,
         auth_cookies=auth_cookies,
+        extra_headers=bounty_headers,
         scan_context_label=scan_context_label,
         auth_context_profiles=getattr(args, "auth_context_profiles", None),
-        controlled_execution=getattr(args, "real_target_safe", False)
+        controlled_execution=getattr(args, "real_target_safe", False),
+        bounty_mode=getattr(args, "bounty_mode", False),
+        bounty_context=_bounty_report_context(args),
+        request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
@@ -3521,7 +3829,8 @@ def main():
                     scan_id=scan_id,
                     target=args.url,
                     mode=args.mode,
-                    findings=findings_list
+                    findings=findings_list,
+                    execution_context=_bounty_report_context(args)
                 )
                 report_paths["json"] = json_path
                 log_info(f"[Report] JSON saved: {json_path}")
@@ -3532,7 +3841,8 @@ def main():
                     scan_id=scan_id,
                     target=args.url,
                     mode=args.mode,
-                    findings=findings_list
+                    findings=findings_list,
+                    execution_context=_bounty_report_context(args)
                 )
                 report_paths["html"] = html_path
                 log_info(f"[Report] HTML saved: {html_path}")
@@ -3555,6 +3865,7 @@ def main():
                     pricing_tier=getattr(args, "pricing_tier", None),
                     service_tags=getattr(args, "service_tags", None),
                     export_zip=getattr(args, "export_zip", False),
+                    execution_context=_bounty_report_context(args),
                 )
                 log_info(
                     "[Delivery] Bundle ready: "
