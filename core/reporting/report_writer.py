@@ -65,6 +65,65 @@ def _finding_location(finding_dict):
     return finding_dict.get("parameter") or ""
 
 
+def _url_specificity_score(value):
+    text = str(value or "").strip()
+    if not text:
+        return (-1, -1, -1, 0)
+
+    try:
+        split = urlsplit(text)
+        path = split.path or ""
+        has_query = 1 if split.query else 0
+    except Exception:
+        path = text.split("?", 1)[0]
+        has_query = 1 if "?" in text else 0
+
+    segments = len([segment for segment in path.split("/") if segment])
+    is_specific_path = 0 if path in ("", "/") else 1
+    return (is_specific_path, segments, has_query, len(text))
+
+
+def _field_value(source, key):
+    if isinstance(source, dict):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def _dict_field(source, key):
+    value = _field_value(source, key)
+    return value if isinstance(value, dict) else {}
+
+
+def _preferred_finding_url(finding):
+    candidates = []
+
+    def add_candidate(value, priority):
+        text = str(value or "").strip()
+        if text:
+            candidates.append((_url_specificity_score(text), priority, text))
+
+    evidence = _dict_field(finding, "evidence")
+    evidence_summary = _dict_field(finding, "evidence_summary")
+    evidence_structured = _dict_field(finding, "evidence_structured")
+
+    add_candidate(_field_value(finding, "affected_url"), 80)
+    add_candidate(_field_value(finding, "endpoint"), 70)
+    add_candidate(evidence_summary.get("affected_endpoint"), 65)
+    add_candidate(evidence_summary.get("endpoint"), 64)
+    add_candidate(evidence_structured.get("affected_endpoint"), 63)
+    add_candidate(evidence_structured.get("endpoint"), 62)
+    add_candidate(evidence.get("affected_url"), 61)
+    add_candidate(evidence.get("affected_endpoint"), 60)
+    add_candidate(evidence.get("endpoint"), 59)
+    add_candidate(evidence.get("url"), 58)
+    add_candidate(_field_value(finding, "url"), 50)
+
+    if not candidates:
+        return ""
+
+    return max(candidates, key=lambda item: (item[0], item[1]))[2]
+
+
 def _finding_to_dict(f):
     """
     Normalizes either:
@@ -78,7 +137,7 @@ def _finding_to_dict(f):
     if isinstance(f, dict):
         vuln_type = f.get("vuln_type") or f.get("type") or "unknown"
         severity = f.get("severity") or "unknown"
-        url = f.get("url") or ""
+        url = _preferred_finding_url(f)
         parameter = f.get("parameter") or ""
         confidence = f.get("confidence")
         risk_score = f.get("risk_score")
@@ -211,7 +270,7 @@ def _finding_to_dict(f):
 
     vuln_type = getattr(f, "vuln_type", None) or getattr(f, "type", None) or "unknown"
     severity = getattr(f, "severity", "unknown") or "unknown"
-    url = getattr(f, "url", "") or ""
+    url = _preferred_finding_url(f)
     parameter = getattr(f, "parameter", "") or ""
     confidence = getattr(f, "confidence", None)
     risk_score = getattr(f, "risk_score", None)
@@ -497,13 +556,7 @@ def format_auth_finding(finding):
     similarity = finding.get("similarity") or evidence.get("similarity")
     length_delta = finding.get("length_delta") or evidence.get("length_delta")
 
-    endpoint = (
-        finding.get("url")
-        or finding.get("affected_url")
-        or finding.get("endpoint")
-        or ""
-    )
-    endpoint_text = str(endpoint or "")
+    endpoint_text = str(_preferred_finding_url(finding) or "")
     finding["endpoint"] = endpoint_text
     finding["url"] = endpoint_text
     finding["affected_url"] = endpoint_text
@@ -607,7 +660,7 @@ def format_auth_finding(finding):
         evidence = {}
 
     evidence_structured = {
-        "endpoint": finding.get("url"),
+        "endpoint": _preferred_finding_url(finding),
         "tested_value": evidence.get("tested_value"),
         "status": evidence.get("status"),
         "status_user_a": evidence.get("status_user_a"),
@@ -856,12 +909,7 @@ def _apply_delivery_evidence_context(finding):
     evidence = _safe_dict(finding.get("evidence"))
     evidence_summary = dict(_safe_dict(finding.get("evidence_summary")))
     evidence_structured = dict(_safe_dict(finding.get("evidence_structured")))
-    endpoint = str(
-        finding.get("affected_url")
-        or finding.get("endpoint")
-        or finding.get("url")
-        or ""
-    )
+    endpoint = str(_preferred_finding_url(finding) or "")
     parameter = finding.get("parameter") or finding.get("location")
     validation_status = _first_present(
         finding.get("validation_status"),

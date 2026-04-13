@@ -3144,15 +3144,6 @@ def main():
     )
 
     if len(sys.argv) == 1:
-        startup_license_status = LicenseManager().get_status()
-        if not startup_license_status.valid:
-            log_info(
-                f"[License] {startup_license_status.message} "
-                "Interactive launcher blocked before scan setup."
-            )
-            _render_license_requirement(startup_license_status)
-            return 1
-
         args = launch_scan_wizard(
             default_out_dir="reports",
             supported_feature_groups=sorted(SUPPORTED_FEATURE_GROUPS)
@@ -3258,7 +3249,15 @@ def main():
     if getattr(args, "real_target_safe", False):
         apply_real_target_safe_overrides(args)
     elif not args.mode:
-        args.mode = select_mode()
+        selected_mode = select_mode()
+        if selected_mode is None:
+            return 0
+        if isinstance(selected_mode, dict):
+            args.mode = selected_mode.get("mode")
+            if getattr(args, "max_urls", None) is None and selected_mode.get("max_urls") is not None:
+                args.max_urls = int(selected_mode.get("max_urls"))
+        else:
+            args.mode = selected_mode
 
     if not args.url:
         parser.error("scan requires -u/--url or a config file with 'target' or 'url'.")
