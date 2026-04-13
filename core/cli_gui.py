@@ -1,4 +1,5 @@
 import argparse
+import textwrap
 from urllib.parse import urlparse
 
 from rich.console import Console
@@ -14,8 +15,97 @@ STANDARD_MODE_URL_LIMITS = {
 }
 DEFAULT_REGISTRY_PATH = ".sentinelhunter/run_registry.json"
 DEFAULT_PROFILES_FILE = "configs/product_profiles.json"
+COMPACT_TERMINAL_WIDTH = 72
 BACK = object()
 CANCEL = object()
+
+
+def _terminal_width():
+    try:
+        width = int(getattr(console.size, "width", 0) or 0)
+    except Exception:
+        width = 80
+    return width if width > 0 else 80
+
+
+def _is_compact_layout():
+    return _terminal_width() < COMPACT_TERMINAL_WIDTH
+
+
+def _split_long_token(value, width):
+    token = str(value or "")
+    if len(token) <= width:
+        return [token]
+
+    parts = []
+    remaining = token
+    separators = ("/", "\\", "?", "&", "=", ".")
+    while len(remaining) > width:
+        split_at = max(
+            remaining.rfind(separator, 1, width + 1)
+            for separator in separators
+        )
+        if split_at >= 6:
+            split_at += 1
+        else:
+            split_at = width
+        parts.append(remaining[:split_at])
+        remaining = remaining[split_at:]
+
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def _wrap_display_lines(value, width=None):
+    wrap_width = max(int(width or (_terminal_width() - 4)), 20)
+    lines = []
+    for raw_line in str(value or "").splitlines() or [""]:
+        if raw_line == "":
+            lines.append("")
+            continue
+        wrapped = textwrap.wrap(
+            raw_line,
+            width=wrap_width,
+            break_long_words=False,
+            break_on_hyphens=False,
+            replace_whitespace=False,
+        )
+        for line in wrapped or [""]:
+            if len(line) > wrap_width:
+                lines.extend(_split_long_token(line, wrap_width))
+            else:
+                lines.append(line)
+    return lines
+
+
+def _print_menu_option(key, label):
+    wrapped = _wrap_display_lines(label, width=max(_terminal_width() - 6, 20))
+    console.print(f"[{key}] {wrapped[0]}", markup=False)
+    for line in wrapped[1:]:
+        console.print(f"    {line}", markup=False)
+
+
+def _render_message_block(title, lines, border_style="cyan"):
+    if not _is_compact_layout():
+        console.print(
+            Panel(
+                "\n".join(str(line) for line in lines),
+                title=title,
+                border_style=border_style,
+            )
+        )
+        return
+
+    style = "bold yellow" if border_style == "yellow" else "bold cyan"
+    console.print()
+    console.print(title, style=style)
+    for line in lines:
+        if line == "":
+            console.print()
+            continue
+        for wrapped_line in _wrap_display_lines(line, width=max(_terminal_width() - 2, 20)):
+            console.print(wrapped_line, markup=False)
 
 
 def _prompt_text(prompt, default=None, **kwargs):
@@ -52,7 +142,7 @@ def _handle_nav_text(value, allow_back=True):
 def _ask_choice(title, options, prompt, default="1", allow_back=True):
     console.print(f"\n[bold cyan]{title}[/bold cyan]\n")
     for key, label in options:
-        console.print(f"[{key}] {label}", markup=False)
+        _print_menu_option(key, label)
     if allow_back:
         console.print("[b] Back", markup=False)
     console.print("[q] Cancel", markup=False)
@@ -218,17 +308,18 @@ def _requires_broad_scan_confirmation(config):
 
 
 def _confirm_broad_scan_scope():
-    console.print(
-        Panel(
-            "You selected a root or broad target with crawl discovery and an expanded scan strategy.\n"
-            "This may perform active testing across multiple discovered URLs.\n\n"
-            "Continue only if:\n"
-            "- you are authorized to test the full scope\n"
-            "- broader crawling is intended\n"
+    _render_message_block(
+        "Broad Scan Confirmation",
+        [
+            "You selected a root or broad target with crawl discovery and an expanded scan strategy.",
+            "This may perform active testing across multiple discovered URLs.",
+            "",
+            "Continue only if:",
+            "- you are authorized to test the full scope",
+            "- broader crawling is intended",
             "- this is not a controlled endpoint-only validation run",
-            title="Broad Scan Confirmation",
-            border_style="yellow",
-        )
+        ],
+        border_style="yellow",
     )
     return _ask_confirm("Proceed?", default=False)
 
@@ -254,12 +345,10 @@ def _render_real_target_safe_notice(target, block_reason=None):
             "Incompatible choices such as deep mode and crawl discovery will not be requested.",
         ])
 
-    console.print(
-        Panel(
-            "\n".join(lines),
-            title="Real-Target-Safe Restrictions",
-            border_style="yellow" if block_reason else "cyan",
-        )
+    _render_message_block(
+        "Real-Target-Safe Restrictions",
+        lines,
+        border_style="yellow" if block_reason else "cyan",
     )
 
 
@@ -440,10 +529,6 @@ def _namespace(config):
 
 
 def _render_run_summary(config):
-    table = Table(show_header=False, box=None, pad_edge=False)
-    table.add_column(style="bold cyan")
-    table.add_column(overflow="fold")
-
     rows = [
         ("Workflow", config.get("workflow_label")),
         ("Operation", config.get("operation_label")),
@@ -482,9 +567,27 @@ def _render_run_summary(config):
             ("Profiles file", config.get("profiles_file")),
         ])
 
-    for label, value in rows:
-        if value is not None and value != "":
-            table.add_row(label, str(value))
+    visible_rows = [
+        (label, str(value))
+        for label, value in rows
+        if value is not None and value != ""
+    ]
+
+    if _is_compact_layout():
+        console.print()
+        console.print("Run Summary", style="bold cyan")
+        for label, value in visible_rows:
+            console.print(f"{label}:", style="bold cyan")
+            for wrapped_line in _wrap_display_lines(value, width=max(_terminal_width() - 4, 20)):
+                console.print(f"  {wrapped_line}", markup=False)
+        return
+
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(style="bold cyan")
+    table.add_column(overflow="fold")
+
+    for label, value in visible_rows:
+        table.add_row(label, value)
 
     console.print(Panel(table, title="Run Summary", border_style="cyan"))
 
@@ -1524,13 +1627,13 @@ def _run_registry_workflow():
 def launch_scan_wizard(default_out_dir="reports", supported_feature_groups=None):
     supported_feature_groups = supported_feature_groups or []
 
-    console.print(
-        Panel(
-            "[bold cyan]SentinelHunter Operations Console[/bold cyan]\n"
-            "Choose a workflow. SentinelHunter will apply safe defaults and show a concise run summary.\n"
-            "Type [bold]b[/bold] to go back or [bold]q[/bold] to cancel where shown.",
-            border_style="cyan",
-        )
+    _render_message_block(
+        "SentinelHunter Operations Console",
+        [
+            "Choose a workflow. SentinelHunter will apply safe defaults and show a concise run summary.",
+            "Type b to go back or q to cancel where shown.",
+        ],
+        border_style="cyan",
     )
 
     while True:

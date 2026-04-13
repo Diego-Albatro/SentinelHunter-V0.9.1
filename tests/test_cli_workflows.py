@@ -84,6 +84,80 @@ class CliWorkflowTests(unittest.TestCase):
         self.assertIn("Run Summary", rendered)
         self.assertNotIn("Effective Scan Configuration", rendered)
 
+    def test_layout_mode_selects_compact_for_narrow_terminal(self):
+        buffer = io.StringIO()
+        test_console = Console(file=buffer, force_terminal=False, width=60)
+
+        with patch.object(cli_gui, "console", test_console):
+            self.assertTrue(cli_gui._is_compact_layout())
+
+    def test_layout_mode_selects_standard_for_wide_terminal(self):
+        buffer = io.StringIO()
+        test_console = Console(file=buffer, force_terminal=False, width=120)
+
+        with patch.object(cli_gui, "console", test_console):
+            self.assertFalse(cli_gui._is_compact_layout())
+
+    def test_run_summary_uses_stacked_compact_layout_for_narrow_terminal(self):
+        buffer = io.StringIO()
+        test_console = Console(file=buffer, force_terminal=False, width=42)
+        config = cli_gui._base_scan_config()
+        config.update({
+            "workflow_label": "Quick Endpoint Validation",
+            "url": "https://api.example.com/v1/accounts/very-long-resource-identifier/path/that/should/wrap?id=1234567890",
+            "mode": "quick",
+            "mode_label": "quick endpoint validation",
+            "max_urls": 1,
+            "no_crawl": True,
+            "real_target_safe": True,
+        })
+
+        with patch.object(cli_gui, "console", test_console):
+            cli_gui._render_run_summary(config)
+
+        rendered = buffer.getvalue()
+        self.assertIn("Run Summary", rendered)
+        self.assertIn("Target:", rendered)
+        self.assertIn("very-long-resource", rendered)
+        self.assertNotIn("Effective Scan Configuration", rendered)
+        self.assertNotIn("╭", rendered)
+        self.assertNotIn("│", rendered)
+
+    def test_restriction_notice_uses_compact_layout_for_narrow_terminal(self):
+        buffer = io.StringIO()
+        test_console = Console(file=buffer, force_terminal=False, width=44)
+
+        with patch.object(cli_gui, "console", test_console):
+            cli_gui._render_real_target_safe_notice(
+                "https://example.com/",
+                block_reason="Root or bare-domain targets are blocked because real-target-safe mode requires a narrow endpoint.",
+            )
+
+        rendered = buffer.getvalue()
+        self.assertIn("Real-Target-Safe Restrictions", rendered)
+        self.assertIn("quick mode", rendered)
+        self.assertIn("Target blocked", rendered)
+        self.assertNotIn("╭", rendered)
+        self.assertNotIn("│", rendered)
+
+    def test_long_menu_option_wraps_in_narrow_terminal(self):
+        buffer = io.StringIO()
+        test_console = Console(file=buffer, force_terminal=False, width=38)
+
+        with patch.object(cli_gui, "console", test_console), \
+             patch.object(cli_gui.Prompt, "ask", return_value="q"):
+            choice = cli_gui._ask_choice(
+                "Bundle Operations",
+                [("1", "Inspect a very long delivery bundle path under workspace_exports/client_delivery_package.zip")],
+                "Select bundle operation",
+            )
+
+        rendered = buffer.getvalue()
+        self.assertTrue(cli_gui._is_cancel(choice))
+        self.assertIn("Bundle Operations", rendered)
+        self.assertIn("workspace_exports", rendered)
+        self.assertIn("\n    ", rendered)
+
     def test_ask_path_reprompts_on_empty_required_input(self):
         buffer = io.StringIO()
         test_console = Console(file=buffer, force_terminal=False, width=120)
