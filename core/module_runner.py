@@ -22,16 +22,24 @@ from core.modules.privilege_engine import PrivilegeEngineModule
 # OPTIONAL LICENSE SUPPORT (SAFE ADDITION)
 # ---------------------------------------------------------
 
-def _is_pro_license():
+def _module_access_policy():
     """
     Safe license check.
     If license manager is missing or fails, fallback to free mode.
     """
     try:
         from core.license_manager import LicenseManager
-        return LicenseManager().is_paid()
+        return LicenseManager().get_module_access_policy()
     except Exception:
-        return False
+        return {
+            "mode": "Unlicensed",
+            "module_access": "Core + selected safe modules",
+            "full_access": False
+        }
+
+
+def _is_pro_license():
+    return _module_access_policy().get("full_access", False)
 
 
 class ModuleRunner:
@@ -86,12 +94,14 @@ class ModuleRunner:
         self._current_findings = []
         findings = self._current_findings
 
-        is_pro = _is_pro_license()
+        access_policy = _module_access_policy()
+        is_pro = access_policy.get("full_access", False)
 
-        if is_pro:
-            log_info("[ModuleRunner] Pro license detected — running full module set")
-        else:
-            log_info("[ModuleRunner] Free mode — running limited module set")
+        log_info(
+            "[ModuleRunner] License mode: "
+            f"{access_policy.get('mode', 'Unlicensed')} | "
+            f"Module access: {access_policy.get('module_access', 'Core + selected safe modules')}"
+        )
 
         # -----------------------------------------------------
         # FREE MODULES (always run)

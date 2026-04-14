@@ -750,6 +750,8 @@ SENSITIVE_KEY_MARKERS = (
     "session",
     "api_key",
     "apikey",
+    "license_key",
+    "raw_key",
     "password",
     "credential",
 )
@@ -1456,12 +1458,22 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
     ])
     execution_lines = ""
     if execution_context:
-        execution_lines = "".join([
-            f"<li><b>Bounty Mode</b>: {esc(execution_context.get('bounty_mode'))}</li>",
-            f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
-            f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
-            f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
-        ])
+        execution_items = []
+        if any(execution_context.get(key) for key in ("license_mode", "license_tier", "license_state", "module_access")):
+            execution_items.extend([
+                f"<li><b>License mode</b>: {esc(execution_context.get('license_mode'))}</li>",
+                f"<li><b>License tier</b>: {esc(execution_context.get('license_tier') or '-')}</li>",
+                f"<li><b>License state</b>: {esc(execution_context.get('license_state'))}</li>",
+                f"<li><b>Module access</b>: {esc(execution_context.get('module_access'))}</li>",
+            ])
+        if "bounty_mode" in execution_context:
+            execution_items.extend([
+                f"<li><b>Bounty Mode</b>: {esc(execution_context.get('bounty_mode'))}</li>",
+                f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
+                f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
+                f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
+            ])
+        execution_lines = "".join(execution_items)
 
     finding_sections = []
 

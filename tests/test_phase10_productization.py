@@ -60,6 +60,18 @@ def _manifest():
     }
 
 
+def _license_execution_context():
+    return {
+        "license_mode": "tester",
+        "license_tier": "tester",
+        "license_state": "valid",
+        "license_id": "TEST-****",
+        "expires_at": "2026-05-01T00:00:00Z",
+        "module_access": "Core + selected safe modules",
+        "license_key": "SHLK1.secret-license-key",
+    }
+
+
 def _make_bundle(temp_path, scan_id="phase10-run"):
     report_dir = temp_path / "reports"
     bundle_dir = temp_path / "bundles"
@@ -70,6 +82,7 @@ def _make_bundle(temp_path, scan_id="phase10-run"):
         target=target,
         mode="quick",
         findings=[_finding()],
+        execution_context=_license_execution_context(),
     )
     html_path = write_html_report(
         out_dir=report_dir,
@@ -77,6 +90,7 @@ def _make_bundle(temp_path, scan_id="phase10-run"):
         target=target,
         mode="quick",
         findings=[_finding()],
+        execution_context=_license_execution_context(),
     )
     return create_delivery_bundle(
         bundle_dir=bundle_dir,
@@ -92,6 +106,7 @@ def _make_bundle(temp_path, scan_id="phase10-run"):
         review_state="approved_for_client",
         service_tags="phase10,registry",
         export_zip=True,
+        execution_context=_license_execution_context(),
     )
 
 
@@ -118,8 +133,12 @@ class Phase10ProductizationTests(unittest.TestCase):
             self.assertEqual(len(filtered), 1)
             self.assertEqual(detail["review_state"], "approved_for_client")
             self.assertTrue(detail["safe_mode"])
+            self.assertEqual(detail["license_mode"], "tester")
+            self.assertEqual(detail["license_tier"], "tester")
+            self.assertEqual(detail["execution_context"]["license_id"], "TEST-****")
             self.assertTrue(Path(detail["primary_artifact_path"]).exists())
             self.assertNotIn("secret-token", registry_text)
+            self.assertNotIn("SHLK1", registry_text)
 
     def test_registry_export_import_dashboard_and_cleanup_are_safe(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -18,6 +18,8 @@ SENSITIVE_KEY_MARKERS = (
     "session",
     "api_key",
     "apikey",
+    "license_key",
+    "raw_key",
     "password",
     "credential",
 )
@@ -426,6 +428,7 @@ def _build_runbook_text(metadata):
 
 def _build_operator_summary_text(metadata, report_paths):
     primary_report = report_paths.get("html") or report_paths.get("json") or "reports/"
+    execution_context = _safe_dict(metadata.get("execution_context"))
     return "\n".join([
         "# SentinelHunter Delivery Bundle",
         "",
@@ -437,6 +440,9 @@ def _build_operator_summary_text(metadata, report_paths):
         f"- Mode: {metadata.get('mode')}",
         f"- Real-target-safe mode: {metadata.get('safe_mode')}",
         f"- Crawl enabled: {metadata.get('crawl_enabled')}",
+        f"- License mode: {execution_context.get('license_mode') or '-'}",
+        f"- License tier: {execution_context.get('license_tier') or '-'}",
+        f"- Module access: {execution_context.get('module_access') or '-'}",
         f"- Total findings: {metadata.get('summary', {}).get('total', 0)}",
         f"- Validated findings: {metadata.get('validated_findings', 0)}",
         f"- Validated auth findings: {metadata.get('validated_auth_findings', 0)}",
@@ -447,6 +453,7 @@ def _build_operator_summary_text(metadata, report_paths):
         "",
         "Review `reports/` first, then use `evidence/` for concise proof-point summaries.",
         "Auth material, cookies, bearer tokens, and secret-like values are redacted from this bundle.",
+        "License context is limited to sanitized mode/tier/state metadata and never includes raw license keys.",
         "",
     ])
 
@@ -476,6 +483,7 @@ def _build_readme_text(metadata):
         f"- Preset: {metadata.get('preset') or 'none'}",
         f"- Review state: {metadata.get('review_state')}",
         f"- Delivery ready: {metadata.get('delivery_ready')}",
+        f"- License mode: {_safe_dict(metadata.get('execution_context')).get('license_mode') or '-'}",
         "",
         "Do not add raw credentials, cookies, bearer tokens, or unsanitized traffic captures to this bundle.",
         "",
@@ -588,7 +596,9 @@ def create_delivery_bundle(
         },
         "handoff_ready": bool(bundled_reports.get("json")) and bool(summary),
     }
-    execution_context = _redact_sensitive(_safe_dict(execution_context))
+    execution_context = _redact_sensitive(
+        _safe_dict(execution_context) or _safe_dict(sanitized_payload.get("execution_context"))
+    )
     if execution_context:
         metadata["execution_context"] = execution_context
         metadata["bounty_mode"] = bool(execution_context.get("bounty_mode"))

@@ -42,6 +42,8 @@ class LicenseUxTests(unittest.TestCase):
         self.assertIn("License Status", result.stdout)
         self.assertIn("MISSING", result.stdout)
         self.assertIn("Tester (no license found)", result.stdout)
+        self.assertIn("Module access", result.stdout)
+        self.assertIn("Scan blocked until license activation", result.stdout)
         self.assertIn("sentinelhunter license activate <key>", result.stdout)
 
     def test_license_activate_invalid_key_is_clear(self):
@@ -78,6 +80,7 @@ class LicenseUxTests(unittest.TestCase):
             self.assertEqual(status.returncode, 0)
             self.assertIn("DEV", status.stdout)
             self.assertIn("Development/Test", status.stdout)
+            self.assertIn("Full optional module set", status.stdout)
 
     def test_issue_dev_output_is_structured_and_backward_compatible(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -156,6 +159,7 @@ class LicenseUxTests(unittest.TestCase):
             self.assertIn("VALID", status.stdout)
             self.assertIn("Mode            Tester", status.stdout)
             self.assertIn("TESTER", status.stdout)
+            self.assertIn("Core + selected safe modules", status.stdout)
 
     def test_issue_tester_output_supports_duration_alias_and_json_export(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -197,6 +201,88 @@ class LicenseUxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Duration must be a positive number of days", result.stdout)
 
+    def test_issue_paid_output_supports_private_customer_delivery(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            output_path = Path(temp_dir) / "paid-license.json"
+            issued = self._run_license(
+                [
+                    "issue-paid",
+                    "--customer", "Example Customer",
+                    "--tier", "private",
+                    "--duration", "365d",
+                    "--output", str(output_path),
+                ],
+                env,
+            )
+
+            self.assertEqual(issued.returncode, 0)
+            self.assertIn("Paid/Private License", issued.stdout)
+            self.assertIn("License type", issued.stdout)
+            self.assertIn("Paid/Private", issued.stdout)
+            self.assertIn("Example Customer", issued.stdout)
+            self.assertIn("PRIVATE", issued.stdout)
+            self.assertIn("Full Key: SHLK1.", issued.stdout)
+            self.assertTrue(output_path.exists())
+
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["license_type"], "Paid/Private")
+            self.assertEqual(payload["tier"], "private")
+            self.assertEqual(payload["name"], "Example Customer")
+            self.assertTrue(str(payload["license_id"]).startswith("PRIV-"))
+            self.assertTrue(payload["key"].startswith("SHLK1."))
+
+    def test_issue_paid_plain_output_remains_script_friendly(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            issued = self._run_license(
+                [
+                    "issue-paid",
+                    "--customer", "Plain Customer",
+                    "--tier", "commercial",
+                    "--duration", "90d",
+                    "--plain",
+                ],
+                self._env_for_license_dir(Path(temp_dir)),
+            )
+
+        self.assertEqual(issued.returncode, 0)
+        self.assertTrue(issued.stdout.strip().startswith("SHLK1."))
+        self.assertNotIn("Paid/Private License", issued.stdout)
+
+    def test_paid_private_key_activates_as_licensed_full_access(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            issued = self._run_license(
+                [
+                    "issue-paid",
+                    "--customer", "Paid Customer",
+                    "--tier", "enterprise",
+                    "--duration", "365d",
+                    "--plain",
+                ],
+                env,
+            )
+            self.assertEqual(issued.returncode, 0)
+            key = issued.stdout.strip()
+
+            activated = self._run_license(["activate", key], env)
+            self.assertEqual(activated.returncode, 0)
+            self.assertIn("VALID", activated.stdout)
+            self.assertIn("Mode            Licensed", activated.stdout)
+            self.assertIn("ENTERPRISE", activated.stdout)
+            self.assertIn("Full optional module set", activated.stdout)
+
+            env[LicenseManager.ENV_VAR] = key
+            status = LicenseManager(env=env).get_status()
+            context = LicenseManager(env=env).get_license_context(status)
+
+        self.assertEqual(status.state, "valid")
+        self.assertEqual(status.tier, "enterprise")
+        self.assertEqual(context["license_mode"], "licensed")
+        self.assertEqual(context["license_tier"], "enterprise")
+        self.assertEqual(context["license_id"], "ENT-****")
+        self.assertTrue(LicenseManager(env=env).is_paid())
+
     def test_license_manager_duration_alias_sets_expected_expiry(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             manager = LicenseManager(env=self._env_for_license_dir(Path(temp_dir)))
@@ -222,6 +308,48 @@ class LicenseUxTests(unittest.TestCase):
         self.assertEqual(status.tier, "tester")
         self.assertFalse(is_paid)
 
+    def test_tester_module_access_is_limited_but_useful(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            manager = LicenseManager(env=env)
+            key, _ = manager.issue_tester_key(tester="Private Beta Tester", days_valid=14)
+            env[manager.ENV_VAR] = key
+
+            policy = LicenseManager(env=env).get_module_access_policy()
+
+        self.assertEqual(policy["mode"], "Tester")
+        self.assertEqual(policy["module_access"], "Core + selected safe modules")
+        self.assertFalse(policy["full_access"])
+
+    def test_license_context_is_sanitized_and_lifecycle_oriented(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            manager = LicenseManager(env=env)
+            key, _ = manager.issue_tester_key(tester="Private Beta Tester", days_valid=14)
+            env[manager.ENV_VAR] = key
+
+            context = LicenseManager(env=env).get_license_context()
+
+        self.assertEqual(context["license_mode"], "tester")
+        self.assertEqual(context["license_tier"], "tester")
+        self.assertEqual(context["license_state"], "valid")
+        self.assertEqual(context["license_id"], "TEST-****")
+        self.assertEqual(context["module_access"], "Core + selected safe modules")
+        self.assertNotIn("SHLK1", json.dumps(context))
+
+    def test_dev_module_access_remains_full(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            manager = LicenseManager(env=env)
+            key, _ = manager.issue_development_key(customer="Dev Access", tier="pro", days_valid=7)
+            env[manager.ENV_VAR] = key
+
+            policy = LicenseManager(env=env).get_module_access_policy()
+
+        self.assertEqual(policy["mode"], "Development/Test")
+        self.assertEqual(policy["module_access"], "Full optional module set")
+        self.assertTrue(policy["full_access"])
+
     def test_paid_pro_license_behavior_still_works(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             env = self._env_for_license_dir(Path(temp_dir))
@@ -240,11 +368,23 @@ class LicenseUxTests(unittest.TestCase):
 
             status = LicenseManager(env=env).get_status()
             is_paid = LicenseManager(env=env).is_paid()
+            policy = LicenseManager(env=env).get_module_access_policy(status)
 
         self.assertTrue(status.valid)
         self.assertEqual(status.state, "valid")
         self.assertEqual(status.tier, "pro")
         self.assertTrue(is_paid)
+        self.assertEqual(policy["module_access"], "Full optional module set")
+        self.assertTrue(policy["full_access"])
+
+    def test_missing_license_module_access_is_blocked(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = LicenseManager(env=self._env_for_license_dir(Path(temp_dir)))
+            policy = manager.get_module_access_policy()
+
+        self.assertEqual(policy["mode"], "Unlicensed")
+        self.assertEqual(policy["module_access"], "Scan blocked until license activation")
+        self.assertFalse(policy["full_access"])
 
     def test_license_manager_normalizes_expired_state(self):
         with tempfile.TemporaryDirectory() as temp_dir:

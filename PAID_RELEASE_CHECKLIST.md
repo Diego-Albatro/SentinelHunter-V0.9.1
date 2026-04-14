@@ -1,6 +1,8 @@
 # Paid Release Checklist
 
-Use this checklist when preparing a paid SentinelHunter delivery.
+Use this checklist when preparing a paid/private SentinelHunter customer delivery. Private tester onboarding is handled separately in `docs/tester_access.md`.
+
+Use `docs/paid_private_access.md` as the paid/private access policy reference.
 
 ## 1. Confirm The Release Version
 
@@ -38,7 +40,15 @@ Include:
 
 ## 5. Prepare The Customer License
 
-- generate or issue the customer license key through the approved internal process
+- generate or issue the customer license key through the approved internal process:
+
+```bash
+sentinelhunter license issue-paid --customer "Customer Name" --tier pro --duration 365d --output issued/customer-name-pro.json
+```
+
+- use a paid/private tier such as `pro`, `private`, `commercial`, or `enterprise`; do not use tester keys for paid customer delivery
+- confirm activation shows `Mode: Licensed`
+- confirm module access shows `Full optional module set`
 - verify the license activates successfully before delivery
 - share the license key separately from the package files
 

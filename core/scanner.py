@@ -163,7 +163,7 @@ def _should_suppress_banner(argv):
     return (
         len(argv) >= 4 and
         argv[1] == "license" and
-        argv[2] in ("issue-dev", "issue-tester") and
+        argv[2] in ("issue-dev", "issue-tester", "issue-paid") and
         "--plain" in argv[3:]
     )
 
@@ -923,6 +923,18 @@ def _bounty_report_context(args):
         "targeting": "exact endpoint only",
         "validation_focus": "auth-diff, BOLA/IDOR, and high-signal endpoint validation",
     }
+
+
+def _scan_execution_context(args, license_context=None):
+    execution_context = {}
+    if isinstance(license_context, dict):
+        execution_context.update(license_context)
+
+    bounty_context = _bounty_report_context(args)
+    if isinstance(bounty_context, dict):
+        execution_context.update(bounty_context)
+
+    return execution_context or None
 
 
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
@@ -2558,9 +2570,11 @@ def _render_license_status(status, title="License Status"):
         mode = "Unlicensed"
 
     display_state = "VALID" if state == "tester" else state.upper()
+    access_policy = LicenseManager().get_module_access_policy(status)
 
     status_table.add_row("Status", display_state)
     status_table.add_row("Mode", mode)
+    status_table.add_row("Module access", access_policy.get("module_access", "Core + selected safe modules"))
     if status.tier:
         status_table.add_row("Tier", status.tier.upper())
     if status.expires_at:
@@ -2764,6 +2778,50 @@ def _handle_license_command(args):
             "For private evaluation only",
             "Tester",
             "Tester",
+            payload,
+            raw_key,
+            output_path=output_path,
+        )
+        return 0
+
+    if args.license_command == "issue-paid":
+        try:
+            raw_key, payload = manager.issue_paid_key(
+                customer=args.customer,
+                tier=args.tier,
+                days_valid=_resolve_issue_duration(args)
+            )
+        except ValueError as exc:
+            RESULTS_CONSOLE.print(
+                Panel(
+                    str(exc),
+                    title="Paid/Private License",
+                    border_style="red"
+                )
+            )
+            return 1
+
+        try:
+            output_path = _write_issued_license_metadata(
+                getattr(args, "output", None),
+                "Paid/Private",
+                payload,
+                raw_key,
+            )
+        except OSError as exc:
+            RESULTS_CONSOLE.print(Panel(str(exc), title="Paid/Private License", border_style="red"))
+            return 1
+
+        if args.plain:
+            sys.stdout.write(raw_key)
+            sys.stdout.write("\n")
+            return 0
+
+        _render_issued_license(
+            "Paid/Private License",
+            "For paid/private customer delivery",
+            "Paid/Private",
+            "Customer",
             payload,
             raw_key,
             output_path=output_path,
@@ -3114,6 +3172,7 @@ def main():
             "  sentinelhunter license status\n"
             "  sentinelhunter license issue-dev --customer \"Local Test\"\n"
             "  sentinelhunter license issue-tester --tester \"Private Tester\"\n"
+            "  sentinelhunter license issue-paid --customer \"Customer Name\" --tier pro\n"
             "  sentinelhunter license activate <key>\n"
             "  sentinelhunter scan -u https://target.com -m balanced --print-findings\n"
             "  sentinelhunter scan -u https://target.com --no-crawl --features core,misconfig\n"
@@ -3233,6 +3292,45 @@ def main():
         help="Print only the generated tester key"
     )
     issue_tester_parser.add_argument(
+        "--output",
+        help="Optional JSON path for generated key metadata"
+    )
+
+    issue_paid_parser = license_subparsers.add_parser(
+        "issue-paid",
+        help="Issue a paid/private customer key",
+        description=(
+            "Issue an offline paid/private customer license key.\n"
+            "Use this for pro, private, commercial, or enterprise customer delivery."
+        ),
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    issue_paid_parser.add_argument(
+        "--customer",
+        required=True,
+        help="Customer or organization label for the paid/private license"
+    )
+    issue_paid_parser.add_argument(
+        "--tier",
+        choices=sorted(LicenseManager.PAID_TIERS),
+        default="pro",
+        help="Paid/private tier to encode: pro, private, commercial, or enterprise"
+    )
+    issue_paid_parser.add_argument(
+        "--days-valid",
+        default=365,
+        help="Number of days before the paid/private license expires; accepts values such as 365 or 365d (default: 365)"
+    )
+    issue_paid_parser.add_argument(
+        "--duration",
+        help="Duration alias for --days-valid, such as 30d, 90d, or 365d"
+    )
+    issue_paid_parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Print only the generated paid/private key"
+    )
+    issue_paid_parser.add_argument(
         "--output",
         help="Optional JSON path for generated key metadata"
     )
@@ -3671,11 +3769,20 @@ def main():
     if getattr(args, "bounty_mode", False):
         apply_bounty_mode_overrides(args)
 
-    license_status = LicenseManager().get_status(update_last_seen=True)
+    license_manager = LicenseManager()
+    license_status = license_manager.get_status(update_last_seen=True)
     if not license_status.valid:
         log_info(f"[License] {license_status.message} Scan blocked before execution.")
         _render_license_requirement(license_status)
         return 1
+    license_policy = license_manager.get_module_access_policy(license_status)
+    license_context = license_manager.get_license_context(license_status)
+    log_info(
+        "[License] Mode: "
+        f"{license_policy.get('mode', 'Licensed')} | "
+        f"Tier: {license_context.get('license_tier') or '-'} | "
+        f"Module access: {license_policy.get('module_access', 'Core + selected safe modules')}"
+    )
 
     set_verbose(getattr(args, "verbose", False))
     log_info(f"[DEBUG] Running scanner from: {__file__}")
@@ -3997,6 +4104,7 @@ def main():
             from core.reporting.report_writer import write_json_report, write_html_report
 
             report_paths = {}
+            execution_context = _scan_execution_context(args, license_context)
             if "json" in report_formats:
                 json_path = write_json_report(
                     out_dir=args.out_dir,
@@ -4004,7 +4112,7 @@ def main():
                     target=args.url,
                     mode=args.mode,
                     findings=findings_list,
-                    execution_context=_bounty_report_context(args)
+                    execution_context=execution_context
                 )
                 report_paths["json"] = json_path
                 log_info(f"[Report] JSON saved: {json_path}")
@@ -4016,7 +4124,7 @@ def main():
                     target=args.url,
                     mode=args.mode,
                     findings=findings_list,
-                    execution_context=_bounty_report_context(args)
+                    execution_context=execution_context
                 )
                 report_paths["html"] = html_path
                 log_info(f"[Report] HTML saved: {html_path}")
@@ -4039,7 +4147,7 @@ def main():
                     pricing_tier=getattr(args, "pricing_tier", None),
                     service_tags=getattr(args, "service_tags", None),
                     export_zip=getattr(args, "export_zip", False),
-                    execution_context=_bounty_report_context(args),
+                    execution_context=execution_context,
                 )
                 log_info(
                     "[Delivery] Bundle ready: "

@@ -1,5 +1,9 @@
 # Private Install Guide
 
+This guide is for paid/private customer delivery. Private testers should use `docs/tester_access.md` instead.
+
+For paid/private access policy and key issuance guidance, see `docs/paid_private_access.md`.
+
 This package is delivered privately and is not installed from a public package index.
 
 Before you start:
@@ -37,8 +41,8 @@ sentinelhunter license activate "<your-license-key>"
 
 Checkpoint:
 
-- the output shows `License activated successfully.`
-- private testers may receive a tester key; this should activate normally and show `Mode: Tester`
+- the output shows the license is valid
+- paid/private customer licenses should show the agreed tier, such as `PRO`, `PRIVATE`, `COMMERCIAL`, or `ENTERPRISE`
 
 ## 3. Confirm License Status
 
@@ -50,8 +54,9 @@ sentinelhunter license status
 
 Checkpoint:
 
-- the status shows `valid`
+- the status shows `VALID`
 - the output shows your license details such as tier and license ID
+- module access matches the paid/private tier policy
 
 ## 4. Verify The CLI
 

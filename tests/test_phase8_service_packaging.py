@@ -61,6 +61,18 @@ def _validated_auth_finding():
     }
 
 
+def _license_execution_context():
+    return {
+        "license_mode": "tester",
+        "license_tier": "tester",
+        "license_state": "valid",
+        "license_id": "TEST-****",
+        "expires_at": "2026-05-01T00:00:00Z",
+        "module_access": "Core + selected safe modules",
+        "license_key": "SHLK1.secret-license-key",
+    }
+
+
 class Phase8ServicePackagingTests(unittest.TestCase):
     def test_known_preset_resolves_and_invalid_preset_fails_clearly(self):
         name, preset = resolve_engagement_preset("client_delivery")
@@ -132,6 +144,7 @@ class Phase8ServicePackagingTests(unittest.TestCase):
                 target="https://api.example.com/v1/users?id=2&access_token=secret-token",
                 mode="quick",
                 findings=[finding],
+                execution_context=_license_execution_context(),
             )
             html_path = write_html_report(
                 out_dir=reports_dir,
@@ -139,6 +152,7 @@ class Phase8ServicePackagingTests(unittest.TestCase):
                 target="https://api.example.com/v1/users?id=2&access_token=secret-token",
                 mode="quick",
                 findings=[finding],
+                execution_context=_license_execution_context(),
             )
 
             bundle_info = create_delivery_bundle(
@@ -155,9 +169,11 @@ class Phase8ServicePackagingTests(unittest.TestCase):
 
             bundle_root = Path(bundle_info["bundle_path"])
             metadata = json.loads((bundle_root / "run_metadata" / "metadata.json").read_text(encoding="utf-8"))
+            service_metadata = json.loads((bundle_root / "run_metadata" / "service_metadata.json").read_text(encoding="utf-8"))
             evidence = json.loads((bundle_root / "evidence" / "auth_diff_evidence.json").read_text(encoding="utf-8"))
             bundled_report_text = (bundle_root / "reports" / Path(json_path).name).read_text(encoding="utf-8")
             bundled_html_text = (bundle_root / "reports" / Path(html_path).name).read_text(encoding="utf-8")
+            report_payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
 
             self.assertTrue((bundle_root / "README.md").exists())
             self.assertTrue((bundle_root / "summaries" / "operator_summary.md").exists())
@@ -171,12 +187,20 @@ class Phase8ServicePackagingTests(unittest.TestCase):
             self.assertEqual(metadata["suppressed_findings"], 2)
             self.assertEqual(metadata["validated_auth_findings"], 1)
             self.assertTrue(metadata["handoff_ready"])
+            self.assertEqual(report_payload["execution_context"]["license_mode"], "tester")
+            self.assertEqual(report_payload["execution_context"]["license_state"], "valid")
+            self.assertEqual(report_payload["execution_context"]["license_key"], "<REDACTED>")
+            self.assertEqual(metadata["execution_context"]["license_mode"], "tester")
+            self.assertEqual(service_metadata["execution_context"]["license_tier"], "tester")
             self.assertEqual(evidence[0]["response_delta"]["length_delta"], 6700)
             self.assertIn("access_token=<REDACTED>", metadata["target"])
             self.assertNotIn("secret-token", json.dumps(metadata))
+            self.assertNotIn("SHLK1", json.dumps(report_payload))
+            self.assertNotIn("SHLK1", json.dumps(metadata))
             self.assertNotIn("eyJhbGci", bundled_report_text)
             self.assertNotIn("secret-session", bundled_report_text)
             self.assertNotIn("secret-token", bundled_html_text)
+            self.assertIn("License mode", bundled_html_text)
 
 
 if __name__ == "__main__":

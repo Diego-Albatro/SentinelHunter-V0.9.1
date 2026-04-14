@@ -79,6 +79,12 @@ def _entry_from_metadata(bundle_path, metadata):
     bundle_root = Path(bundle_path)
     primary_artifact = metadata.get("primary_artifact") or ""
     primary_artifact_path = str(bundle_root / primary_artifact) if primary_artifact else ""
+    execution_context = metadata.get("execution_context") if isinstance(metadata.get("execution_context"), dict) else {}
+    license_context = {
+        key: execution_context.get(key)
+        for key in ("license_mode", "license_tier", "license_state", "license_id", "expires_at", "module_access")
+        if execution_context.get(key) not in (None, "")
+    }
 
     return _redact_sensitive({
         "run_id": metadata.get("scan_id"),
@@ -99,6 +105,11 @@ def _entry_from_metadata(bundle_path, metadata):
         "validated_auth_findings": int(metadata.get("validated_auth_findings") or 0),
         "suppressed_findings": int(metadata.get("suppressed_findings") or 0),
         "archive_path": metadata.get("archive_path"),
+        "license_mode": license_context.get("license_mode"),
+        "license_tier": license_context.get("license_tier"),
+        "license_state": license_context.get("license_state"),
+        "module_access": license_context.get("module_access"),
+        "execution_context": license_context,
         "client_name": (metadata.get("engagement") or {}).get("client_name"),
         "project_name": (metadata.get("engagement") or {}).get("project_name"),
         "service_tags": (metadata.get("commercial") or {}).get("service_tags") or [],

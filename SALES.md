@@ -20,6 +20,7 @@ It combines passive analysis, active validation, and enrichment into one workflo
 - WAF-aware retry behavior on selected validation paths
 - Clean terminal output with JSON and HTML reporting
 - License-based usage for private paid distribution
+- Separate tester access path for controlled private evaluation
 
 ## Who It Is For
 
@@ -59,6 +60,17 @@ Suggested launch pricing:
 
 Adjust pricing to match your current sales channel and support commitment.
 
+## Access Tiers
+
+Paid/private delivery should use one of the paid tiers documented in `docs/paid_private_access.md`:
+
+- `pro`
+- `private`
+- `commercial`
+- `enterprise`
+
+Tester access remains a separate evaluation path and should not be presented as paid entitlement.
+
 ## Practical Positioning
 
 SentinelHunter is built for practical usage on real authorized targets. The focus is not on generating the largest number of alerts. The focus is on producing cleaner, more useful output with validation-driven scanning and lower false-positive noise.
@@ -67,10 +79,12 @@ If your current workflow involves losing time to noisy scanner output, SentinelH
 
 ## Get Access
 
-To purchase or request access, use your current private sales or contact channel and provide:
+To purchase paid/private access, use your current private sales or contact channel and provide:
 
 - your preferred plan
 - your delivery email or secure contact method
 - whether you need wheel-only delivery or source delivery as well
 
 After purchase, the delivery package should include the release artifact, install guide, and license key.
+
+Private tester access is a separate evaluation path and should use the tester onboarding instructions in `docs/tester_access.md`.

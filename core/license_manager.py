@@ -41,6 +41,15 @@ class LicenseManager:
     PAID_TIERS = {"pro", "enterprise", "commercial", "private"}
     TESTER_TIERS = {"tester"}
     STATUS_STATES = {"valid", "missing", "invalid", "expired", "dev", "tester"}
+    PAID_TIER_LICENSE_PREFIXES = {
+        "commercial": "COMM",
+        "enterprise": "ENT",
+        "private": "PRIV",
+        "pro": "PRO",
+    }
+    MODULE_ACCESS_CORE_LABEL = "Core + selected safe modules"
+    MODULE_ACCESS_FULL_LABEL = "Full optional module set"
+    MODULE_ACCESS_BLOCKED_LABEL = "Scan blocked until license activation"
     SIGNING_KEY = b"sentinelhunter-license-v1-offline"
     STATE_FILENAME = "license.state.json"
 
@@ -473,6 +482,34 @@ class LicenseManager:
 
         return self.build_key(payload), payload
 
+    def issue_paid_key(self, customer, tier="pro", days_valid=365):
+        normalized_customer = str(customer or "").strip()
+        normalized_tier = str(tier or "").strip().lower()
+
+        if not normalized_customer:
+            raise ValueError("Customer name is required for a paid/private license.")
+
+        if normalized_tier not in self.PAID_TIERS:
+            raise ValueError(
+                "Unsupported paid tier. Choose one of: "
+                f"{', '.join(sorted(self.PAID_TIERS))}"
+            )
+
+        days_valid = self._parse_days_valid(days_valid)
+        issued_at = self._now()
+        license_prefix = self.PAID_TIER_LICENSE_PREFIXES.get(normalized_tier, "PAID")
+        payload = {
+            "product": self.PRODUCT_NAME,
+            "license_id": f"{license_prefix}-{uuid4().hex[:12].upper()}",
+            "tier": normalized_tier,
+            "customer": normalized_customer,
+            "issued_at": self._format_timestamp(issued_at),
+            "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
+            "issued_by": "paid-private"
+        }
+
+        return self.build_key(payload), payload
+
     def has_valid_license(self):
         return self.get_status(update_last_seen=True).valid
 
@@ -483,5 +520,77 @@ class LicenseManager:
         return status.tier or "free"
 
     def is_paid(self):
-        status = self.get_status()
-        return status.valid and status.tier in self.PAID_TIERS
+        return self.get_module_access_policy().get("full_access", False)
+
+    def _mask_license_id(self, license_id):
+        text = str(license_id or "").strip()
+        if not text:
+            return ""
+        if "-" in text:
+            return f"{text.split('-', 1)[0]}-****"
+        if len(text) <= 4:
+            return "****"
+        return f"{text[:4]}****"
+
+    def get_license_context(self, status=None):
+        status = status or self.get_status()
+        policy = self.get_module_access_policy(status)
+        state = str(getattr(status, "state", "") or status.reason or "").lower()
+        tier = str(status.tier or "").lower()
+
+        if state == "tester" or tier in self.TESTER_TIERS:
+            mode = "tester"
+        elif state == "dev":
+            mode = "dev"
+        elif status.valid:
+            mode = "licensed"
+        else:
+            mode = "unlicensed"
+
+        return {
+            "license_mode": mode,
+            "license_tier": tier or "",
+            "license_state": "valid" if status.valid else (state or "invalid"),
+            "license_id": self._mask_license_id(status.license_id),
+            "expires_at": status.expires_at or "",
+            "module_access": policy.get("module_access", self.MODULE_ACCESS_CORE_LABEL),
+        }
+
+    def get_module_access_policy(self, status=None):
+        status = status or self.get_status()
+        state = str(getattr(status, "state", "") or status.reason or "").lower()
+        tier = str(status.tier or "").lower()
+
+        if not status.valid:
+            return {
+                "mode": "Unlicensed",
+                "module_access": self.MODULE_ACCESS_BLOCKED_LABEL,
+                "full_access": False
+            }
+
+        if state == "tester" or tier in self.TESTER_TIERS:
+            return {
+                "mode": "Tester",
+                "module_access": self.MODULE_ACCESS_CORE_LABEL,
+                "full_access": False
+            }
+
+        if state == "dev":
+            return {
+                "mode": "Development/Test",
+                "module_access": self.MODULE_ACCESS_FULL_LABEL,
+                "full_access": True
+            }
+
+        if tier in self.PAID_TIERS:
+            return {
+                "mode": str(tier or "licensed").upper(),
+                "module_access": self.MODULE_ACCESS_FULL_LABEL,
+                "full_access": True
+            }
+
+        return {
+            "mode": "Licensed",
+            "module_access": self.MODULE_ACCESS_CORE_LABEL,
+            "full_access": False
+        }

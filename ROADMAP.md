@@ -217,3 +217,9 @@ The next task is to use the Phase 9 service-operations workflow with one real or
 The [Key & Access Roadmap](docs/key_access_roadmap.md) tracks licensing, private tester access, key issuance, access-tier policy, and future paid distribution readiness.
 
 This roadmap is intentionally separate from the completed engineering phases. It acknowledges the existing offline license manager, active CLI license commands, scan-path license gating, module-runner free/pro behavior, and private paid-release docs, then defines how those pieces should evolve into a tester-friendly and commercially usable access model.
+
+Access documentation is split by audience:
+
+- private testers: [Tester Access](docs/tester_access.md)
+- paid/private customers: [Paid / Private Access](docs/paid_private_access.md) and [Private Install Guide](PRIVATE_INSTALL.md)
+- release operators: [Private Release Guide](PRIVATE_RELEASE.md) and [Paid Release Checklist](PAID_RELEASE_CHECKLIST.md)
