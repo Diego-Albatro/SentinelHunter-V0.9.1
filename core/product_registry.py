@@ -1,6 +1,7 @@
 import html
 import json
 import shutil
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,15 @@ def _parse_timestamp(value):
 
 def _registry_path(path=None):
     return Path(path or DEFAULT_REGISTRY_PATH)
+
+
+def _bundled_default_path(path):
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if not bundle_root:
+        return None
+
+    candidate = Path(bundle_root) / Path(path)
+    return candidate if candidate.exists() else None
 
 
 def _safe_bool(value):
@@ -296,6 +306,11 @@ def cleanup_candidates(
 
 def load_product_profiles(path=None):
     profile_path = Path(path or DEFAULT_PRODUCT_PROFILES_PATH)
+    requested_default = path in (None, "") or Path(str(path)) == DEFAULT_PRODUCT_PROFILES_PATH
+    if not profile_path.exists() and requested_default:
+        bundled_path = _bundled_default_path(DEFAULT_PRODUCT_PROFILES_PATH)
+        if bundled_path:
+            profile_path = bundled_path
     if not profile_path.exists():
         raise ValueError(f"Product profiles file not found: {profile_path}")
     payload = _read_json(profile_path)

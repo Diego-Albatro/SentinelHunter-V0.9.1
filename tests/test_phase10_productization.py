@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core.product_registry import (
     cleanup_candidates,
@@ -10,6 +12,7 @@ from core.product_registry import (
     get_run,
     import_registry,
     list_runs,
+    load_product_profiles,
     read_registry,
     register_bundle,
     resolve_product_profile,
@@ -206,6 +209,36 @@ class Phase10ProductizationTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "Unknown product profile"):
                 resolve_product_profile("missing", profiles_path)
+
+    def test_product_profiles_fall_back_to_bundled_pyinstaller_resource(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            bundled_profiles = temp_path / "configs" / "product_profiles.json"
+            bundled_profiles.parent.mkdir(parents=True)
+            bundled_profiles.write_text(
+                json.dumps({
+                    "profiles": {
+                        "packaged-profile": {
+                            "preset": "api-endpoint-review",
+                            "delivery_bundle": True,
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            work_dir = temp_path / "clean_workdir"
+            work_dir.mkdir()
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(work_dir)
+                with mock.patch("core.product_registry.sys._MEIPASS", str(temp_path), create=True):
+                    profiles, loaded_path = load_product_profiles()
+            finally:
+                os.chdir(previous_cwd)
+
+            self.assertIn("packaged-profile", profiles)
+            self.assertEqual(loaded_path, bundled_profiles)
 
 
 if __name__ == "__main__":
