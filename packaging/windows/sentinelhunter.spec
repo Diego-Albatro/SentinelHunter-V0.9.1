@@ -3,8 +3,20 @@
 from pathlib import Path
 
 import rich._unicode_data
+from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).parents[1]
+
+REQUESTS_HIDDENIMPORTS = [
+    "requests",
+    "requests.adapters",
+    "requests.sessions",
+    "requests.models",
+    "urllib3",
+    "urllib3.util",
+    "charset_normalizer",
+    "certifi",
+]
 
 
 def collect_files(source_root, destination):
@@ -25,6 +37,17 @@ def collect_tree(relative_source, destination):
 
 
 datas = []
+binaries = []
+hiddenimports = list(REQUESTS_HIDDENIMPORTS)
+
+for package_name in ("requests", "urllib3", "charset_normalizer", "certifi"):
+    package_datas, package_binaries, package_hiddenimports = collect_all(package_name)
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hiddenimports
+
+hiddenimports = sorted(set(hiddenimports))
+
 datas += collect_tree(Path("core") / "wordlists", Path("core") / "wordlists")
 datas += collect_tree("configs", "configs")
 datas += collect_tree("docs", "docs")
@@ -43,9 +66,9 @@ for document in (
 a = Analysis(
     [str(ROOT / "sentinelhunter" / "__main__.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

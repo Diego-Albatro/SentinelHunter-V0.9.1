@@ -1,0 +1,2 @@
+"""SentinelHunter desktop GUI package."""
+

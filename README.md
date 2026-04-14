@@ -51,6 +51,17 @@ sentinelhunter
 sentinelhunter scan -u https://example.com -m balanced
 ```
 
+### Desktop GUI
+
+The optional desktop GUI exposes the main SentinelHunter workflows without replacing the CLI backend:
+
+```powershell
+python -m pip install -r requirements-gui.txt
+python -m sentinelhunter.gui
+```
+
+See `docs/desktop_gui.md` for GUI pages, packaging notes, and smoke checks.
+
 ### Example Commands
 
 Balanced scan:

@@ -122,3 +122,4 @@ Expected good result:
 - The build is Windows-focused.
 - The package does not include real auth cookies, tester keys, paid keys, or local runtime state.
 - Operators should run scans only against systems they are authorized to test.
+- The desktop GUI has a separate package path documented in `docs/desktop_gui.md`.

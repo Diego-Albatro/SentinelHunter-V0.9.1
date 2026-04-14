@@ -28,6 +28,12 @@ dependencies = [
 
 [project.scripts]
 sentinelhunter = "sentinelhunter.cli:main"
+sentinelhunter-gui = "sentinelhunter.gui.app:main"
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.6"
+]
 
 [project.urls]
 Homepage = "https://github.com/Diego-Albatro/SentinelHunter-V0.9.1"
