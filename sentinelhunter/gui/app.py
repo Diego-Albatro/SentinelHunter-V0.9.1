@@ -15,9 +15,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 try:
-    from PySide6.QtCore import QDateTime, QThread, Qt, QUrl, Signal
-    from PySide6.QtGui import QDesktopServices, QFont
+    from PySide6.QtCore import QDateTime, QSettings, QSize, QThread, Qt, QUrl, Signal
+    from PySide6.QtGui import QCursor, QDesktopServices, QFont
     from PySide6.QtWidgets import (
+        QAbstractItemView,
         QApplication,
         QCheckBox,
         QComboBox,
@@ -42,6 +43,7 @@ try:
         QDoubleSpinBox,
         QSplitter,
         QStackedWidget,
+        QTabWidget,
         QTableWidget,
         QTableWidgetItem,
         QTextEdit,
@@ -67,16 +69,113 @@ from sentinelhunter.gui.adapter import (
 
 
 APP_TITLE = "SentinelHunter Desktop"
+SETTINGS_ORG = "SentinelHunter"
+SETTINGS_APP = "SentinelHunterDesktop"
+THEME_SETTING_KEY = "appearance/theme"
+DEFAULT_THEME = "dark"
 NAV_ITEMS = [
-    ("Dashboard", "Operational overview and quick actions"),
-    ("New Scan", "Workflow-first scan launcher"),
-    ("Reports", "Review generated report artifacts"),
-    ("Delivery Bundles", "Inspect client-delivery packages"),
-    ("Runs / Registry", "Product run history and artifacts"),
-    ("Workspace", "Portable workspace export/import"),
-    ("Licenses", "Access, tester, dev, and paid keys"),
-    ("Settings", "Paths, package notes, and defaults"),
+    ("Dashboard", "Overview and quick actions"),
+    ("New Scan", "Workflow launcher"),
+    ("Reports", "JSON and HTML artifacts"),
+    ("Delivery Bundles", "Client handoff packages"),
+    ("Runs / Registry", "Run history and artifacts"),
+    ("Workspace", "Export and import workspaces"),
+    ("Licenses", "Access and key management"),
+    ("Settings", "Paths and package notes"),
 ]
+
+THEME_PALETTES = {
+    "dark": {
+        "app_bg": "#10151d",
+        "text": "#d8e2ef",
+        "surface": "#141c26",
+        "surface_alt": "#111923",
+        "surface_soft": "#172231",
+        "surface_hover": "#172536",
+        "surface_hover_strong": "#243a50",
+        "surface_pressed": "#142333",
+        "input_bg": "#0c1118",
+        "input_hover": "#0e151e",
+        "input_focus": "#0e1620",
+        "input_disabled": "#0a0f15",
+        "border": "#273244",
+        "border_soft": "#253244",
+        "border_control": "#2b3a4e",
+        "border_hover": "#3d5874",
+        "border_focus": "#58aec7",
+        "border_accent": "#42a7bf",
+        "muted": "#91a3b8",
+        "muted_strong": "#aebdd0",
+        "disabled": "#6f7f92",
+        "title": "#f3f7fb",
+        "accent": "#1f7f9a",
+        "accent_hover": "#2491af",
+        "accent_pressed": "#17677e",
+        "accent_dark": "#1b5f73",
+        "accent_selected": "#1b6f86",
+        "accent_selected_hover": "#21738a",
+        "button_bg": "#1a2a3a",
+        "button_border": "#31506b",
+        "button_hover_border": "#4a7d9d",
+        "button_pressed_border": "#2f607c",
+        "selection": "#1f7f9a",
+        "selection_text": "#ffffff",
+        "scroll_handle": "#2a3c52",
+        "scroll_handle_hover": "#3d5874",
+        "grid": "#223044",
+        "badge_bg": "#102b36",
+        "badge_border": "#2d8299",
+        "hero_bg": "#121d28",
+        "hero_border": "#34506a",
+        "empty_bg": "#111a24",
+        "empty_border": "#2b3f55",
+    },
+    "light": {
+        "app_bg": "#edf2f7",
+        "text": "#1f2a37",
+        "surface": "#ffffff",
+        "surface_alt": "#f6f8fb",
+        "surface_soft": "#e6edf5",
+        "surface_hover": "#eaf2f8",
+        "surface_hover_strong": "#dcebf4",
+        "surface_pressed": "#ccdce8",
+        "input_bg": "#ffffff",
+        "input_hover": "#f7fbff",
+        "input_focus": "#ffffff",
+        "input_disabled": "#eef2f6",
+        "border": "#cfd9e6",
+        "border_soft": "#d7e0ea",
+        "border_control": "#bac8d8",
+        "border_hover": "#8da4ba",
+        "border_focus": "#197795",
+        "border_accent": "#2590aa",
+        "muted": "#637386",
+        "muted_strong": "#3f5166",
+        "disabled": "#93a1b2",
+        "title": "#111827",
+        "accent": "#117895",
+        "accent_hover": "#0f8dad",
+        "accent_pressed": "#0a6079",
+        "accent_dark": "#d6eef5",
+        "accent_selected": "#d7eef6",
+        "accent_selected_hover": "#c7e6f1",
+        "button_bg": "#eef5fa",
+        "button_border": "#a9bfd2",
+        "button_hover_border": "#6f95ad",
+        "button_pressed_border": "#55798f",
+        "selection": "#117895",
+        "selection_text": "#ffffff",
+        "scroll_handle": "#aebdca",
+        "scroll_handle_hover": "#8196a8",
+        "grid": "#d8e2ec",
+        "badge_bg": "#dff2f7",
+        "badge_border": "#79b9cb",
+        "hero_bg": "#f9fbfd",
+        "hero_border": "#b8cfdf",
+        "empty_bg": "#f8fbfd",
+        "empty_border": "#d3e0eb",
+    },
+}
 
 
 class CommandWorker(QThread):
@@ -117,11 +216,13 @@ class SentinelHunterWindow(QMainWindow):
     def __init__(self, adapter=None):
         super().__init__()
         self.adapter = adapter or SentinelCliAdapter()
+        self.settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        self.current_theme = self._load_theme()
         self.worker = None
         self.on_worker_finished = None
         self.setWindowTitle(APP_TITLE)
-        self.resize(1380, 860)
-        self.setMinimumSize(1040, 680)
+        self.resize(1440, 900)
+        self.setMinimumSize(1080, 720)
 
         self._build_shell()
         self._apply_theme()
@@ -132,24 +233,41 @@ class SentinelHunterWindow(QMainWindow):
     def _build_shell(self):
         root = QWidget()
         root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(14, 12, 14, 12)
-        root_layout.setSpacing(10)
+        root_layout.setContentsMargins(18, 16, 18, 14)
+        root_layout.setSpacing(12)
 
         root_layout.addWidget(self._header())
 
         vertical_splitter = QSplitter(Qt.Vertical)
+        vertical_splitter.setObjectName("MainVerticalSplitter")
+        vertical_splitter.setChildrenCollapsible(False)
+        vertical_splitter.setHandleWidth(8)
         horizontal_splitter = QSplitter(Qt.Horizontal)
+        horizontal_splitter.setObjectName("MainHorizontalSplitter")
+        horizontal_splitter.setChildrenCollapsible(False)
+        horizontal_splitter.setHandleWidth(8)
 
         self.nav = QListWidget()
         self.nav.setObjectName("Sidebar")
-        self.nav.setFixedWidth(245)
+        self.nav.setMinimumWidth(274)
+        self.nav.setMaximumWidth(304)
+        self.nav.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.nav.setSpacing(6)
+        self.nav.setWordWrap(True)
+        self.nav.setTextElideMode(Qt.ElideNone)
+        self.nav.setMouseTracking(True)
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.nav.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         for title, subtitle in NAV_ITEMS:
             item = QListWidgetItem(f"{title}\n{subtitle}")
             item.setData(Qt.UserRole, title)
+            item.setToolTip(f"{title}: {subtitle}")
+            item.setSizeHint(QSize(250, 62))
             self.nav.addItem(item)
         self.nav.currentRowChanged.connect(self._set_page)
 
         self.stack = QStackedWidget()
+        self.stack.setMinimumWidth(760)
         self.stack.addWidget(self._dashboard_page())
         self.stack.addWidget(self._new_scan_page())
         self.stack.addWidget(self._reports_page())
@@ -161,20 +279,27 @@ class SentinelHunterWindow(QMainWindow):
 
         horizontal_splitter.addWidget(self.nav)
         horizontal_splitter.addWidget(self.stack)
+        horizontal_splitter.setStretchFactor(0, 0)
         horizontal_splitter.setStretchFactor(1, 1)
+        horizontal_splitter.setSizes([284, 1090])
 
         self.log_output = QTextEdit()
         self.log_output.setObjectName("LogOutput")
         self.log_output.setReadOnly(True)
-        self.log_output.setMinimumHeight(170)
+        self.log_output.setPlaceholderText("Runtime output will appear here when a scan or operation starts.")
+        self.log_output.setMinimumHeight(118)
+        self.log_output.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         log_panel = QGroupBox("Runtime Log")
+        log_panel.setMinimumHeight(150)
         log_layout = QVBoxLayout(log_panel)
+        self._space_layout(log_layout, margins=(14, 18, 14, 14), spacing=8)
         log_layout.addWidget(self.log_output)
 
         vertical_splitter.addWidget(horizontal_splitter)
         vertical_splitter.addWidget(log_panel)
         vertical_splitter.setStretchFactor(0, 4)
         vertical_splitter.setStretchFactor(1, 1)
+        vertical_splitter.setSizes([700, 150])
 
         root_layout.addWidget(vertical_splitter, 1)
 
@@ -184,6 +309,8 @@ class SentinelHunterWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setMaximumWidth(220)
         footer = QHBoxLayout()
+        footer.setContentsMargins(2, 0, 2, 0)
+        footer.setSpacing(10)
         footer.addWidget(self.status_label, 1)
         footer.addWidget(self.progress)
         root_layout.addLayout(footer)
@@ -194,40 +321,91 @@ class SentinelHunterWindow(QMainWindow):
     def _header(self):
         frame = QFrame()
         frame.setObjectName("Header")
+        frame.setMinimumHeight(82)
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(16, 12, 16, 12)
+        self._space_layout(layout, margins=(18, 12, 18, 12), spacing=16)
 
         title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         title = QLabel("SentinelHunter")
         title.setObjectName("AppTitle")
         subtitle = QLabel("API broken-access-control validation, delivery packaging, and product operations")
         subtitle.setObjectName("AppSubtitle")
+        subtitle.setWordWrap(True)
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
 
         self.header_context = QLabel("Backend: existing SentinelHunter CLI")
         self.header_context.setObjectName("HeaderContext")
+        self.header_context.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.header_context.setMinimumWidth(260)
+        self.header_context.setWordWrap(True)
+        self.header_badge = QLabel("CLI-BACKED DESKTOP")
+        self.header_badge.setObjectName("StatusBadge")
+        self.header_badge.setAlignment(Qt.AlignCenter)
+
+        context_box = QVBoxLayout()
+        context_box.setSpacing(6)
+        context_box.addWidget(self.header_badge, 0, Qt.AlignRight)
+        context_box.addWidget(self.header_context)
 
         layout.addLayout(title_box, 1)
-        layout.addWidget(self.header_context)
+        layout.addLayout(context_box)
         return frame
 
     def _dashboard_page(self):
         page = self._page("Dashboard", "Command-center view for common operator actions.")
         layout = page.layout()
 
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        self._space_layout(body_layout, margins=(0, 0, 0, 0), spacing=14)
+
+        hero = QFrame()
+        hero.setObjectName("HeroPanel")
+        hero_layout = QVBoxLayout(hero)
+        self._space_layout(hero_layout, margins=(18, 16, 18, 16), spacing=12)
+        hero_title = QLabel("Operate SentinelHunter from one controlled desktop workspace.")
+        hero_title.setObjectName("HeroTitle")
+        hero_title.setWordWrap(True)
+        hero_body = QLabel(
+            "Launch endpoint-safe scans, review reports, manage delivery artifacts, and keep product operations visible without leaving the app."
+        )
+        hero_body.setObjectName("CardBody")
+        hero_body.setWordWrap(True)
+        chips = QGridLayout()
+        self._space_layout(chips, margins=(0, 0, 0, 0), spacing=8)
+        for index, label in enumerate(("Validated scans", "Client delivery", "Workspace portability", "License aware")):
+            chip = QLabel(label)
+            chip.setObjectName("StatusBadge")
+            chip.setAlignment(Qt.AlignCenter)
+            chip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            chips.addWidget(chip, index // 2, index % 2)
+        chips.setColumnStretch(0, 1)
+        chips.setColumnStretch(1, 1)
+        hero_layout.addWidget(hero_title)
+        hero_layout.addWidget(hero_body)
+        hero_layout.addLayout(chips)
+        body_layout.addWidget(hero)
+
         grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(14)
         cards = [
             ("Workflow Coverage", "Scan, bounty, client delivery, manifest, and advanced custom workflows."),
             ("Delivery Layer", "Reports, bundles, handoff metadata, registry entries, and workspace exports."),
             ("Access Context", "Tester, dev, and paid/private license actions are available from the Licenses page."),
             ("Backend Strategy", "GUI actions call the existing CLI to preserve engine behavior and compatibility."),
         ]
-        for index, (title, body) in enumerate(cards):
-            grid.addWidget(self._card(title, body), index // 2, index % 2)
-        layout.addLayout(grid)
+        for index, (title, body_text) in enumerate(cards):
+            grid.addWidget(self._card(title, body_text), index // 2, index % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        body_layout.addLayout(grid)
 
-        actions = QHBoxLayout()
+        action_box = QGroupBox("Quick Actions")
+        actions = QHBoxLayout(action_box)
+        self._space_layout(actions, margins=(16, 18, 16, 16), spacing=10)
         for label, page_index in (
             ("Start New Scan", 1),
             ("Check License", 6),
@@ -238,18 +416,21 @@ class SentinelHunterWindow(QMainWindow):
             button.clicked.connect(lambda _=False, idx=page_index: self.nav.setCurrentRow(idx))
             actions.addWidget(button)
         actions.addStretch()
-        layout.addLayout(actions)
-        layout.addStretch()
+        body_layout.addWidget(action_box)
+        body_layout.addStretch()
+        layout.addWidget(self._scroll_area(body), 1)
         return page
 
     def _page(self, title, subtitle):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
         heading = QLabel(title)
         heading.setObjectName("PageTitle")
         sub = QLabel(subtitle)
         sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
         layout.addWidget(heading)
         layout.addWidget(sub)
         return page
@@ -258,9 +439,12 @@ class SentinelHunterWindow(QMainWindow):
         frame = QFrame()
         frame.setObjectName("Card")
         frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        frame.setMinimumHeight(112)
         layout = QVBoxLayout(frame)
+        self._space_layout(layout, margins=(16, 14, 16, 14), spacing=8)
         heading = QLabel(title)
         heading.setObjectName("CardTitle")
+        heading.setWordWrap(True)
         text = QLabel(body)
         text.setWordWrap(True)
         text.setObjectName("CardBody")
@@ -268,18 +452,98 @@ class SentinelHunterWindow(QMainWindow):
         layout.addWidget(text)
         return frame
 
-    def _path_row(self, form, label, placeholder, file_mode=False, directory=False):
+    def _empty_state(self, title, body):
+        frame = QFrame()
+        frame.setObjectName("EmptyState")
+        layout = QVBoxLayout(frame)
+        self._space_layout(layout, margins=(14, 12, 14, 12), spacing=4)
+        heading = QLabel(title)
+        heading.setObjectName("EmptyStateTitle")
+        text = QLabel(body)
+        text.setObjectName("CardBody")
+        text.setWordWrap(True)
+        layout.addWidget(heading)
+        layout.addWidget(text)
+        return frame
+
+    def _space_layout(self, layout, margins=None, spacing=10):
+        if margins is not None:
+            layout.setContentsMargins(*margins)
+        layout.setSpacing(spacing)
+
+    def _configure_form(self, form):
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setFormAlignment(Qt.AlignTop)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
+        form.setContentsMargins(16, 18, 16, 16)
+
+    def _field_label(self, text):
+        label = QLabel(text)
+        label.setObjectName("FieldLabel")
+        label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        return label
+
+    def _path_widget(self, placeholder, file_mode=False, directory=False):
+        wrapper = QWidget()
+        row = QHBoxLayout(wrapper)
+        self._space_layout(row, margins=(0, 0, 0, 0), spacing=8)
         edit = QLineEdit()
         edit.setPlaceholderText(placeholder)
-        if placeholder and placeholder != "delivery_bundles/sentinelhunter_<scan_id>":
+        edit.setMinimumWidth(180)
+        edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        if placeholder and "<" not in placeholder:
             edit.setText(placeholder)
         browse = QPushButton("Browse")
+        browse.setMinimumWidth(78)
+        browse.setCursor(QCursor(Qt.PointingHandCursor))
         browse.clicked.connect(lambda: self._browse_path(edit, file_mode=file_mode, directory=directory))
-        row = QHBoxLayout()
         row.addWidget(edit, 1)
         row.addWidget(browse)
-        form.addRow(label, row)
+        return edit, wrapper
+
+    def _path_row(self, form, label, placeholder, file_mode=False, directory=False):
+        edit, wrapper = self._path_widget(placeholder, file_mode=file_mode, directory=directory)
+        form.addRow(label, wrapper)
         return edit
+
+    def _action_bar(self, *buttons):
+        row = QHBoxLayout()
+        self._space_layout(row, margins=(0, 4, 0, 0), spacing=10)
+        for button in buttons:
+            button.setMinimumHeight(36)
+            button.setMinimumWidth(104)
+            button.setCursor(QCursor(Qt.PointingHandCursor))
+            button.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            row.addWidget(button)
+        row.addStretch()
+        return row
+
+    def _configure_table(self, table):
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.setShowGrid(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setMouseTracking(True)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(34)
+        table.horizontalHeader().setMinimumSectionSize(92)
+        table.horizontalHeader().setStretchLastSection(False)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.setMinimumHeight(220)
+
+    def _scroll_area(self, widget):
+        scroll = QScrollArea()
+        scroll.setObjectName("PageScroll")
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(widget)
+        return scroll
 
     def _browse_path(self, edit, file_mode=False, directory=False):
         if directory:
@@ -301,9 +565,9 @@ class SentinelHunterWindow(QMainWindow):
         layout = page.layout()
 
         container = QWidget()
+        container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         form = QFormLayout(container)
-        form.setLabelAlignment(Qt.AlignRight)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self._configure_form(form)
 
         self.workflow_combo = QComboBox()
         for key, defaults in WORKFLOW_DEFAULTS.items():
@@ -315,9 +579,9 @@ class SentinelHunterWindow(QMainWindow):
         self.target_edit.setPlaceholderText("https://api.example.com/v1/users/123")
         form.addRow("Target URL", self.target_edit)
 
-        self.config_edit = self._path_row(form, "Scan config", "JSON config path", file_mode=True)
+        self.config_edit = self._path_row(form, "Scan config", "config.json", file_mode=True)
         self.config_edit.clear()
-        self.manifest_edit = self._path_row(form, "Engagement manifest", "Manifest JSON path", file_mode=True)
+        self.manifest_edit = self._path_row(form, "Engagement manifest", "engagement.json", file_mode=True)
         self.manifest_edit.clear()
 
         self.mode_combo = QComboBox()
@@ -328,15 +592,17 @@ class SentinelHunterWindow(QMainWindow):
         self.max_urls_spin.setRange(1, 500)
         form.addRow("URL limit", self.max_urls_spin)
 
-        self.no_crawl_check = QCheckBox("Exact target only / no crawl")
-        self.safe_check = QCheckBox("Real-target-safe guardrails")
+        self.no_crawl_check = QCheckBox("Exact target only")
+        self.safe_check = QCheckBox("Real-target-safe")
         self.bounty_check = QCheckBox("Bounty Mode")
-        safety_row = QHBoxLayout()
-        safety_row.addWidget(self.no_crawl_check)
-        safety_row.addWidget(self.safe_check)
-        safety_row.addWidget(self.bounty_check)
-        safety_row.addStretch()
-        form.addRow("Safety", safety_row)
+        safety_box = QWidget()
+        safety_grid = QGridLayout(safety_box)
+        self._space_layout(safety_grid, margins=(0, 0, 0, 0), spacing=8)
+        safety_grid.addWidget(self.no_crawl_check, 0, 0)
+        safety_grid.addWidget(self.safe_check, 0, 1)
+        safety_grid.addWidget(self.bounty_check, 1, 0)
+        safety_grid.setColumnStretch(1, 1)
+        form.addRow("Safety", safety_box)
 
         self.preset_combo = QComboBox()
         self.preset_combo.setEditable(True)
@@ -383,27 +649,27 @@ class SentinelHunterWindow(QMainWindow):
         form.addRow("Pricing label", self.pricing_edit)
 
         self.service_tags_edit = QLineEdit()
-        self.service_tags_edit.setPlaceholderText("client-handoff,bola,api-security")
+        self.service_tags_edit.setPlaceholderText("client-handoff, bola")
         form.addRow("Service tags", self.service_tags_edit)
 
         self.auth_header_edit = QLineEdit()
-        self.auth_header_edit.setPlaceholderText("Authorization: Bearer <TOKEN>")
+        self.auth_header_edit.setPlaceholderText("Authorization header")
         form.addRow("Auth header", self.auth_header_edit)
 
         self.auth_cookie_edit = QLineEdit()
-        self.auth_cookie_edit.setPlaceholderText("session=<COOKIE>; csrf=<TOKEN>")
+        self.auth_cookie_edit.setPlaceholderText("session cookie")
         form.addRow("Auth cookie", self.auth_cookie_edit)
 
         self.auth_label_edit = QLineEdit()
-        self.auth_label_edit.setPlaceholderText("User A / User B / Operator")
+        self.auth_label_edit.setPlaceholderText("User A")
         form.addRow("Auth label", self.auth_label_edit)
 
         self.bounty_header_edit = QLineEdit()
-        self.bounty_header_edit.setPlaceholderText("X-HackerOne-Research: <username>")
+        self.bounty_header_edit.setPlaceholderText("X-HackerOne-Research")
         form.addRow("Bounty header", self.bounty_header_edit)
 
         self.bounty_scope_edit = QLineEdit()
-        self.bounty_scope_edit.setPlaceholderText("api.example.com,*.example.com")
+        self.bounty_scope_edit.setPlaceholderText("api.example.com")
         form.addRow("Bounty scope", self.bounty_scope_edit)
 
         self.bounty_rps_spin = QDoubleSpinBox()
@@ -422,30 +688,24 @@ class SentinelHunterWindow(QMainWindow):
 
         self.scan_preview = QTextEdit()
         self.scan_preview.setReadOnly(True)
-        self.scan_preview.setMinimumHeight(104)
+        self.scan_preview.setPlaceholderText("Run summary preview updates as scan options change.")
+        self.scan_preview.setMinimumHeight(128)
         form.addRow("Run summary", self.scan_preview)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(container)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(self._scroll_area(container), 1)
 
-        actions = QHBoxLayout()
         start_button = QPushButton("Start Scan")
         start_button.setObjectName("PrimaryButton")
         start_button.clicked.connect(self._start_scan)
         preview_button = QPushButton("Refresh Preview")
         preview_button.clicked.connect(self._refresh_scan_preview)
-        open_json = QPushButton("Open Latest JSON")
+        open_json = QPushButton("Latest JSON")
         open_json.clicked.connect(lambda: self._open_latest_report("json"))
-        open_html = QPushButton("Open Latest HTML")
+        open_html = QPushButton("Latest HTML")
         open_html.clicked.connect(lambda: self._open_latest_report("html"))
-        open_folder = QPushButton("Open Reports Folder")
+        open_folder = QPushButton("Reports Folder")
         open_folder.clicked.connect(lambda: self._open_path(self.out_dir_edit.text() or "reports"))
-        for button in (start_button, preview_button, open_json, open_html, open_folder):
-            actions.addWidget(button)
-        actions.addStretch()
-        layout.addLayout(actions)
+        layout.addLayout(self._action_bar(start_button, preview_button, open_json, open_html, open_folder))
 
         self._connect_scan_preview_signals()
         self._apply_workflow_defaults()
@@ -454,24 +714,28 @@ class SentinelHunterWindow(QMainWindow):
     def _reports_page(self):
         page = self._page("Reports", "Open generated JSON and HTML artifacts.")
         layout = page.layout()
-        toolbar = QHBoxLayout()
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self._refresh_reports)
         open_selected = QPushButton("Open Selected")
         open_selected.clicked.connect(self._open_selected_report)
         open_folder = QPushButton("Open Reports Folder")
         open_folder.clicked.connect(lambda: self._open_path("reports"))
-        toolbar.addWidget(refresh)
-        toolbar.addWidget(open_selected)
-        toolbar.addWidget(open_folder)
-        toolbar.addStretch()
-        layout.addLayout(toolbar)
+        layout.addLayout(self._action_bar(refresh, open_selected, open_folder))
+
+        self.reports_empty = self._empty_state(
+            "No reports found",
+            "Generate a scan report, then refresh this page to open the latest JSON or HTML artifact.",
+        )
+        layout.addWidget(self.reports_empty)
 
         self.reports_table = QTableWidget(0, 4)
         self.reports_table.setHorizontalHeaderLabels(["Type", "File", "Modified", "Path"])
+        self.reports_table.setToolTip("Double-click a report row to open it.")
+        self._configure_table(self.reports_table)
+        self.reports_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.reports_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.reports_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.reports_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.reports_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.reports_table.doubleClicked.connect(self._open_selected_report)
         layout.addWidget(self.reports_table, 1)
         return page
@@ -481,20 +745,19 @@ class SentinelHunterWindow(QMainWindow):
         layout = page.layout()
         form_box = QGroupBox("Bundle Inspector")
         form = QFormLayout(form_box)
-        self.bundle_path_edit = self._path_row(form, "Bundle path", "delivery_bundles/sentinelhunter_<scan_id>", directory=True)
-        actions = QHBoxLayout()
+        self._configure_form(form)
+        self.bundle_path_edit = self._path_row(form, "Bundle path", "delivery_bundles/<scan_id>", directory=True)
         inspect = QPushButton("Inspect Bundle")
         inspect.clicked.connect(self._inspect_bundle)
         open_folder = QPushButton("Open Bundle Folder")
         open_folder.clicked.connect(lambda: self._open_path(self.bundle_path_edit.text()))
-        actions.addWidget(inspect)
-        actions.addWidget(open_folder)
-        actions.addStretch()
-        form.addRow("", actions)
+        form.addRow("", self._action_bar(inspect, open_folder))
         layout.addWidget(form_box)
 
         self.bundle_output = QTextEdit()
         self.bundle_output.setReadOnly(True)
+        self.bundle_output.setPlaceholderText("Bundle metadata and inspection output will appear here.")
+        self.bundle_output.setMinimumHeight(150)
         layout.addWidget(self.bundle_output, 1)
         return page
 
@@ -503,33 +766,48 @@ class SentinelHunterWindow(QMainWindow):
         layout = page.layout()
 
         filters = QGroupBox("Filters")
-        form = QFormLayout(filters)
-        self.runs_registry_edit = self._path_row(form, "Registry", ".sentinelhunter/run_registry.json", file_mode=True)
+        filter_grid = QGridLayout(filters)
+        self._space_layout(filter_grid, margins=(16, 20, 16, 16), spacing=12)
+        self.runs_registry_edit, registry_widget = self._path_widget(".sentinelhunter/run_registry.json", file_mode=True)
+        filter_grid.addWidget(self._field_label("Registry"), 0, 0)
+        filter_grid.addWidget(registry_widget, 0, 1, 1, 3)
         self.runs_review_edit = QLineEdit()
-        self.runs_review_edit.setPlaceholderText("internal_review / approved_for_client / on_hold")
-        form.addRow("Review state", self.runs_review_edit)
+        self.runs_review_edit.setPlaceholderText("internal_review")
+        filter_grid.addWidget(self._field_label("Review state"), 1, 0)
+        filter_grid.addWidget(self.runs_review_edit, 1, 1)
         self.runs_preset_edit = QLineEdit()
-        form.addRow("Preset", self.runs_preset_edit)
+        self.runs_preset_edit.setPlaceholderText("client-delivery")
+        filter_grid.addWidget(self._field_label("Preset"), 1, 2)
+        filter_grid.addWidget(self.runs_preset_edit, 1, 3)
         self.runs_target_edit = QLineEdit()
-        form.addRow("Target contains", self.runs_target_edit)
+        self.runs_target_edit.setPlaceholderText("api.example.com")
+        filter_grid.addWidget(self._field_label("Target contains"), 2, 0)
+        filter_grid.addWidget(self.runs_target_edit, 2, 1)
         self.runs_delivery_combo = QComboBox()
         self.runs_delivery_combo.addItems(["", "true", "false"])
-        form.addRow("Delivery ready", self.runs_delivery_combo)
+        filter_grid.addWidget(self._field_label("Delivery ready"), 2, 2)
+        filter_grid.addWidget(self.runs_delivery_combo, 2, 3)
+        filter_grid.setColumnMinimumWidth(1, 190)
+        filter_grid.setColumnMinimumWidth(3, 190)
+        filter_grid.setColumnStretch(1, 1)
+        filter_grid.setColumnStretch(3, 1)
         layout.addWidget(filters)
 
-        toolbar = QHBoxLayout()
-        refresh = QPushButton("Refresh Runs")
+        refresh = QPushButton("Refresh")
         refresh.clicked.connect(self._refresh_runs_table)
-        detail = QPushButton("Show Detail")
+        detail = QPushButton("Detail")
         detail.clicked.connect(self._show_selected_run_detail)
-        artifact = QPushButton("Open Primary Artifact")
+        artifact = QPushButton("Open Artifact")
         artifact.clicked.connect(self._open_selected_run_artifact)
-        profiles = QPushButton("List Product Profiles")
+        profiles = QPushButton("Profiles")
         profiles.clicked.connect(self._list_product_profiles)
-        for button in (refresh, detail, artifact, profiles):
-            toolbar.addWidget(button)
-        toolbar.addStretch()
-        layout.addLayout(toolbar)
+        layout.addLayout(self._action_bar(refresh, detail, artifact, profiles))
+
+        self.runs_empty = self._empty_state(
+            "No run records loaded",
+            "Refresh after a delivery-capable scan, or adjust the filters to browse saved run history.",
+        )
+        layout.addWidget(self.runs_empty)
 
         self.runs_table = QTableWidget(0, 8)
         self.runs_table.setHorizontalHeaderLabels([
@@ -542,23 +820,44 @@ class SentinelHunterWindow(QMainWindow):
             "License",
             "Primary Artifact",
         ])
+        self._configure_table(self.runs_table)
+        self.runs_table.setToolTip("Select a run to inspect details or open its primary artifact.")
+        for column in (0, 2, 3, 4, 5, 6):
+            self.runs_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.runs_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.runs_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
-        self.runs_table.setSelectionBehavior(QTableWidget.SelectRows)
-        layout.addWidget(self.runs_table, 1)
 
         self.run_detail_output = QTextEdit()
         self.run_detail_output.setReadOnly(True)
-        self.run_detail_output.setMinimumHeight(150)
-        layout.addWidget(self.run_detail_output)
+        self.run_detail_output.setPlaceholderText("Select a run and choose Detail to inspect its registry metadata.")
+        self.run_detail_output.setMinimumHeight(160)
+
+        runs_splitter = QSplitter(Qt.Vertical)
+        runs_splitter.setChildrenCollapsible(False)
+        runs_splitter.setHandleWidth(7)
+        runs_splitter.addWidget(self.runs_table)
+        runs_splitter.addWidget(self.run_detail_output)
+        runs_splitter.setStretchFactor(0, 3)
+        runs_splitter.setStretchFactor(1, 1)
+        runs_splitter.setSizes([420, 180])
+        layout.addWidget(runs_splitter, 1)
         return page
 
     def _workspace_page(self):
         page = self._page("Workspace", "Export, import, and inspect portable workspaces.")
         layout = page.layout()
 
-        export_box = QGroupBox("Export Workspace")
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        self._space_layout(body_layout, margins=(0, 0, 0, 0), spacing=14)
+
+        workspace_tabs = QTabWidget()
+        workspace_tabs.setObjectName("SectionTabs")
+        workspace_tabs.setMinimumHeight(230)
+
+        export_box = QWidget()
         export_form = QFormLayout(export_box)
+        self._configure_form(export_form)
         self.workspace_export_archive = self._path_row(export_form, "Archive", ".sentinelhunter/workspace_export.zip", file_mode=True)
         self.workspace_registry_edit = self._path_row(export_form, "Registry", ".sentinelhunter/run_registry.json", file_mode=True)
         self.workspace_filter_run_ids = QLineEdit()
@@ -570,54 +869,62 @@ class SentinelHunterWindow(QMainWindow):
         export_form.addRow("Review state", self.workspace_filter_review)
         export_action = QPushButton("Export Workspace")
         export_action.clicked.connect(self._workspace_export)
-        export_form.addRow("", export_action)
-        layout.addWidget(export_box)
+        export_form.addRow("", self._action_bar(export_action))
 
-        import_box = QGroupBox("Import / Inspect Workspace")
+        import_box = QWidget()
         import_form = QFormLayout(import_box)
+        self._configure_form(import_form)
         self.workspace_import_archive = self._path_row(import_form, "Archive", ".sentinelhunter/workspace_export.zip", file_mode=True)
         self.workspace_destination_edit = self._path_row(import_form, "Destination", "imported_workspaces", directory=True)
         self.workspace_import_registry = self._path_row(import_form, "Destination registry", ".sentinelhunter/run_registry.json", file_mode=True)
-        import_actions = QHBoxLayout()
         inspect = QPushButton("Inspect Workspace")
         inspect.clicked.connect(self._workspace_inspect)
         import_button = QPushButton("Import Workspace")
         import_button.clicked.connect(self._workspace_import)
-        import_actions.addWidget(inspect)
-        import_actions.addWidget(import_button)
-        import_actions.addStretch()
-        import_form.addRow("", import_actions)
-        layout.addWidget(import_box)
+        import_form.addRow("", self._action_bar(inspect, import_button))
+
+        workspace_tabs.addTab(export_box, "Export")
+        workspace_tabs.addTab(import_box, "Import / Inspect")
+        body_layout.addWidget(workspace_tabs)
 
         self.workspace_output = QTextEdit()
         self.workspace_output.setReadOnly(True)
-        layout.addWidget(self.workspace_output, 1)
+        self.workspace_output.setPlaceholderText("Workspace export, import, and inspection output will appear here.")
+        self.workspace_output.setMinimumHeight(140)
+        body_layout.addWidget(self.workspace_output)
+        layout.addWidget(self._scroll_area(body), 1)
         return page
 
     def _licenses_page(self):
         page = self._page("Licenses", "Check access context, activate keys, and issue tester/dev/paid keys.")
         layout = page.layout()
 
-        status_actions = QHBoxLayout()
         status = QPushButton("Refresh License Status")
         status.clicked.connect(self._license_status)
-        status_actions.addWidget(status)
-        status_actions.addStretch()
-        layout.addLayout(status_actions)
+        layout.addLayout(self._action_bar(status))
 
-        activate_box = QGroupBox("Activate License")
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        self._space_layout(body_layout, margins=(0, 0, 0, 0), spacing=14)
+
+        license_tabs = QTabWidget()
+        license_tabs.setObjectName("SectionTabs")
+        license_tabs.setMinimumHeight(230)
+
+        activate_box = QWidget()
         activate_form = QFormLayout(activate_box)
+        self._configure_form(activate_form)
         self.license_key_edit = QLineEdit()
         self.license_key_edit.setEchoMode(QLineEdit.Password)
         self.license_key_edit.setPlaceholderText("SHLK1.<payload>.<signature>")
         activate_form.addRow("License key", self.license_key_edit)
         activate_button = QPushButton("Activate")
         activate_button.clicked.connect(self._license_activate)
-        activate_form.addRow("", activate_button)
-        layout.addWidget(activate_box)
+        activate_form.addRow("", self._action_bar(activate_button))
 
-        issue_box = QGroupBox("Issue Offline Key")
+        issue_box = QWidget()
         issue_form = QFormLayout(issue_box)
+        self._configure_form(issue_form)
         self.issue_command_combo = QComboBox()
         self.issue_command_combo.addItems(["issue-tester", "issue-dev", "issue-paid"])
         issue_form.addRow("Key type", self.issue_command_combo)
@@ -634,17 +941,39 @@ class SentinelHunterWindow(QMainWindow):
         issue_form.addRow("", self.issue_plain_check)
         issue_button = QPushButton("Issue Key")
         issue_button.clicked.connect(self._license_issue)
-        issue_form.addRow("", issue_button)
-        layout.addWidget(issue_box)
+        issue_form.addRow("", self._action_bar(issue_button))
+
+        license_tabs.addTab(activate_box, "Activate")
+        license_tabs.addTab(issue_box, "Issue Key")
+        body_layout.addWidget(license_tabs)
 
         self.license_output = QTextEdit()
         self.license_output.setReadOnly(True)
-        layout.addWidget(self.license_output, 1)
+        self.license_output.setPlaceholderText("License status, activation, and issued key output will appear here.")
+        self.license_output.setMinimumHeight(140)
+        body_layout.addWidget(self.license_output)
+        layout.addWidget(self._scroll_area(body), 1)
         return page
 
     def _settings_page(self):
         page = self._page("Settings", "Runtime paths and package notes.")
         layout = page.layout()
+
+        appearance_box = QGroupBox("Appearance")
+        appearance_form = QFormLayout(appearance_box)
+        self._configure_form(appearance_form)
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Dark", "dark")
+        self.theme_combo.addItem("Light", "light")
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self.current_theme)))
+        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
+        theme_hint = QLabel("Applies immediately and is remembered for the next launch.")
+        theme_hint.setObjectName("CardBody")
+        theme_hint.setWordWrap(True)
+        appearance_form.addRow("Theme", self.theme_combo)
+        appearance_form.addRow("", theme_hint)
+        layout.addWidget(appearance_box)
+
         info = QTextEdit()
         info.setReadOnly(True)
         info.setText(
@@ -666,9 +995,7 @@ class SentinelHunterWindow(QMainWindow):
         actions = QHBoxLayout()
         open_docs = QPushButton("Open Windows EXE Packaging Guide")
         open_docs.clicked.connect(lambda: self._open_path("docs/windows_exe_packaging.md"))
-        actions.addWidget(open_docs)
-        actions.addStretch()
-        layout.addLayout(actions)
+        layout.addLayout(self._action_bar(open_docs))
         return page
 
     def _connect_scan_preview_signals(self):
@@ -889,6 +1216,8 @@ class SentinelHunterWindow(QMainWindow):
             modified = QDateTime.fromSecsSinceEpoch(int(path.stat().st_mtime)).toString("yyyy-MM-dd HH:mm:ss")
             for column, value in enumerate((report_type, path.name, modified, str(path))):
                 self.reports_table.setItem(row, column, QTableWidgetItem(value))
+        if hasattr(self, "reports_empty"):
+            self.reports_empty.setVisible(len(rows) == 0)
 
     def _open_latest_report(self, report_type):
         reports = self.adapter.latest_reports(self.out_dir_edit.text().strip() or "reports")
@@ -941,6 +1270,8 @@ class SentinelHunterWindow(QMainWindow):
                 item = QTableWidgetItem("" if value is None else str(value))
                 item.setData(Qt.UserRole, run)
                 self.runs_table.setItem(row, column, item)
+        if hasattr(self, "runs_empty"):
+            self.runs_empty.setVisible(len(runs) == 0)
 
     def _selected_run(self):
         row = self.runs_table.currentRow()
@@ -1065,113 +1396,367 @@ class SentinelHunterWindow(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
-    def _apply_theme(self):
-        QApplication.instance().setFont(QFont("Segoe UI", 9))
-        self.setStyleSheet(
-            """
-            QMainWindow, QWidget {
-                background: #10151d;
-                color: #d8e2ef;
-            }
-            #Header {
-                background: #141c26;
-                border: 1px solid #273244;
+    def _normalize_theme(self, theme_name):
+        return theme_name if theme_name in THEME_PALETTES else DEFAULT_THEME
+
+    def _load_theme(self):
+        return self._normalize_theme(str(self.settings.value(THEME_SETTING_KEY, DEFAULT_THEME)))
+
+    def _theme_changed(self):
+        if not hasattr(self, "theme_combo"):
+            return
+        self._set_theme(self.theme_combo.currentData() or DEFAULT_THEME)
+
+    def _set_theme(self, theme_name, persist=True):
+        self.current_theme = self._normalize_theme(theme_name)
+        if persist:
+            self.settings.setValue(THEME_SETTING_KEY, self.current_theme)
+            self.settings.sync()
+        if hasattr(self, "theme_combo"):
+            previous = self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self.current_theme)))
+            self.theme_combo.blockSignals(previous)
+        self._apply_theme()
+
+    def _build_stylesheet(self, palette):
+        p = palette
+        return f"""
+            QMainWindow, QWidget {{
+                background: {p["app_bg"]};
+                color: {p["text"]};
+            }}
+            QWidget {{
+                outline: 0;
+            }}
+            #Header {{
+                background: {p["surface"]};
+                border: 1px solid {p["border"]};
                 border-radius: 10px;
-            }
-            #AppTitle {
-                color: #f3f7fb;
+            }}
+            #AppTitle {{
+                color: {p["title"]};
                 font-size: 22px;
                 font-weight: 700;
                 letter-spacing: 0.5px;
-            }
-            #AppSubtitle, #HeaderContext, #PageSubtitle, #CardBody {
-                color: #91a3b8;
-            }
-            #PageTitle {
-                color: #f3f7fb;
+            }}
+            #AppSubtitle, #HeaderContext, #PageSubtitle, #CardBody {{
+                color: {p["muted"]};
+            }}
+            #HeaderContext {{
+                line-height: 130%;
+            }}
+            #PageTitle {{
+                color: {p["title"]};
                 font-size: 18px;
                 font-weight: 700;
-            }
-            #Sidebar {
-                background: #121923;
-                border: 1px solid #253244;
+            }}
+            #HeroPanel {{
+                background: {p["hero_bg"]};
+                border: 1px solid {p["hero_border"]};
+                border-radius: 12px;
+            }}
+            #HeroTitle {{
+                color: {p["title"]};
+                font-size: 17px;
+                font-weight: 700;
+            }}
+            #StatusBadge {{
+                background: {p["badge_bg"]};
+                border: 1px solid {p["badge_border"]};
                 border-radius: 10px;
-                padding: 6px;
-            }
-            QListWidget::item {
-                padding: 10px 8px;
+                color: {p["accent"]};
+                font-size: 8pt;
+                font-weight: 700;
+                letter-spacing: 0.6px;
+                padding: 4px 9px;
+            }}
+            #FieldLabel {{
+                color: {p["muted_strong"]};
+                font-weight: 600;
+                padding-right: 4px;
+            }}
+            QScrollArea#PageScroll {{
+                border: 0;
+                background: transparent;
+            }}
+            QScrollArea#PageScroll > QWidget > QWidget {{
+                background: transparent;
+            }}
+            QTabWidget#SectionTabs::pane {{
+                background: {p["surface"]};
+                border: 1px solid {p["border_control"]};
+                border-radius: 10px;
+                padding: 8px;
+            }}
+            QTabWidget#SectionTabs::tab-bar {{
+                left: 10px;
+            }}
+            QTabWidget#SectionTabs QTabBar::tab {{
+                background: {p["surface_alt"]};
+                border: 1px solid {p["border"]};
+                border-bottom: 0;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
+                color: {p["muted_strong"]};
+                padding: 8px 14px;
+                margin-right: 4px;
+            }}
+            QTabWidget#SectionTabs QTabBar::tab:hover {{
+                background: {p["surface_hover"]};
+                color: {p["text"]};
+                border-color: {p["border_hover"]};
+            }}
+            QTabWidget#SectionTabs QTabBar::tab:selected {{
+                background: {p["surface_hover_strong"]};
+                border-color: {p["border_focus"]};
+                color: {p["title"]};
+            }}
+            QTabWidget#SectionTabs QTabBar::tab:focus {{
+                border-color: {p["border_focus"]};
+            }}
+            QSplitter::handle {{
+                background: {p["surface_alt"]};
+                margin: 2px;
+                border-radius: 3px;
+            }}
+            QSplitter::handle:hover {{
+                background: {p["scroll_handle_hover"]};
+            }}
+            #Sidebar {{
+                background: {p["surface_alt"]};
+                border: 1px solid {p["border_soft"]};
+                border-radius: 10px;
+                padding: 8px;
+            }}
+            QListWidget::item {{
+                border: 1px solid transparent;
+                padding: 10px 10px;
                 border-radius: 8px;
-                color: #b9c7d9;
-            }
-            QListWidget::item:selected {
-                background: #1c6f86;
-                color: #ffffff;
-            }
-            QGroupBox, #Card {
-                background: #141c26;
-                border: 1px solid #273244;
+                color: {p["muted_strong"]};
+            }}
+            QListWidget::item:hover {{
+                background: {p["surface_hover"]};
+                border-color: {p["border_control"]};
+                color: {p["text"]};
+            }}
+            QListWidget::item:selected {{
+                background: {p["accent_dark"]};
+                border-color: {p["border_accent"]};
+                color: {p["title"]};
+            }}
+            QListWidget::item:selected:hover {{
+                background: {p["accent_selected_hover"]};
+                border-color: {p["border_focus"]};
+            }}
+            QListWidget:focus {{
+                border-color: {p["border_focus"]};
+            }}
+            QGroupBox, #Card {{
+                background: {p["surface"]};
+                border: 1px solid {p["border"]};
                 border-radius: 10px;
                 margin-top: 12px;
-                padding: 10px;
-            }
-            QGroupBox::title {
+                padding: 12px;
+            }}
+            QGroupBox::title {{
                 subcontrol-origin: margin;
                 left: 12px;
                 padding: 0 4px;
-                color: #a9d6df;
+                color: {p["accent"]};
                 font-weight: 600;
-            }
-            #CardTitle {
-                color: #f3f7fb;
+            }}
+            #CardTitle {{
+                color: {p["title"]};
                 font-weight: 700;
-            }
-            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QTableWidget {
-                background: #0c1118;
-                border: 1px solid #2b3a4e;
+            }}
+            #EmptyState {{
+                background: {p["empty_bg"]};
+                border: 1px dashed {p["empty_border"]};
+                border-radius: 10px;
+            }}
+            #EmptyStateTitle {{
+                color: {p["title"]};
+                font-weight: 700;
+            }}
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QTableWidget {{
+                background: {p["input_bg"]};
+                border: 1px solid {p["border_control"]};
                 border-radius: 6px;
-                color: #e4edf7;
+                color: {p["text"]};
                 padding: 6px;
-                selection-background-color: #1f7f9a;
-            }
-            QHeaderView::section {
-                background: #172231;
-                color: #d8e2ef;
-                border: 1px solid #2b3a4e;
+                selection-background-color: {p["selection"]};
+                selection-color: {p["selection_text"]};
+            }}
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+                min-height: 24px;
+            }}
+            QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QTextEdit:hover {{
+                border-color: {p["border_hover"]};
+                background: {p["input_hover"]};
+            }}
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QTableWidget:focus {{
+                border-color: {p["border_focus"]};
+                background: {p["input_focus"]};
+            }}
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QTextEdit:disabled {{
+                color: {p["disabled"]};
+                border-color: {p["border_soft"]};
+                background: {p["input_disabled"]};
+            }}
+            QComboBox::drop-down {{
+                border: 0;
+                width: 28px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {p["surface_alt"]};
+                border: 1px solid {p["border_hover"]};
+                color: {p["text"]};
+                selection-background-color: {p["selection"]};
+                outline: 0;
+            }}
+            QCheckBox {{
+                spacing: 8px;
+                color: {p["text"]};
+            }}
+            QCheckBox:hover {{
+                color: {p["title"]};
+            }}
+            QCheckBox::indicator {{
+                width: 16px;
+                height: 16px;
+                border: 1px solid {p["border_hover"]};
+                border-radius: 4px;
+                background: {p["input_bg"]};
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: {p["border_focus"]};
+                background: {p["input_hover"]};
+            }}
+            QCheckBox::indicator:checked {{
+                background: {p["accent"]};
+                border-color: {p["border_focus"]};
+            }}
+            QTableWidget {{
+                alternate-background-color: {p["surface_alt"]};
+                gridline-color: {p["grid"]};
+            }}
+            QTableWidget::item {{
                 padding: 6px;
-            }
-            QPushButton {
-                background: #1a2a3a;
-                border: 1px solid #31506b;
+                border: 0;
+            }}
+            QTableWidget::item:hover {{
+                background: {p["surface_hover"]};
+            }}
+            QTableWidget::item:selected {{
+                background: {p["accent_selected"]};
+                color: {p["selection_text"]};
+            }}
+            QHeaderView::section {{
+                background: {p["surface_soft"]};
+                color: {p["text"]};
+                border: 1px solid {p["border_control"]};
+                padding: 8px;
+                font-weight: 600;
+            }}
+            QHeaderView::section:hover {{
+                background: {p["surface_hover_strong"]};
+                border-color: {p["border_hover"]};
+            }}
+            QPushButton {{
+                background: {p["button_bg"]};
+                border: 1px solid {p["button_border"]};
                 border-radius: 7px;
-                color: #e4edf7;
-                padding: 7px 12px;
-            }
-            QPushButton:hover {
-                background: #23384c;
-                border-color: #3d6f8c;
-            }
-            #PrimaryButton {
-                background: #1f7f9a;
-                border-color: #37a7c3;
-                color: #ffffff;
+                color: {p["text"]};
+                padding: 8px 13px;
+            }}
+            QPushButton:hover {{
+                background: {p["surface_hover_strong"]};
+                border-color: {p["button_hover_border"]};
+                color: {p["title"]};
+            }}
+            QPushButton:pressed {{
+                background: {p["surface_pressed"]};
+                border-color: {p["button_pressed_border"]};
+                padding-top: 9px;
+                padding-bottom: 7px;
+            }}
+            QPushButton:focus {{
+                border-color: {p["border_focus"]};
+            }}
+            QPushButton:disabled {{
+                background: {p["surface_alt"]};
+                border-color: {p["border_soft"]};
+                color: {p["disabled"]};
+            }}
+            #PrimaryButton {{
+                background: {p["accent"]};
+                border-color: {p["border_accent"]};
+                color: {p["selection_text"]};
                 font-weight: 700;
-            }
-            QProgressBar {
-                border: 1px solid #2b3a4e;
+            }}
+            #PrimaryButton:hover {{
+                background: {p["accent_hover"]};
+                border-color: {p["border_focus"]};
+            }}
+            #PrimaryButton:pressed {{
+                background: {p["accent_pressed"]};
+                border-color: {p["border_accent"]};
+            }}
+            QScrollBar:vertical {{
+                background: {p["input_bg"]};
+                border: 1px solid {p["border_soft"]};
                 border-radius: 6px;
-                background: #0c1118;
+                width: 13px;
+                margin: 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {p["scroll_handle"]};
+                border-radius: 5px;
+                min-height: 32px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {p["scroll_handle_hover"]};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
+            QScrollBar:horizontal {{
+                background: {p["input_bg"]};
+                border: 1px solid {p["border_soft"]};
+                border-radius: 6px;
+                height: 13px;
+                margin: 0;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: {p["scroll_handle"]};
+                border-radius: 5px;
+                min-width: 32px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background: {p["scroll_handle_hover"]};
+            }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+                width: 0;
+            }}
+            QProgressBar {{
+                border: 1px solid {p["border_control"]};
+                border-radius: 6px;
+                background: {p["input_bg"]};
                 text-align: center;
-            }
-            QProgressBar::chunk {
-                background: #1f7f9a;
+            }}
+            QProgressBar::chunk {{
+                background: {p["accent"]};
                 border-radius: 6px;
-            }
-            #LogOutput {
+            }}
+            #LogOutput {{
                 font-family: Consolas, monospace;
                 font-size: 9pt;
-            }
+            }}
             """
-        )
+
+    def _apply_theme(self):
+        QApplication.instance().setFont(QFont("Segoe UI", 9))
+        self.setStyleSheet(self._build_stylesheet(THEME_PALETTES[self.current_theme]))
 
 
 def _bool_or_none(value):

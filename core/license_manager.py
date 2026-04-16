@@ -96,20 +96,32 @@ class LicenseManager:
 
         return parsed.astimezone(timezone.utc)
 
-    def _parse_days_valid(self, days_valid):
-        raw_value = str(days_valid or "").strip().lower()
-        if raw_value.endswith("d"):
+    def _parse_duration_delta(self, duration):
+        raw_value = str(duration or "").strip().lower()
+        if not raw_value:
+            raise ValueError("Duration must be a positive duration, such as 5m, 2h, 14, or 14d.")
+
+        unit = "d"
+        if raw_value[-1].isalpha():
+            unit = raw_value[-1]
             raw_value = raw_value[:-1].strip()
 
         try:
-            parsed_days = int(raw_value)
+            parsed_value = int(raw_value)
         except (TypeError, ValueError) as exc:
-            raise ValueError("Duration must be a positive number of days, such as 14 or 14d.") from exc
+            raise ValueError("Duration must be a positive duration, such as 5m, 2h, 14, or 14d.") from exc
 
-        if parsed_days <= 0:
-            raise ValueError("Duration must be a positive number of days, such as 14 or 14d.")
+        if parsed_value <= 0 or unit not in {"m", "h", "d"}:
+            raise ValueError("Duration must be a positive duration, such as 5m, 2h, 14, or 14d.")
 
-        return parsed_days
+        if unit == "m":
+            return timedelta(minutes=parsed_value)
+        if unit == "h":
+            return timedelta(hours=parsed_value)
+        return timedelta(days=parsed_value)
+
+    def _parse_days_valid(self, days_valid):
+        return self._parse_duration_delta(days_valid)
 
     def _build_status(
         self,
@@ -446,7 +458,7 @@ class LicenseManager:
                 f"{', '.join(sorted(self.PAID_TIERS))}"
             )
 
-        days_valid = self._parse_days_valid(days_valid)
+        duration_delta = self._parse_days_valid(days_valid)
 
         issued_at = self._now()
         payload = {
@@ -455,7 +467,7 @@ class LicenseManager:
             "tier": normalized_tier,
             "customer": normalized_customer,
             "issued_at": self._format_timestamp(issued_at),
-            "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
+            "expires_at": self._format_timestamp(issued_at + duration_delta),
             "issued_by": "development-test"
         }
 
@@ -467,7 +479,7 @@ class LicenseManager:
         if not normalized_tester:
             raise ValueError("Tester name is required for a tester license.")
 
-        days_valid = self._parse_days_valid(days_valid)
+        duration_delta = self._parse_days_valid(days_valid)
 
         issued_at = self._now()
         payload = {
@@ -476,7 +488,7 @@ class LicenseManager:
             "tier": "tester",
             "customer": normalized_tester,
             "issued_at": self._format_timestamp(issued_at),
-            "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
+            "expires_at": self._format_timestamp(issued_at + duration_delta),
             "issued_by": "private-tester"
         }
 
@@ -495,7 +507,7 @@ class LicenseManager:
                 f"{', '.join(sorted(self.PAID_TIERS))}"
             )
 
-        days_valid = self._parse_days_valid(days_valid)
+        duration_delta = self._parse_days_valid(days_valid)
         issued_at = self._now()
         license_prefix = self.PAID_TIER_LICENSE_PREFIXES.get(normalized_tier, "PAID")
         payload = {
@@ -504,7 +516,7 @@ class LicenseManager:
             "tier": normalized_tier,
             "customer": normalized_customer,
             "issued_at": self._format_timestamp(issued_at),
-            "expires_at": self._format_timestamp(issued_at + timedelta(days=days_valid)),
+            "expires_at": self._format_timestamp(issued_at + duration_delta),
             "issued_by": "paid-private"
         }
 

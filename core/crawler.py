@@ -347,7 +347,7 @@ def _build_final_selection(
     weak_seed_fallback_urls,
     max_urls
 ):
-    max_final_urls = min(int(max_urls or 20), 20)
+    max_final_urls = max(1, int(max_urls or 20))
     target_has_query = bool(urlparse(str(explicit_target_url or "")).query)
     high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
 
@@ -1147,7 +1147,7 @@ def run_crawler(
     )
     log_info(f"[Crawler] Parameterized URLs discovered: {stats['parameterized_url_candidates']}")
 
-    discovery_limit = min(int(max_urls or 10), 20)
+    discovery_limit = max(1, int(max_urls or 10))
     degraded_reasons = set()
     seed_5xx_detected = seed_initial_status_code is not None and 500 <= int(seed_initial_status_code) <= 599
     if seed_5xx_detected:

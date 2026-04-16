@@ -122,4 +122,6 @@ Expected good result:
 - The build is Windows-focused.
 - The package does not include real auth cookies, tester keys, paid keys, or local runtime state.
 - Operators should run scans only against systems they are authorized to test.
-- The desktop GUI has a separate package path documented in `docs/desktop_gui.md`.
+- The desktop GUI has a separate supported package path documented in `docs/desktop_gui.md`.
+- GUI builds must be run with `tools\build_windows_gui.ps1`; do not run or distribute PyInstaller intermediates from `build\`.
+- For GUI delivery, distribute the full `dist\sentinelhunter-gui\` folder, not `dist\gui.exe` or a single executable copied out of the folder.

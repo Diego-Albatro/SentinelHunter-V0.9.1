@@ -130,6 +130,118 @@ class GuiAdapterTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
         self.assertIn("License Status", completed.stdout)
 
+    def test_desktop_window_layout_has_stable_resizable_regions_when_qt_available(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtCore import QSettings, Qt
+            from PySide6.QtWidgets import QApplication, QFrame, QLabel, QScrollArea, QSplitter, QTabWidget, QTableWidget
+            from sentinelhunter.gui.app import SETTINGS_APP, SETTINGS_ORG, THEME_SETTING_KEY, SentinelHunterWindow
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"PySide6 not installed: {exc}")
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = SentinelCliAdapter(
+                cli_command=[sys.executable, "-c", "print('gui-layout-ok')"],
+                cwd=temp_dir,
+            )
+            window = SentinelHunterWindow(adapter=adapter)
+            self.addCleanup(window.deleteLater)
+            self.addCleanup(window.close)
+            window.show()
+            app.processEvents()
+
+            self.assertGreaterEqual(window.minimumWidth(), 1080)
+            self.assertGreaterEqual(window.nav.minimumWidth(), 274)
+            self.assertLessEqual(window.nav.maximumWidth(), 304)
+            self.assertEqual(window.stack.count(), 8)
+            self.assertIsNotNone(window.findChild(QSplitter, "MainHorizontalSplitter"))
+            self.assertIsNotNone(window.findChild(QSplitter, "MainVerticalSplitter"))
+            self.assertIsNotNone(window.findChild(QFrame, "HeroPanel"))
+            self.assertIsNotNone(window.findChild(QFrame, "EmptyState"))
+            self.assertGreaterEqual(len(window.findChildren(QLabel, "StatusBadge")), 4)
+            self.assertTrue(window.nav.hasMouseTracking())
+            self.assertEqual(window.nav.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+            self.assertGreaterEqual(len(window.findChildren(QTabWidget, "SectionTabs")), 2)
+            self.assertTrue(all(table.hasMouseTracking() for table in window.findChildren(QTableWidget)))
+            stylesheet = window.styleSheet()
+            for selector in (
+                "QListWidget::item:hover",
+                "QPushButton:pressed",
+                "QLineEdit:focus",
+                "QTableWidget::item:hover",
+                "QCheckBox::indicator:checked",
+                "#HeroPanel",
+                "#EmptyState",
+                "#StatusBadge",
+            ):
+                self.assertIn(selector, stylesheet)
+
+            for row in range(window.stack.count()):
+                window.nav.setCurrentRow(row)
+                app.processEvents()
+                self.assertEqual(window.stack.currentIndex(), row)
+
+            for width, height in ((1440, 900), (1180, 760), (1080, 720)):
+                window.resize(width, height)
+                app.processEvents()
+                self.assertGreaterEqual(window.stack.width(), 700)
+                self.assertGreaterEqual(window.log_output.height(), 110)
+                for scroll in window.findChildren(QScrollArea, "PageScroll"):
+                    self.assertEqual(scroll.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+
+            self.assertIn("Runtime output", window.log_output.placeholderText())
+            self.assertIn("Run summary", window.scan_preview.placeholderText())
+            self.assertIn("License status", window.license_output.placeholderText())
+
+    def test_desktop_theme_switching_persists_when_qt_available(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtCore import QSettings
+            from PySide6.QtWidgets import QApplication
+            from sentinelhunter.gui.app import SETTINGS_APP, SETTINGS_ORG, THEME_SETTING_KEY, SentinelHunterWindow
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"PySide6 not installed: {exc}")
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            QSettings.setDefaultFormat(QSettings.IniFormat)
+            QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, temp_dir)
+            settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+            settings.clear()
+            settings.sync()
+
+            adapter = SentinelCliAdapter(
+                cli_command=[sys.executable, "-c", "print('gui-theme-ok')"],
+                cwd=temp_dir,
+            )
+            window = SentinelHunterWindow(adapter=adapter)
+            self.addCleanup(window.deleteLater)
+            self.addCleanup(window.close)
+            window.show()
+            app.processEvents()
+
+            self.assertEqual(window.current_theme, "dark")
+            self.assertEqual(window.theme_combo.currentData(), "dark")
+            self.assertIn("#10151d", window.styleSheet())
+
+            window._set_theme("light")
+            app.processEvents()
+
+            self.assertEqual(window.current_theme, "light")
+            self.assertEqual(window.theme_combo.currentData(), "light")
+            self.assertEqual(settings.value(THEME_SETTING_KEY), "light")
+            self.assertIn("#edf2f7", window.styleSheet())
+
+            second_window = SentinelHunterWindow(adapter=adapter)
+            self.addCleanup(second_window.deleteLater)
+            self.addCleanup(second_window.close)
+            second_window.show()
+            app.processEvents()
+
+            self.assertEqual(second_window.current_theme, "light")
+            self.assertEqual(second_window.theme_combo.currentData(), "light")
+
 
 if __name__ == "__main__":
     unittest.main()

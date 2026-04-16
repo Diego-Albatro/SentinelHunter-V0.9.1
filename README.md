@@ -53,14 +53,20 @@ sentinelhunter scan -u https://example.com -m balanced
 
 ### Desktop GUI
 
-The optional desktop GUI exposes the main SentinelHunter workflows without replacing the CLI backend:
+The optional desktop GUI exposes the main SentinelHunter workflows without replacing the CLI backend. The supported source entrypoint is:
 
 ```powershell
 python -m pip install -r requirements-gui.txt
 python -m sentinelhunter.gui
 ```
 
-See `docs/desktop_gui.md` for GUI pages, packaging notes, and smoke checks.
+The supported Windows package is built with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_windows_gui.ps1
+```
+
+Run or distribute only the full `dist\sentinelhunter-gui\` folder. Do not run PyInstaller intermediates from `build\` or obsolete standalone GUI artifacts. See `docs/desktop_gui.md` for GUI pages, packaging notes, and smoke checks.
 
 ### Example Commands
 

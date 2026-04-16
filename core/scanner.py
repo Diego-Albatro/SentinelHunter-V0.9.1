@@ -3245,11 +3245,11 @@ def main():
     issue_dev_parser.add_argument(
         "--days-valid",
         default=30,
-        help="Number of days before the development test license expires; accepts values such as 30 or 30d (default: 30)"
+        help="Duration before the development test license expires; accepts values such as 5m, 2h, 30, or 30d (default: 30 days)"
     )
     issue_dev_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 30m, 2h, 14d, or 365d"
     )
     issue_dev_parser.add_argument(
         "--plain",
@@ -3280,11 +3280,11 @@ def main():
     issue_tester_parser.add_argument(
         "--days-valid",
         default=14,
-        help="Number of days before the tester license expires; accepts values such as 14 or 14d (default: 14)"
+        help="Duration before the tester license expires; accepts values such as 5m, 2h, 14, or 14d (default: 14 days)"
     )
     issue_tester_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 30m, 2h, 14d, or 365d"
     )
     issue_tester_parser.add_argument(
         "--plain",
@@ -3319,11 +3319,11 @@ def main():
     issue_paid_parser.add_argument(
         "--days-valid",
         default=365,
-        help="Number of days before the paid/private license expires; accepts values such as 365 or 365d (default: 365)"
+        help="Duration before the paid/private license expires; accepts values such as 2h, 30d, 365, or 365d (default: 365 days)"
     )
     issue_paid_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 2h, 30d, 90d, or 365d"
     )
     issue_paid_parser.add_argument(
         "--plain",

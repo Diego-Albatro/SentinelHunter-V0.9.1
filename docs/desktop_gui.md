@@ -1,10 +1,24 @@
 # SentinelHunter Desktop GUI
 
-SentinelHunter Desktop is a professional Qt desktop frontend over the existing SentinelHunter CLI backend. It preserves the CLI as the source of truth for scans, licensing, reports, bundles, registry operations, workspace portability, and Bounty Mode.
+SentinelHunter Desktop is the supported Qt desktop frontend for SentinelHunter. It is a thin UI layer over the existing CLI backend, so scans, licensing, reports, bundles, registry operations, workspace portability, and Bounty Mode continue to use the same tested backend paths.
 
-## Install GUI Dependencies
+The old `ui/` Tkinter prototype and `dist/gui.exe` artifact have been removed. The only supported desktop source path is `sentinelhunter/gui/`.
 
-The GUI uses PySide6. Install the optional GUI dependency set:
+## Supported Build Environment
+
+Use Windows with Python 3.10 through 3.13. The tested local packaging environment is:
+
+- Python 3.13
+- PyInstaller 6.x
+- PySide6 6.x
+
+Install build and GUI dependencies before packaging:
+
+```powershell
+python -m pip install -r requirements-build.txt -r requirements-gui.txt
+```
+
+For source-only GUI development, the GUI dependency file is enough:
 
 ```powershell
 python -m pip install -r requirements-gui.txt
@@ -47,13 +61,13 @@ This keeps scan logic, auth-diff validation, reporting, licensing, bundles, regi
 
 ## Windows GUI EXE Build
 
-Build the desktop GUI package after installing GUI dependencies:
+Use exactly one supported GUI build command:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_windows_gui.ps1
 ```
 
-The output is:
+The final supported executable is:
 
 ```powershell
 dist\sentinelhunter-gui\sentinelhunter-gui.exe
@@ -67,12 +81,17 @@ dist\sentinelhunter-gui\sentinelhunter.exe
 
 The desktop app calls that sibling CLI backend in subprocesses so logs can stream into the GUI while the window remains responsive.
 
+Do not run any executable from `build\`. PyInstaller writes intermediate files there, and those files are not a complete runtime package. Only run or distribute the full `dist\sentinelhunter-gui\` folder.
+
 ## Packaging Notes
 
 - Copy the full `dist\sentinelhunter-gui\` folder, not just the executable.
+- Keep `sentinelhunter-gui.exe`, `sentinelhunter.exe`, and `_internal\` together in the same folder.
 - Do not include real cookies, tokens, license keys, reports, bundles, or local registry state in a public/tester package.
 - The existing CLI EXE packaging path remains separate and unchanged.
 - If a custom backend is needed, set `SENTINELHUNTER_CLI` to the desired `sentinelhunter.exe` path before launching the GUI.
+- `tools\build_windows_gui.ps1` removes stale `dist\sentinelhunter-gui\`, stale `build\sentinelhunter_gui\`, and the obsolete `dist\gui.exe` path before rebuilding.
+- The build wrapper verifies the bundled Python DLL and `requests` runtime files before reporting success.
 
 ## Smoke Checks
 
@@ -81,8 +100,23 @@ python -m py_compile sentinelhunter\gui\adapter.py sentinelhunter\gui\app.py
 python -m unittest tests.test_gui_adapter -v
 ```
 
-With PySide6 installed:
+With PySide6 installed, source launch:
 
 ```powershell
 python -m sentinelhunter.gui
 ```
+
+After packaging, smoke-check the final folder:
+
+```powershell
+dist\sentinelhunter-gui\sentinelhunter.exe --help
+dist\sentinelhunter-gui\sentinelhunter.exe license status
+dist\sentinelhunter-gui\sentinelhunter-gui.exe
+```
+
+Expected good result:
+
+- the GUI window opens from `dist\sentinelhunter-gui\`
+- the sibling CLI backend responds from the same folder
+- logs can stream through the GUI during scans
+- no Python DLL or `requests/adapters.py` errors appear
