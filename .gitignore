@@ -2,9 +2,8 @@
 # Python Core
 # =========================
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
 *.so
 
 # =========================
@@ -12,8 +11,8 @@ __pycache__/
 # =========================
 venv/
 env/
-.env/
 .venv/
+.env/
 
 # =========================
 # OS Files
@@ -34,11 +33,9 @@ logs/
 reports/
 *.html
 *.json
-!configs/bounty_mode.example.json
 
-# (Optional) Keep sample reports only:
-# !reports/sample_*.json
-# !reports/sample_*.html
+# Allow example config only
+!configs/bounty_mode.example.json
 
 # =========================
 # Delivery Bundles / Workspaces
@@ -62,11 +59,12 @@ user_b.json
 cookies.json
 *.cookies.json
 
-# Tokens / Keys
+# Auth / Secrets
 *.key
 *.pem
 *.crt
 *.pfx
+*.p12
 
 # =========================
 # Local Config Overrides
@@ -75,7 +73,7 @@ cookies.json
 *.env.local
 
 # =========================
-# Test / Temp Files
+# Temporary / Runtime Files
 # =========================
 tmp/
 temp/
@@ -88,18 +86,27 @@ temp/
 .idea/
 
 # =========================
-# Build / Cache
+# Build / Distribution
 # =========================
-.cache/
 dist/
 build/
+*.egg-info/
+
+# EXE builds (important for your case)
+*.exe
 
 # =========================
-# Coverage / Testing
+# Cache / Tooling
+# =========================
+.cache/
+.pytest_cache/
+.mypy_cache/
+
+# =========================
+# Coverage
 # =========================
 .coverage
 htmlcov/
-.pytest_cache/
 
 # =========================
 # Misc
