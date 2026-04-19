@@ -1,100 +1,28 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# CLI presentation layer is stable.
+# Any change must be explicitly approved.
+# ==========================================
+
 import logging
-import os
-import shutil
-import textwrap
-from logging.handlers import RotatingFileHandler
+import sys
 
-LOG_DIR = "logs"
-LOG_FILE = os.path.join(LOG_DIR, "sentinel.log")
-
-os.makedirs(LOG_DIR, exist_ok=True)
-
-_logger = logging.getLogger("sentinelhunter")
-_logger.setLevel(logging.INFO)
 _verbose_console = False
 
-DETAILED_CONSOLE_PREFIXES = (
-    "[DEBUG]",
-    "[DEBUG JWT]",
-    "[Passive]",
-    "[Active]",
-    "[ContentType]",
-    "[ParamDiscovery]",
-    "[SQLi]",
-    "[IDOR]",
-    "[XSS]",
-    "[DOM]",
-    "[SSTI]",
-    "[Header]",
-    "[WAF]",
-    "[Auth]",
-    "[CSRF]",
-    "[Upload]",
-    "[JS]",
-    "[API]",
-    "[Race]",
-    "[Enrichment]",
-    "[ModuleRunner]"
+handler = logging.StreamHandler(sys.stdout)
+handler.setLevel(logging.INFO)
+
+formatter = logging.Formatter(
+    "%(asctime)s - %(levelname)s - %(message)s"
 )
+handler.setFormatter(formatter)
 
+logger = logging.getLogger()
+logger.handlers = []
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
 
-class _ConsoleVerbosityFilter(logging.Filter):
-    def filter(self, record):
-        if _verbose_console:
-            return True
-
-        message = record.getMessage()
-        return not str(message).startswith(DETAILED_CONSOLE_PREFIXES)
-
-
-class _ResponsiveConsoleFormatter(logging.Formatter):
-    def format(self, record):
-        rendered = super().format(record)
-        terminal_width = max(
-            72,
-            int(shutil.get_terminal_size(fallback=(120, 30)).columns or 120)
-        )
-        wrapped_lines = []
-
-        for line in str(rendered).splitlines() or [str(rendered)]:
-            wrapped_lines.append(
-                textwrap.fill(
-                    line,
-                    width=terminal_width,
-                    subsequent_indent="    ",
-                    break_long_words=False,
-                    break_on_hyphens=False
-                )
-            )
-
-        return "\n".join(wrapped_lines)
-
-# Prevent duplicate logs from root logger
-_logger.propagate = False
-
-if not _logger.handlers:
-
-    formatter = logging.Formatter(
-        "%(asctime)s - %(levelname)s - %(message)s"
-    )
-
-    # File handler (rotating, production safe)
-    file_handler = RotatingFileHandler(
-        LOG_FILE,
-        maxBytes=5_000_000,
-        backupCount=3
-    )
-    file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(formatter)
-
-    # Console handler (so you still see output live)
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(_ResponsiveConsoleFormatter("%(asctime)s - %(levelname)s - %(message)s"))
-    console_handler.addFilter(_ConsoleVerbosityFilter())
-
-    _logger.addHandler(file_handler)
-    _logger.addHandler(console_handler)
+_logger = logger
 
 
 # ==========================================================

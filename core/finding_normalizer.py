@@ -1,3 +1,10 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# Finding normalization is validated and stable.
+# Affected URL preservation finalized.
+# Any change must be explicitly approved.
+# ==========================================
+
 from urllib.parse import urlsplit
 
 from core.models import Finding
@@ -22,39 +29,90 @@ def _url_specificity_score(value):
 
 
 def _finding_url(obj):
-    evidence = obj.get("evidence") if isinstance(obj.get("evidence"), dict) else {}
+    evidence = obj.get("evidence") or {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    else:
+        evidence = dict(evidence)
+
     evidence_summary = obj.get("evidence_summary") if isinstance(obj.get("evidence_summary"), dict) else {}
     evidence_structured = obj.get("evidence_structured") if isinstance(obj.get("evidence_structured"), dict) else {}
-    candidates = []
 
-    for priority, value in (
-        (80, obj.get("affected_url")),
-        (70, obj.get("endpoint")),
-        (65, evidence_summary.get("affected_endpoint")),
-        (64, evidence_summary.get("endpoint")),
-        (63, evidence_structured.get("affected_endpoint")),
-        (62, evidence_structured.get("endpoint")),
-        (61, evidence.get("affected_url")),
-        (60, evidence.get("affected_endpoint")),
-        (59, evidence.get("endpoint")),
-        (58, evidence.get("url")),
-        (50, obj.get("url")),
+    def add_query_endpoint(key, value):
+        current = evidence.get(key)
+        if value and "?" in str(value) and not (current and "?" in str(current)):
+            evidence[key] = value
+
+    for key in (
+        "affected_url",
+        "endpoint",
+        "tested_url",
+        "request_url",
+        "final_url",
+        "candidate_url",
+        "mutated_url",
+        "validation_url"
     ):
-        text = str(value or "").strip()
-        if text:
-            candidates.append((_url_specificity_score(text), priority, text))
+        add_query_endpoint(key, obj.get(key))
 
-    if candidates:
-        return max(candidates, key=lambda item: (item[0], item[1]))[2]
+    add_query_endpoint("affected_url", evidence_summary.get("affected_endpoint"))
+    add_query_endpoint("endpoint", evidence_summary.get("endpoint"))
+    add_query_endpoint("affected_url", evidence_structured.get("affected_endpoint"))
+    add_query_endpoint("endpoint", evidence_structured.get("endpoint"))
 
-    return obj.get("url")
+    # 1. Strongest signals (explicit tested endpoints)
+    for key in (
+        "affected_url",
+        "endpoint",
+        "tested_url",
+        "request_url",
+        "final_url",
+        "candidate_url",
+        "mutated_url",
+        "validation_url"
+    ):
+        val = evidence.get(key)
+        if val and "?" in str(val):
+            return val
+
+    # 2. Parse request example
+    req = evidence.get("request_example")
+    if req and "?" in str(req):
+        parts = str(req).split()
+        if len(parts) >= 2:
+            return parts[1]
+
+    # 3. fallback to obj url only if it contains params
+    url = obj.get("url")
+    if url and "?" in str(url):
+        return url
+
+    # 4. final fallback
+    return url
 
 
 def normalize_finding(obj):
 
     # Already a Finding object
     if isinstance(obj, Finding):
-        return obj
+        resolved_url = _finding_url({
+            "url": obj.url,
+            "evidence": obj.evidence if isinstance(obj.evidence, dict) else {}
+        })
+
+        if resolved_url == obj.url:
+            return obj
+
+        return Finding(
+            vuln_type=obj.vuln_type,
+            severity=obj.severity,
+            parameter=obj.parameter,
+            url=resolved_url,
+            confidence=obj.confidence,
+            risk_score=obj.risk_score,
+            payload=obj.payload,
+            evidence=obj.evidence
+        )
 
     # Ignore non-vulnerability metadata
     if not isinstance(obj, dict):

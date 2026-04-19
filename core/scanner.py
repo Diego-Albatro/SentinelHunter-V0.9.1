@@ -937,6 +937,20 @@ def _scan_execution_context(args, license_context=None):
     return execution_context or None
 
 
+def _crawl_execution_context(workflow_context):
+    crawl_stats = dict((workflow_context or {}).get("crawl_stats") or {})
+    if not crawl_stats.get("discovery_degraded"):
+        return None
+
+    return {
+        "discovery_degraded": True,
+        "discovery_degraded_reasons": list(crawl_stats.get("degraded_reasons") or []),
+        "discovery_failure_reason": crawl_stats.get("seed_fetch_failure_reason"),
+        "discovery_seed_only_fallback": bool(crawl_stats.get("seed_only_fallback")),
+        "discovery_seed_rate_limited": bool(crawl_stats.get("seed_rate_limited")),
+    }
+
+
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
     authenticated = bool(auth_headers or auth_cookies)
 
@@ -2469,52 +2483,6 @@ def _render_terminal_findings(scan_id, findings_list):
             )
 
         return
-
-    summary_table = Table(
-        box=box.SIMPLE_HEAVY,
-        header_style="bold cyan",
-        pad_edge=False,
-        collapse_padding=True
-    )
-    summary_table.add_column("#", justify="right", no_wrap=True, width=2)
-    summary_table.add_column("Severity", no_wrap=True, width=8)
-    summary_table.add_column(
-        "Type",
-        overflow="ellipsis",
-        max_width=24 if layout_mode == "wide" else 18
-    )
-    summary_table.add_column(
-        "Detail",
-        overflow="ellipsis",
-        max_width=18 if layout_mode == "wide" else 12
-    )
-    summary_table.add_column("Risk/Conf", no_wrap=True, width=11)
-    summary_table.add_column(
-        "URL",
-        overflow="fold",
-        min_width=30 if layout_mode == "wide" else 24,
-        max_width=60 if layout_mode == "wide" else 38,
-        ratio=2
-    )
-
-    for index, finding in enumerate(normalized_findings, start=1):
-        risk_conf = "-"
-        if finding["risk"] or finding["confidence"]:
-            risk_conf = f"{finding['risk'] or '-'} / {finding['confidence'] or '-'}"
-
-        summary_table.add_row(
-            str(index),
-            finding["severity"] or "-",
-            finding["vuln_type"],
-            finding["parameter"] or "-",
-            risk_conf,
-            _format_summary_url(
-                finding["url"],
-                max_length=_summary_url_max_length()
-            ) or "-"
-        )
-
-    RESULTS_CONSOLE.print(summary_table)
 
     for index, finding in enumerate(normalized_findings, start=1):
         detail_table = Table(show_header=False, box=None, pad_edge=False)
@@ -4105,6 +4073,10 @@ def main():
 
             report_paths = {}
             execution_context = _scan_execution_context(args, license_context)
+            crawl_execution_context = _crawl_execution_context(workflow_context)
+            if crawl_execution_context:
+                execution_context = dict(execution_context or {})
+                execution_context.update(crawl_execution_context)
             if "json" in report_formats:
                 json_path = write_json_report(
                     out_dir=args.out_dir,

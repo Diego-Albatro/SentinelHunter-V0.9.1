@@ -1,6 +1,6 @@
 import hashlib
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
@@ -9,6 +9,54 @@ from core.logger import log_info
 from core.models import Finding
 from core.scoring import calculate_risk, get_base_score
 from core.validator import validate_finding
+
+
+WEAK_GENERIC_PATH_NAMES = {"s", "r", "go", "api", "rest"}
+WEAK_GENERIC_PATH_MARKERS = ("bootstrap", "loader", "redirect", "shell")
+
+
+def _site_root(url):
+    parsed = urlparse(str(url or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        return str(url or "").strip()
+
+    return urlunparse(parsed._replace(path="/", params="", query="", fragment=""))
+
+
+def _is_weak_generic_endpoint(url):
+    parsed = urlparse(str(url or "").strip())
+    path = (parsed.path or "/").strip()
+    stripped = path.strip("/")
+
+    if not stripped:
+        return False
+
+    lower_path = stripped.lower()
+    segments = [segment for segment in lower_path.split("/") if segment]
+    last_segment = segments[-1] if segments else lower_path
+
+    if len(stripped) < 3:
+        return True
+
+    if last_segment in WEAK_GENERIC_PATH_NAMES:
+        return True
+
+    return any(marker in lower_path for marker in WEAK_GENERIC_PATH_MARKERS)
+
+
+def _prefer_human_endpoint(candidate_urls, fallback_url):
+    candidates = [str(url or "").strip() for url in list(candidate_urls or [])]
+    fallback = str(fallback_url or "").strip()
+
+    for candidate in candidates:
+        if candidate and not _is_weak_generic_endpoint(candidate):
+            return candidate
+
+    if fallback and not _is_weak_generic_endpoint(fallback):
+        return fallback
+
+    root_source = fallback or next((candidate for candidate in candidates if candidate), "")
+    return _site_root(root_source) or root_source
 
 
 class JSExposurePostureModule:
@@ -300,7 +348,17 @@ class JSExposurePostureModule:
                 source_context=source_context
             )
 
-    def _add_finding(self, findings, vuln_type, severity, parameter, url, evidence, raw_value):
+    def _add_finding(
+        self,
+        findings,
+        vuln_type,
+        severity,
+        parameter,
+        url,
+        evidence,
+        raw_value,
+        fallback_url=None
+    ):
         value_hash = hashlib.sha256(str(raw_value or "").encode("utf-8")).hexdigest()
         key = (vuln_type, self._normalize_name(parameter), value_hash)
 
@@ -312,18 +370,19 @@ class JSExposurePostureModule:
         base = get_base_score(severity)
         confidence = 0.95
         risk = calculate_risk(base, confidence)
+        affected_url = _prefer_human_endpoint([url], fallback_url or url)
 
         findings.append(validate_finding(Finding(
             vuln_type=vuln_type,
             severity=severity,
             parameter=parameter,
-            url=url,
+            url=affected_url,
             confidence=confidence,
             risk_score=risk,
             evidence=evidence
         )))
 
-    def _scan_text_source(self, text, source_context, source_url, findings):
+    def _scan_text_source(self, text, source_context, source_url, findings, fallback_url=None):
         text = str(text or "")
         if not text.strip():
             return
@@ -340,7 +399,8 @@ class JSExposurePostureModule:
                 "PRIVATE_KEY",
                 source_url,
                 evidence,
-                pem_match
+                pem_match,
+                fallback_url=fallback_url
             )
 
         for pattern in self.ASSIGNMENT_PATTERNS:
@@ -363,7 +423,8 @@ class JSExposurePostureModule:
                     name,
                     source_url,
                     evidence,
-                    value
+                    value,
+                    fallback_url=fallback_url
                 )
 
     def detect(self, target):
@@ -384,6 +445,12 @@ class JSExposurePostureModule:
 
         if response:
             body = response.get("body", "") or ""
+            page_url = _prefer_human_endpoint(
+                [response.get("url"), target],
+                target
+            )
+        else:
+            page_url = _prefer_human_endpoint([target], target)
 
         if body:
             soup = BeautifulSoup(body, "html.parser")
@@ -433,7 +500,7 @@ class JSExposurePostureModule:
                 for endpoint in JSEndpointExtractor.extract(script_body, target):
                     self._record_endpoint(endpoint, source_context)
 
-                self._scan_text_source(script_body, source_context, target, findings)
+                self._scan_text_source(script_body, source_context, page_url, findings, fallback_url=target)
 
             for tag in soup.find_all(True):
                 for attr_name, attr_value in tag.attrs.items():
@@ -451,7 +518,7 @@ class JSExposurePostureModule:
                         continue
 
                     data_blobs_analyzed += 1
-                    self._scan_text_source(attr_value, "HTML data blob", target, findings)
+                    self._scan_text_source(attr_value, "HTML data blob", page_url, findings, fallback_url=target)
 
             for script_url in first_party_scripts[:self.MAX_FIRST_PARTY_SCRIPTS]:
                 script_response = self._safe_get(script_url)
@@ -468,7 +535,7 @@ class JSExposurePostureModule:
                 for endpoint in JSEndpointExtractor.extract(script_body, script_url):
                     self._record_endpoint(endpoint, source_context)
 
-                self._scan_text_source(script_body, source_context, script_url, findings)
+                self._scan_text_source(script_body, source_context, script_url, findings, fallback_url=target)
 
         log_info(
             f"[JS] Inline scripts analyzed: {inline_scripts_analyzed} | "

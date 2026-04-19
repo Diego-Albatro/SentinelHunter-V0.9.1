@@ -1,3 +1,9 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# Reporting and finding normalization are stable.
+# Any change must be explicitly approved.
+# ==========================================
+
 # core/reporting/report_writer.py
 
 import os
@@ -1472,6 +1478,15 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
                 f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
                 f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
                 f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
+            ])
+        if execution_context.get("discovery_degraded"):
+            discovery_reasons = execution_context.get("discovery_degraded_reasons") or []
+            if isinstance(discovery_reasons, (list, tuple)):
+                discovery_reasons = ", ".join(str(reason) for reason in discovery_reasons)
+            execution_items.extend([
+                f"<li><b>Discovery degraded</b>: {esc(execution_context.get('discovery_degraded'))}</li>",
+                f"<li><b>Discovery reasons</b>: {esc(discovery_reasons or '-')}</li>",
+                f"<li><b>Seed-only fallback</b>: {esc(execution_context.get('discovery_seed_only_fallback'))}</li>",
             ])
         execution_lines = "".join(execution_items)
 

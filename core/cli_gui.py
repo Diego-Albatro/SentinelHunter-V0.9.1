@@ -1,4 +1,11 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# CLI presentation layer is stable.
+# Any change must be explicitly approved.
+# ==========================================
+
 import argparse
+import shutil
 import textwrap
 from urllib.parse import urlparse
 
@@ -7,7 +14,13 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-console = Console()
+MAX_TERMINAL_WIDTH = 100
+console = Console(
+    width=min(
+        max(int(shutil.get_terminal_size(fallback=(100, 30)).columns or 100), 72),
+        MAX_TERMINAL_WIDTH
+    )
+)
 STANDARD_MODE_URL_LIMITS = {
     "quick": 10,
     "balanced": 20,
@@ -87,12 +100,18 @@ def _print_menu_option(key, label):
 
 
 def _render_message_block(title, lines, border_style="cyan"):
+    panel_width = max(min(_terminal_width() - 8, MAX_TERMINAL_WIDTH - 8), 40)
+
     if not _is_compact_layout():
         console.print(
             Panel(
-                "\n".join(str(line) for line in lines),
+                "\n".join(
+                    "\n".join(_wrap_display_lines(line, width=panel_width))
+                    for line in lines
+                ),
                 title=title,
                 border_style=border_style,
+                expand=False,
             )
         )
         return
@@ -109,7 +128,7 @@ def _render_message_block(title, lines, border_style="cyan"):
 
 
 def _prompt_text(prompt, default=None, **kwargs):
-    value = Prompt.ask(prompt, default=default, **kwargs)
+    value = Prompt.ask(prompt, default=default, console=console, **kwargs)
     if value is None:
         value = default if default is not None else ""
     return str(value).strip()
@@ -582,14 +601,17 @@ def _render_run_summary(config):
                 console.print(f"  {wrapped_line}", markup=False)
         return
 
-    table = Table(show_header=False, box=None, pad_edge=False)
-    table.add_column(style="bold cyan")
-    table.add_column(overflow="fold")
+    table = Table(show_header=False, box=None, pad_edge=False, expand=False)
+    table.add_column(style="bold cyan", no_wrap=True)
+    table.add_column(
+        overflow="fold",
+        max_width=max(min(_terminal_width() - 28, MAX_TERMINAL_WIDTH - 28), 28)
+    )
 
     for label, value in visible_rows:
         table.add_row(label, value)
 
-    console.print(Panel(table, title="Run Summary", border_style="cyan"))
+    console.print(Panel(table, title="Run Summary", border_style="cyan", expand=False))
 
 
 def _confirm_or_cancel(config, prompt="Start this workflow?"):
@@ -603,12 +625,13 @@ def _confirm_or_cancel(config, prompt="Start this workflow?"):
             console.print("[yellow]Launcher cancelled.[/yellow]")
             return None
     console.print("[yellow]Run only against systems you are authorized to test or manage.[/yellow]")
-    confirmed = _ask_confirm(prompt, default=True)
+    confirmed = _ask_confirm(prompt, default=False)
     if _is_back(confirmed):
         return BACK
     if _is_cancel(confirmed) or not confirmed:
         console.print("[yellow]Launcher cancelled.[/yellow]")
         return None
+    console.print()
     return _namespace({key: value for key, value in config.items() if key not in {"workflow_label", "operation_label"}})
 
 

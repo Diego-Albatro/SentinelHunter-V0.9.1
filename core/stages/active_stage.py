@@ -1,3 +1,10 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# ActiveStage is validated and stable.
+# ParamDiscovery + API handling finalized.
+# Any change must be explicitly approved.
+# ==========================================
+
 from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, urlunparse, quote
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -787,6 +794,87 @@ class ActiveStage:
         params = {}
 
         # ==========================================
+        # NEW: Initialize Request Budget (ADDITIVE)
+        # ==========================================
+        budget = RequestBudget(self.mode)
+        if reduced_api_scan:
+            budget.max_requests = min(budget.max_requests, 60)
+
+        # ==========================================
+        # NEW: Safe request wrapper (ADDITIVE)
+        # ==========================================
+        def safe_get(url):
+            if time_budget_reached():
+                return None
+
+            if not budget.allow():
+                return None
+
+            try:
+                try:
+                    response = active_request_engine.get(url, use_cache=False)
+                except TypeError:
+                    response = active_request_engine.get(url)
+
+                time.sleep(0.02)
+                return response
+
+            except Exception:
+                return None
+
+        def safe_post(url, **kwargs):
+            if time_budget_reached():
+                return None
+
+            if not budget.allow():
+                return None
+
+            try:
+                return active_request_engine.post(url, **kwargs)
+            except Exception:
+                return None
+
+        # ==========================================
+        # Baseline request (NOW GUARDED)
+        # ==========================================
+        baseline_response = safe_get(target)
+
+        if baseline_response is None:
+            return findings
+
+        response_headers = baseline_response.get("headers") or {}
+        content_type = (
+            response_headers.get("Content-Type")
+            or response_headers.get("content-type")
+            or ""
+        ).lower()
+
+        is_json_response = "application/json" in content_type
+        target_lower = str(target or "").lower()
+        is_api_path = (
+            "/api/" in target_lower
+            or target_lower.endswith("/api")
+            or "/rest/" in target_lower
+            or target_lower.endswith("/rest")
+            or "/graphql" in target_lower
+        )
+        baseline_forms = []
+        form_params = []
+
+        baseline_forms = FormParser.extract_forms(
+            baseline_response.get("body", "") or "",
+            target
+        ) or []
+
+        for form in baseline_forms:
+            for name in form.get("params") or []:
+                name = str(name or "").strip()
+                if name and name not in form_params:
+                    form_params.append(name)
+
+        has_form_params = bool(form_params)
+
+        # ==========================================
         # PARAMETER DISCOVERY / SELECTION
         # ==========================================
 
@@ -795,6 +883,23 @@ class ActiveStage:
             real_params = list(dict.fromkeys(
                 key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
             ))
+            has_query_params = bool(real_params)
+            response_body = str((baseline_response or {}).get("body") or "").lower()
+
+            has_form_inputs = any(tag in response_body for tag in ("<input", "<textarea", "<select"))
+
+            low_signal_page = (
+                not real_params
+                and not has_form_inputs
+                and "?" not in str(target or "")
+            )
+            reduced_low_input_single_url = (
+                is_single_url_batch
+                and not real_params
+                and not has_form_params
+                and not is_json_response
+                and not is_api_path
+            )
 
             if self.mode == "quick":
                 param_limit = 2
@@ -802,6 +907,11 @@ class ActiveStage:
                 param_limit = 3
             else:
                 param_limit = 5
+
+            if reduced_low_input_single_url:
+                log_info("[Active] Reduced active scan due to low-input single URL")
+                log_info("[Active] No parameters available for single-URL balanced validation")
+                return findings
 
             # ------------------------------------------
             # If URL already has real params, use them directly
@@ -823,9 +933,26 @@ class ActiveStage:
                     log_info(f"[Active] Using real URL parameters: {filtered}")
 
             # ------------------------------------------
+            # If baseline HTML already exposed form params, use them directly
+            # ------------------------------------------
+            elif has_form_params:
+
+                ranked_form_params, _ = rank_param_names(
+                    form_params,
+                    source="form",
+                    context=parsed.path
+                )
+                filtered = ranked_form_params[:param_limit]
+
+                params = {p: ["1"] for p in filtered}
+
+                if filtered:
+                    log_info(f"[Active] Using form parameters from baseline: {filtered}")
+
+            # ------------------------------------------
             # Otherwise run parameter discovery
             # ------------------------------------------
-            else:
+            elif not is_json_response and not is_api_path and not low_signal_page:
 
                 normalized_path = parsed.path.rstrip("/") or "/"
                 cache_key = (parsed.netloc, normalized_path, self.mode)
@@ -889,47 +1016,6 @@ class ActiveStage:
         except Exception as e:
             log_info(f"[Active] Param discovery failed: {e}")
 
-
-        # ==========================================
-        # NEW: Initialize Request Budget (ADDITIVE)
-        # ==========================================
-        budget = RequestBudget(self.mode)
-        if reduced_api_scan:
-            budget.max_requests = min(budget.max_requests, 60)
-
-        # ==========================================
-        # NEW: Safe request wrapper (ADDITIVE)
-        # ==========================================
-        def safe_get(url):
-            if time_budget_reached():
-                return None
-
-            if not budget.allow():
-                return None
-
-            try:
-                try:
-                    response = active_request_engine.get(url, use_cache=False)
-                except TypeError:
-                    response = active_request_engine.get(url)
-
-                time.sleep(0.02)
-                return response
-
-            except Exception:
-                return None
-
-        def safe_post(url, **kwargs):
-            if time_budget_reached():
-                return None
-
-            if not budget.allow():
-                return None
-
-            try:
-                return active_request_engine.post(url, **kwargs)
-            except Exception:
-                return None
 
         def run_param_diff(url, params, request_func, baseline_response):
             if not params or not isinstance(params, dict) or len(params) > 3:
@@ -1030,14 +1116,6 @@ class ActiveStage:
             request_url = urlunparse(request_parsed._replace(query=request_query))
             return safe_get(request_url)
 
-
-        # ==========================================
-        # Baseline request (NOW GUARDED)
-        # ==========================================
-        baseline_response = safe_get(target)
-
-        if baseline_response is None:
-            return findings
 
         try:
             if params and isinstance(params, dict):
@@ -1394,7 +1472,7 @@ class ActiveStage:
         # FORM DISCOVERY
         # ==========================================
 
-        forms = []
+        forms = baseline_forms
         form_content_type_counts = {
             "form": 0,
             "multipart": 0,
@@ -1402,7 +1480,6 @@ class ActiveStage:
         }
 
         if self.mode != "quick" and not time_budget_reached():
-            forms = FormParser.extract_forms(baseline_body, target)
 
             if forms:
                 log_info(f"[Active] Forms discovered: {len(forms)}")

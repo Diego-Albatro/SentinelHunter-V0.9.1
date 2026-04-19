@@ -1,6 +1,7 @@
 import uuid
 import threading
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import time
 from urllib.parse import urljoin, urlparse, urldefrag
 
@@ -53,6 +54,9 @@ AUTH_NOISE_MARKERS = {
     "unstable_response",
 }
 
+FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS = 1.5
+RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS = 2.0
+
 
 def _read_finding_field(finding, name, default=None):
     if isinstance(finding, dict):
@@ -82,6 +86,81 @@ def _to_float(value, default=0.0):
         return float(value)
     except Exception:
         return default
+
+
+def _header_value(headers, name):
+    expected = str(name).lower()
+    for key, value in (headers or {}).items():
+        if str(key).lower() == expected:
+            return value
+    return None
+
+
+def _parse_retry_after_seconds(value, reference_time=None):
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return None
+
+    try:
+        return max(0.0, float(raw_value))
+    except ValueError:
+        pass
+
+    try:
+        retry_after_at = parsedate_to_datetime(raw_value)
+        if retry_after_at.tzinfo is None:
+            retry_after_at = retry_after_at.replace(tzinfo=timezone.utc)
+        if reference_time is None:
+            reference = datetime.now(timezone.utc)
+        else:
+            reference = datetime.fromtimestamp(reference_time, tz=timezone.utc)
+        return max(0.0, (retry_after_at - reference).total_seconds())
+    except Exception:
+        return None
+
+
+def _baseline_to_crawler_cooldown(avg_latency, baseline_response, baseline_completed_at=None, now=None):
+    response = baseline_response or {}
+    headers = response.get("headers") or {}
+    retry_after = _parse_retry_after_seconds(
+        _header_value(headers, "Retry-After"),
+        reference_time=baseline_completed_at or now
+    )
+
+    try:
+        status_code = int(response.get("status_code") or 0)
+    except Exception:
+        status_code = 0
+
+    cooldown = 0.0
+    reason = None
+
+    if status_code == 429:
+        cooldown = retry_after if retry_after is not None else RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS
+        reason = "retry_after" if retry_after is not None else "baseline_429"
+    elif retry_after is not None:
+        cooldown = retry_after
+        reason = "retry_after"
+    elif avg_latency is not None and avg_latency < 1.0:
+        cooldown = FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS
+        reason = "fast_baseline"
+
+    if cooldown <= 0:
+        return 0.0, None
+
+    if now is None:
+        now = time.time()
+    if baseline_completed_at is not None:
+        cooldown = max(0.0, cooldown - max(0.0, now - baseline_completed_at))
+
+    return cooldown, reason
+
+
+def _share_baseline_pacing_state(baseline_engine, request_engine):
+    try:
+        request_engine.rate_limiter.last_request_time = baseline_engine.rate_limiter.last_request_time
+    except Exception:
+        pass
 
 
 def _to_int(value):
@@ -999,14 +1078,18 @@ class ScanController:
         self._apply_auth_context(temp_engine)
         self._bind_auth_diff_observer(temp_engine)
 
+        baseline_response = None
+        baseline_completed_at = None
+
         try:
             samples = []
             log_info("[ScanController] Measuring baseline latency")
 
             for _ in range(1):
                 start = time.time()
-                temp_engine.get(self.target)
-                samples.append(time.time() - start)
+                baseline_response = temp_engine.get(self.target)
+                baseline_completed_at = time.time()
+                samples.append(baseline_completed_at - start)
 
             avg_latency = sum(samples) / len(samples) if samples else 1.0
 
@@ -1055,6 +1138,7 @@ class ScanController:
         )
         self._apply_auth_context(request_engine)
         self._bind_auth_diff_observer(request_engine)
+        _share_baseline_pacing_state(temp_engine, request_engine)
 
         # -----------------------------------------------------
         # Initialize Adaptive Scan Profile (ONCE PER SCAN)
@@ -1128,6 +1212,18 @@ class ScanController:
             log_info("[Crawler] Effective URL list size: 1")
 
         else:
+            crawler_start_cooldown, crawler_start_cooldown_reason = _baseline_to_crawler_cooldown(
+                avg_latency,
+                baseline_response,
+                baseline_completed_at
+            )
+            if crawler_start_cooldown > 0:
+                log_info(
+                    "[Crawler] Startup cooldown after baseline "
+                    f"({crawler_start_cooldown_reason}): {round(crawler_start_cooldown, 3)}s"
+                )
+                time.sleep(crawler_start_cooldown)
+
             log_info(f"[Crawler] Starting crawl (depth={crawl_depth})")
 
             mode_url_limit = self.max_urls_override or MODE_URL_LIMITS.get(
@@ -1155,8 +1251,20 @@ class ScanController:
             if fetch_failures > 0:
                 log_info(f"[Crawler] Fetch failures observed: {fetch_failures}")
 
+            degraded_reasons = list((crawl_stats or {}).get("degraded_reasons") or [])
+            if (crawl_stats or {}).get("discovery_degraded"):
+                log_info(
+                    "[ScanController] Discovery degraded: "
+                    f"{','.join(degraded_reasons) if degraded_reasons else 'unknown'}"
+                )
+            if (crawl_stats or {}).get("seed_rate_limited") and mode_url_limit > 1:
+                log_info(
+                    "[ScanController] Deep/broad scan degraded by seed rate limiting; "
+                    "discovery is incomplete and results may be seed-only/root-only."
+                )
+
             if len(discovered_urls) <= 1 and fetch_failures > 0:
-                log_info("[Crawler] Fallback to seed URL only")
+                log_info("[Crawler] Fallback to seed URL only (degraded discovery)")
                 discovered_urls = [self.target]
 
             log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")

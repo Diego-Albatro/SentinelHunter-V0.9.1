@@ -1,11 +1,21 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# Crawler and request engine are stable.
+# Any change must be explicitly approved.
+# ==========================================
+
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urljoin, urlparse, urldefrag, urlunparse
 from bs4 import BeautifulSoup
 import re
+import random
 import time
 
 from core.logger import log_info
 from core.js_endpoint_extractor import JSEndpointExtractor
 from core.js_param_miner import JSParamMiner
+from core.request_engine import DEFAULT_BROWSER_HEADERS
 
 
 RAW_HREF_RE = re.compile(
@@ -19,10 +29,11 @@ STATIC_PATH_EXTENSIONS = (
     ".mp4", ".mp3", ".avi", ".mov", ".webm",
     ".pdf", ".zip", ".rar", ".7z"
 )
-CRAWLER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    "Accept": "text/html,application/xhtml+xml"
-}
+CRAWLER_HEADERS = dict(DEFAULT_BROWSER_HEADERS)
+SEED_JITTER_MIN_SECONDS = 0.2
+SEED_JITTER_MAX_SECONDS = 0.8
+SEED_RETRY_AFTER_MAX_SECONDS = 10.0
+SEED_RATE_LIMIT_MAX_RETRIES = 2
 IMPORTANT_DISCOVERY_KEYWORDS = (
     "/api",
     "/auth",
@@ -415,28 +426,60 @@ def _build_seed_fallback_urls(original_target):
     return _dedupe_urls(fallback_urls)
 
 
-def _seed_retry_delay(response):
-    headers = dict((response or {}).get("headers", {}) or {})
-    retry_after = str(headers.get("Retry-After", "") or "").strip()
+def _header_value(headers, name):
+    expected = str(name or "").strip().lower()
+
+    for key, value in dict(headers or {}).items():
+        if str(key or "").strip().lower() == expected:
+            return value
+
+    return None
+
+
+def _parse_retry_after_seconds(value):
+    raw_value = str(value or "").strip()
+
+    if not raw_value:
+        return None
 
     try:
-        retry_seconds = float(retry_after)
+        return max(0.0, float(raw_value))
+    except ValueError:
+        pass
+
+    try:
+        retry_at = parsedate_to_datetime(raw_value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
     except Exception:
-        retry_seconds = None
+        return None
+
+
+def _seed_request_jitter_delay():
+    return random.uniform(SEED_JITTER_MIN_SECONDS, SEED_JITTER_MAX_SECONDS)
+
+
+def _seed_retry_delay(response, retry_attempt=1):
+    headers = dict((response or {}).get("headers", {}) or {})
+    retry_seconds = _parse_retry_after_seconds(_header_value(headers, "Retry-After"))
 
     if retry_seconds is not None:
-        return max(1.0, min(retry_seconds, 5.0))
+        return min(retry_seconds, SEED_RETRY_AFTER_MAX_SECONDS)
 
-    status_code = response.get("status_code")
-    if int(status_code or 0) == 429:
-        return 2.0
+    try:
+        attempt = max(1, int(retry_attempt or 1))
+    except Exception:
+        attempt = 1
 
-    return 1.5
+    base_delay = min(float(attempt), 3.0)
+    jitter = random.uniform(0.0, min(1.0, base_delay))
+    return min(base_delay + jitter, 4.0)
 
 
 def _should_retry_seed_response(status_code):
     try:
-        return int(status_code) in {503}
+        return int(status_code) in {429, 503}
     except Exception:
         return False
 
@@ -511,7 +554,14 @@ def _normalize_fetch_response(response, fallback_url):
     }
 
 
-def _fetch_page(url, request_engine=None, session=None, timeout=None, shared_client=False):
+def _fetch_page(
+    url,
+    request_engine=None,
+    session=None,
+    timeout=None,
+    shared_client=False,
+    max_rate_limit_retries=1
+):
     def _perform_request_once():
         started_at = time.perf_counter()
 
@@ -560,21 +610,38 @@ def _fetch_page(url, request_engine=None, session=None, timeout=None, shared_cli
     if fetch_reason is not None:
         return normalized, fetch_reason
 
-    if int(normalized.get("status_code") or 0) == 429:
-        log_info("[Crawler] Rate limited, backing off...")
-        time.sleep(2)
+    try:
+        rate_limit_retries = max(0, int(max_rate_limit_retries or 0))
+    except Exception:
+        rate_limit_retries = 0
+
+    retry_attempt = 1
+
+    while int(normalized.get("status_code") or 0) == 429 and retry_attempt <= rate_limit_retries:
+        retry_delay = _seed_retry_delay(normalized, retry_attempt=retry_attempt)
+        retry_after = _parse_retry_after_seconds(
+            _header_value(normalized.get("headers", {}), "Retry-After")
+        )
+
+        if retry_after is not None:
+            log_info(f"[Crawler] Rate limited, honoring Retry-After: {round(retry_delay, 3)}s")
+        else:
+            log_info(f"[Crawler] Rate limited, retry backoff: {round(retry_delay, 3)}s")
+
+        time.sleep(retry_delay)
         retry_response, retry_reason = _perform_request_once()
 
         if retry_reason is not None:
             return retry_response, retry_reason
 
-        if int(retry_response.get("status_code") or 0) == 429:
-            log_info("[Crawler] Still rate limited, skipping URL")
-            retry_response["body"] = ""
-            retry_response["error"] = "rate_limited"
-            return retry_response, "rate_limited"
-
         normalized = retry_response
+        retry_attempt += 1
+
+    if int(normalized.get("status_code") or 0) == 429:
+        log_info("[Crawler] Still rate limited, skipping URL")
+        normalized["body"] = ""
+        normalized["error"] = "rate_limited"
+        return normalized, "rate_limited"
 
     if normalized.get("elapsed") is not None:
         log_info(f"[Crawler] Fetch completed in {normalized['elapsed']} seconds")
@@ -619,6 +686,8 @@ def run_crawler(
     seed_retry_failed = False
     seed_no_js_extraction = False
     seed_non_200_html_parsed = False
+    seed_fetch_failure_reason = None
+    seed_only_fallback = False
 
     def record_observed_url(bucket, candidate_url):
         normalized_url = _canonical_crawl_url(candidate_url)
@@ -706,12 +775,18 @@ def run_crawler(
         if is_seed_page and request_engine is not None:
             log_info("[Crawler] Seed fetch using shared HTTP client")
 
+        if is_seed_page:
+            seed_jitter_delay = _seed_request_jitter_delay()
+            log_info(f"[Crawler] Seed fetch jitter delay: {round(seed_jitter_delay, 3)}s")
+            time.sleep(seed_jitter_delay)
+
         response, fetch_reason = _fetch_page(
             url,
             request_engine=request_engine,
             session=session,
             timeout=shared_timeout,
-            shared_client=is_seed_page and request_engine is not None
+            shared_client=is_seed_page and request_engine is not None,
+            max_rate_limit_retries=SEED_RATE_LIMIT_MAX_RETRIES if is_seed_page else 1
         )
 
         if is_seed_page and not fetch_reason:
@@ -727,7 +802,8 @@ def run_crawler(
                     request_engine=request_engine,
                     session=session,
                     timeout=shared_timeout,
-                    shared_client=is_seed_page and request_engine is not None
+                    shared_client=is_seed_page and request_engine is not None,
+                    max_rate_limit_retries=SEED_RATE_LIMIT_MAX_RETRIES
                 )
 
                 retry_status_code = retry_response.get("status_code")
@@ -749,6 +825,8 @@ def run_crawler(
 
         if fetch_reason and not response.get("body"):
             fetch_failures += 1
+            if is_seed_page:
+                seed_fetch_failure_reason = fetch_reason
             if url in discovered:
                 discovered.remove(url)
             log_info(f"[Crawler] Fetch failed ({fetch_reason}): {url}")
@@ -1121,8 +1199,21 @@ def run_crawler(
     if urlparse(explicit_target_url).query:
         log_info(f"[Crawler] Reserved parameterized target slots: {reserved_param_count}")
 
+    if (
+        seed_fetch_failure_reason
+        and len(discovered) == 1
+        and _canonical_crawl_url(discovered[0]) == seed_url
+    ):
+        seed_only_fallback = True
+        if seed_fetch_failure_reason == "rate_limited":
+            log_info("[CRAWLER] DISCOVERY DEGRADED: seed fetch was rate limited; final selection is seed-only")
+
     if len(discovered) == 0:
-        log_info("[Crawler] No URLs discovered, using seed as fallback")
+        seed_only_fallback = True
+        if seed_fetch_failure_reason == "rate_limited":
+            log_info("[CRAWLER] DISCOVERY DEGRADED: seed fetch was rate limited; using seed-only fallback")
+        else:
+            log_info("[Crawler] No URLs discovered, using seed as fallback")
         discovered = [seed_url]
 
     stats = {
@@ -1134,7 +1225,11 @@ def run_crawler(
         "script_file_candidates": script_file_candidates,
         "non_html_responses": non_html_responses,
         "fetch_failures": fetch_failures,
-        "parameterized_url_candidates": parameterized_url_candidates
+        "parameterized_url_candidates": parameterized_url_candidates,
+        "seed_fetch_failed": bool(seed_fetch_failure_reason),
+        "seed_fetch_failure_reason": seed_fetch_failure_reason,
+        "seed_rate_limited": seed_fetch_failure_reason == "rate_limited",
+        "seed_only_fallback": seed_only_fallback
     }
 
     log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")
@@ -1154,6 +1249,12 @@ def run_crawler(
         degraded_reasons.add("seed_5xx")
     if seed_retry_failed:
         degraded_reasons.add("retry_failed")
+    if seed_fetch_failure_reason:
+        degraded_reasons.add("seed_fetch_failed")
+    if seed_fetch_failure_reason == "rate_limited":
+        degraded_reasons.add("seed_rate_limited")
+    if seed_only_fallback:
+        degraded_reasons.add("seed_only_fallback")
     if seed_non_200_html_parsed:
         degraded_reasons.add("non_200_seed_html")
     if seed_no_js_extraction and (seed_5xx_detected or seed_non_200_html_parsed or seed_retry_failed):
