@@ -21,9 +21,11 @@ classifiers = [
 
 dependencies = [
     "beautifulsoup4",
+    "fastapi",
     "requests",
     "urllib3",
-    "rich"
+    "rich",
+    "uvicorn[standard]"
 ]
 
 [project.scripts]
@@ -49,7 +51,7 @@ include-package-data = false
 core = ["wordlists/*.txt"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "sentinelhunter*"]
+include = ["app*", "core*", "sentinelhunter*"]
 exclude = [
     "logs*",
     "reports*",
