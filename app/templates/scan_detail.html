@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section-head">
+  <div>
+    <p class="eyebrow">Scan detail</p>
+    <h1>{{ scan.scan_id|short_id }}</h1>
+  </div>
+  <div class="button-row">
+    <a href="/dashboard/scans" class="button secondary">Back to scans</a>
+    <a href="/dashboard/scans/{{ scan.scan_id }}" class="button secondary">Refresh status</a>
+  </div>
+</section>
+
+<section class="detail-grid" data-scan-detail="{{ scan.scan_id }}">
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Metadata</h2>
+      <div class="status-wrap">
+        <span class="poll-status" data-poll-status>Loading latest status...</span>
+        <span class="badge status-badge {{ scan.status }}" data-status-badge>{{ scan.status }}</span>
+      </div>
+    </div>
+    <dl class="meta-list">
+      <dt>Target</dt><dd>{{ scan.target }}</dd>
+      <dt>Requested mode</dt><dd>{{ scan.requested_mode }}</dd>
+      <dt>Effective mode</dt><dd>{{ scan.effective_mode }}</dd>
+      <dt>Max URLs</dt><dd>{{ scan.max_urls or '-' }}</dd>
+      <dt>Crawl enabled</dt><dd>{{ 'yes' if scan.crawl_enabled else 'no' }}</dd>
+      <dt>Exact target only</dt><dd>{{ 'yes' if scan.exact_target_only else 'no' }}</dd>
+      <dt>Created</dt><dd data-field="created_at">{{ scan.created_at|friendly_time }}</dd>
+      <dt>Started</dt><dd data-field="started_at">{{ scan.started_at|friendly_time }}</dd>
+      <dt>Completed</dt><dd data-field="completed_at">{{ scan.completed_at|friendly_time }}</dd>
+    </dl>
+    <div class="alert error {{ '' if scan.error_message else 'is-hidden' }}" data-error-message>{{ scan.error_message or '' }}</div>
+  </div>
+
+  <div class="panel" data-report-panel>
+    <div class="panel-head">
+      <h2>Reports</h2>
+      <span class="badge completed {{ '' if summary else 'is-hidden' }}" data-report-ready>ready</span>
+    </div>
+    <div class="report-actions {{ '' if scan.status == 'completed' and report else 'is-hidden' }}" data-report-actions>
+      {% if scan.status == 'completed' and report %}
+      <a class="button primary" href="/dashboard/scans/{{ scan.scan_id }}/report/html" target="_blank" rel="noopener">Open HTML report</a>
+      <a class="button secondary" href="/dashboard/scans/{{ scan.scan_id }}/download/json">Download JSON</a>
+      <a class="button secondary" href="/dashboard/scans/{{ scan.scan_id }}/download/html">Download HTML</a>
+      {% endif %}
+    </div>
+    <dl class="meta-list compact {{ '' if summary else 'is-hidden' }}" data-summary-preview>
+      <dt>Total findings</dt><dd data-summary-field="total">{{ summary.total if summary else '-' }}</dd>
+      <dt>Severity counts</dt><dd data-summary-field="severity">{{ summary.by_severity if summary else '-' }}</dd>
+      <dt>Validated</dt><dd data-summary-field="validated_findings">{{ summary.validated_findings if summary else '-' }}</dd>
+      <dt>Validated auth</dt><dd data-summary-field="validated_auth_findings">{{ summary.validated_auth_findings if summary else '-' }}</dd>
+      <dt>Delivery ready</dt><dd data-summary-field="delivery_ready">{{ 'yes' if summary and summary.delivery_ready else 'no' }}</dd>
+    </dl>
+    <p class="muted {{ 'is-hidden' if scan.status == 'completed' and report else '' }}" data-report-message>
+      {{ 'No report is available for this failed scan.' if scan.status == 'failed' else 'Reports appear here when the scan completes.' }}
+    </p>
+  </div>
+</section>
+{% endblock %}

@@ -9,8 +9,10 @@ from app.main import ScannerRunResult, Settings, create_app
 class FakeScannerRunner:
     def __init__(self, fail=False):
         self.fail = fail
+        self.calls = 0
 
     def run(self, scan, report_dir):
+        self.calls += 1
         if self.fail or "fail" in scan.target:
             raise RuntimeError("fake scanner failure")
 
@@ -49,14 +51,14 @@ class FakeScannerRunner:
 
 
 def make_client(tmp_path, runner=None):
+    runner = runner or FakeScannerRunner()
     settings = Settings(
         database_path=tmp_path / "sentinelhunter_saas.db",
         storage_root=tmp_path / "reports",
         jwt_secret="test-secret",
         project_root=tmp_path,
-        run_scans_inline=True,
     )
-    return TestClient(create_app(settings=settings, scanner_runner=runner or FakeScannerRunner()))
+    return TestClient(create_app(settings=settings, scanner_runner=runner))
 
 
 def register_and_login(client, email):
@@ -69,7 +71,8 @@ def register_and_login(client, email):
 
 
 def test_auth_scan_lifecycle_and_report_flow(tmp_path):
-    client = make_client(tmp_path)
+    runner = FakeScannerRunner()
+    client = make_client(tmp_path, runner=runner)
     headers = register_and_login(client, "user@example.com")
 
     me = client.get("/auth/me", headers=headers)
@@ -89,23 +92,36 @@ def test_auth_scan_lifecycle_and_report_flow(tmp_path):
     )
     assert created.status_code == 201
     scan = created.json()
-    assert scan["status"] == "completed"
+    assert scan["status"] == "queued"
     assert scan["effective_mode"] == "quick"
     assert scan["max_urls"] == 1
     assert scan["crawl_enabled"] is False
-    assert scan["report"]["summary"]["total"] == 1
+    assert scan["report"] is None
+    assert runner.calls == 0
 
     listed = client.get("/scans", headers=headers)
     assert listed.status_code == 200
     assert listed.json()["items"][0]["scan_id"] == scan["scan_id"]
+    assert listed.json()["items"][0]["status"] == "queued"
 
     fetched = client.get(f"/scans/{scan['scan_id']}", headers=headers)
     assert fetched.status_code == 200
+    assert fetched.json()["status"] == "queued"
+    assert client.get(f"/scans/{scan['scan_id']}/report/json", headers=headers).status_code == 409
+
+    processed = client.app.state.scan_service.process_next_queued_scan()
+    assert processed.status == "completed"
+    assert runner.calls == 1
+
+    fetched = client.get(f"/scans/{scan['scan_id']}", headers=headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["status"] == "completed"
     assert fetched.json()["report_json_path"].endswith(".json")
+    assert fetched.json()["report"]["summary"]["total"] == 1
 
     json_report = client.get(f"/scans/{scan['scan_id']}/report/json", headers=headers)
     assert json_report.status_code == 200
-    assert json_report.json()["scan_id"] == scan["scanner_scan_id"]
+    assert json_report.json()["scan_id"] == fetched.json()["scanner_scan_id"]
 
     html_report = client.get(f"/scans/{scan['scan_id']}/report/html", headers=headers)
     assert html_report.status_code == 200
@@ -128,6 +144,7 @@ def test_users_cannot_access_other_users_scans_or_reports(tmp_path):
     )
     assert created.status_code == 201
     scan_id = created.json()["scan_id"]
+    client.app.state.scan_service.process_next_queued_scan()
 
     assert client.get(f"/scans/{scan_id}", headers=user_b).status_code == 404
     assert client.get(f"/scans/{scan_id}/report/json", headers=user_b).status_code == 404
@@ -145,6 +162,10 @@ def test_failed_scan_records_failure_state(tmp_path):
     )
     assert created.status_code == 201
     scan_id = created.json()["scan_id"]
+    assert created.json()["status"] == "queued"
+
+    processed = client.app.state.scan_service.process_next_queued_scan()
+    assert processed.status == "failed"
 
     fetched = client.get(f"/scans/{scan_id}", headers=headers)
     assert fetched.status_code == 200

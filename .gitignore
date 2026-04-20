@@ -33,6 +33,8 @@ logs/
 reports/
 *.html
 *.json
+!app/templates/
+!app/templates/*.html
 
 # Allow example config only
 !configs/bounty_mode.example.json

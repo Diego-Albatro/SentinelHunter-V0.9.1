@@ -11,10 +11,9 @@ import subprocess
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlparse, urlunparse
@@ -47,6 +46,25 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def parse_utc_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 @dataclass(frozen=True)
 class Settings:
     database_path: Path
@@ -56,8 +74,13 @@ class Settings:
     jwt_issuer: str = "sentinelhunter"
     jwt_exp_minutes: int = 24 * 60
     scanner_timeout_seconds: int = 60 * 60
-    scan_workers: int = 1
-    run_scans_inline: bool = False
+    worker_poll_interval_seconds: float = 5.0
+    worker_recover_after_seconds: int = 6 * 60 * 60
+    free_scan_limit: int = 5
+    pro_scan_limit: int = 100
+    scan_creation_throttle_seconds: float = 5.0
+    user_max_running_scans: int = 2
+    global_max_running_scans: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "database_path", Path(self.database_path))
@@ -84,8 +107,28 @@ class Settings:
             project_root=project_root,
             jwt_exp_minutes=env_int("SENTINELHUNTER_JWT_EXP_MINUTES", 24 * 60),
             scanner_timeout_seconds=env_int("SENTINELHUNTER_SCANNER_TIMEOUT_SECONDS", 60 * 60),
-            scan_workers=max(1, env_int("SENTINELHUNTER_SCAN_WORKERS", 1)),
-            run_scans_inline=env_bool("SENTINELHUNTER_RUN_SCANS_INLINE", False),
+            worker_poll_interval_seconds=max(
+                0.1,
+                env_float("SENTINELHUNTER_WORKER_POLL_INTERVAL_SECONDS", 5.0),
+            ),
+            worker_recover_after_seconds=max(
+                0,
+                env_int("SENTINELHUNTER_WORKER_RECOVER_AFTER_SECONDS", 6 * 60 * 60),
+            ),
+            free_scan_limit=max(0, env_int("SENTINELHUNTER_FREE_SCAN_LIMIT", 5)),
+            pro_scan_limit=max(1, env_int("SENTINELHUNTER_PRO_SCAN_LIMIT", 100)),
+            scan_creation_throttle_seconds=max(
+                0.0,
+                env_float("SENTINELHUNTER_SCAN_CREATE_THROTTLE_SECONDS", 5.0),
+            ),
+            user_max_running_scans=max(
+                0,
+                env_int("SENTINELHUNTER_USER_MAX_RUNNING_SCANS", 2),
+            ),
+            global_max_running_scans=max(
+                0,
+                env_int("SENTINELHUNTER_GLOBAL_MAX_RUNNING_SCANS", 0),
+            ),
         )
 
 
@@ -95,6 +138,10 @@ class User:
     email: str
     password_hash: str
     created_at: str
+    plan_type: str
+    scans_used: int
+    scans_limit: int
+    last_scan_created_at: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -143,6 +190,16 @@ class DuplicateUserError(Exception):
     pass
 
 
+class ScanLimitReachedError(Exception):
+    pass
+
+
+class ScanCreationThrottledError(Exception):
+    def __init__(self, retry_after_seconds: float) -> None:
+        super().__init__("Scan creation is throttled")
+        self.retry_after_seconds = retry_after_seconds
+
+
 class ScannerRunError(Exception):
     pass
 
@@ -166,15 +223,29 @@ class ScanCreateRequest(BaseModel):
 
 
 class AppDatabase:
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        free_scan_limit: int = 5,
+        pro_scan_limit: int = 100,
+        scan_creation_throttle_seconds: float = 5.0,
+        user_max_running_scans: int = 2,
+        global_max_running_scans: int = 0,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.free_scan_limit = int(free_scan_limit)
+        self.pro_scan_limit = int(pro_scan_limit)
+        self.scan_creation_throttle_seconds = float(scan_creation_throttle_seconds)
+        self.user_max_running_scans = int(user_max_running_scans)
+        self.global_max_running_scans = int(global_max_running_scans)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
             conn.commit()
@@ -189,10 +260,15 @@ class AppDatabase:
                     user_id TEXT PRIMARY KEY,
                     email TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    plan_type TEXT NOT NULL DEFAULT 'free',
+                    scans_used INTEGER NOT NULL DEFAULT 0,
+                    scans_limit INTEGER NOT NULL DEFAULT 5,
+                    last_scan_created_at TEXT
                 )
                 """
             )
+            self._ensure_user_plan_columns(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scans (
@@ -235,21 +311,52 @@ class AppDatabase:
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_user_created ON scans(user_id, created_at)")
 
+    def _ensure_user_plan_columns(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("PRAGMA table_info(users)").fetchall()
+        columns = {row["name"] for row in rows}
+        if "plan_type" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN plan_type TEXT NOT NULL DEFAULT 'free'")
+        if "scans_used" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN scans_used INTEGER NOT NULL DEFAULT 0")
+        if "scans_limit" not in columns:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN scans_limit INTEGER NOT NULL DEFAULT 5"
+            )
+            conn.execute("UPDATE users SET scans_limit = ? WHERE plan_type = ?", (self.free_scan_limit, "free"))
+        if "last_scan_created_at" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN last_scan_created_at TEXT")
+
     def create_user(self, email: str, password_hash: str) -> User:
         user = User(
             user_id=str(uuid.uuid4()),
             email=email,
             password_hash=password_hash,
             created_at=utc_now(),
+            plan_type="free",
+            scans_used=0,
+            scans_limit=self.free_scan_limit,
+            last_scan_created_at=None,
         )
         try:
             with self.connection() as conn:
                 conn.execute(
                     """
-                    INSERT INTO users (user_id, email, password_hash, created_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO users (
+                        user_id, email, password_hash, created_at,
+                        plan_type, scans_used, scans_limit, last_scan_created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user.user_id, user.email, user.password_hash, user.created_at),
+                    (
+                        user.user_id,
+                        user.email,
+                        user.password_hash,
+                        user.created_at,
+                        user.plan_type,
+                        user.scans_used,
+                        user.scans_limit,
+                        user.last_scan_created_at,
+                    ),
                 )
         except sqlite3.IntegrityError as exc:
             raise DuplicateUserError from exc
@@ -275,6 +382,7 @@ class AppDatabase:
         crawl_enabled: bool,
         exact_target_only: bool,
     ) -> Scan:
+        created_at = utc_now()
         scan = Scan(
             scan_id=str(uuid.uuid4()),
             user_id=user_id,
@@ -285,7 +393,7 @@ class AppDatabase:
             crawl_enabled=crawl_enabled,
             exact_target_only=exact_target_only,
             status="queued",
-            created_at=utc_now(),
+            created_at=created_at,
             started_at=None,
             completed_at=None,
             report_json_path=None,
@@ -294,6 +402,22 @@ class AppDatabase:
             scanner_scan_id=None,
         )
         with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if user_row is None:
+                raise ValueError("User not found")
+
+            scans_used = int(user_row["scans_used"] or 0)
+            scans_limit = int(user_row["scans_limit"] or 0)
+            if scans_used >= scans_limit:
+                raise ScanLimitReachedError
+
+            last_created = parse_utc_datetime(user_row["last_scan_created_at"])
+            if last_created is not None and self.scan_creation_throttle_seconds > 0:
+                elapsed = (datetime.now(timezone.utc) - last_created).total_seconds()
+                if elapsed < self.scan_creation_throttle_seconds:
+                    raise ScanCreationThrottledError(self.scan_creation_throttle_seconds - elapsed)
+
             conn.execute(
                 """
                 INSERT INTO scans (
@@ -315,7 +439,28 @@ class AppDatabase:
                     scan.created_at,
                 ),
             )
+            conn.execute(
+                """
+                UPDATE users
+                SET scans_used = scans_used + 1, last_scan_created_at = ?
+                WHERE user_id = ?
+                """,
+                (created_at, user_id),
+            )
         return scan
+
+    def upgrade_user_to_pro(self, user_id: str) -> Optional[User]:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET plan_type = ?, scans_limit = ?
+                WHERE user_id = ?
+                """,
+                ("pro", self.pro_scan_limit, user_id),
+            )
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return self._user_from_row(row)
 
     def list_scans_for_user(self, user_id: str) -> List[Scan]:
         with self.connection() as conn:
@@ -344,6 +489,79 @@ class AppDatabase:
                 "UPDATE scans SET status = ?, started_at = ?, error_message = NULL WHERE scan_id = ?",
                 ("running", utc_now(), scan_id),
             )
+
+    def claim_next_queued_scan(self) -> Optional[Scan]:
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self.global_max_running_scans > 0:
+                running_count = conn.execute(
+                    "SELECT COUNT(*) AS count FROM scans WHERE status = ?",
+                    ("running",),
+                ).fetchone()
+                if int(running_count["count"] or 0) >= self.global_max_running_scans:
+                    return None
+
+            row = conn.execute(
+                """
+                SELECT candidate.scan_id
+                FROM scans AS candidate
+                WHERE candidate.status = ?
+                  AND (
+                    ? <= 0 OR (
+                      SELECT COUNT(*)
+                      FROM scans AS running_for_user
+                      WHERE running_for_user.user_id = candidate.user_id
+                        AND running_for_user.status = ?
+                    ) < ?
+                  )
+                ORDER BY
+                  (
+                    SELECT MIN(user_queue.created_at)
+                    FROM scans AS user_queue
+                    WHERE user_queue.user_id = candidate.user_id
+                      AND user_queue.status = ?
+                  ) ASC,
+                  candidate.created_at ASC
+                LIMIT 1
+                """,
+                (
+                    "queued",
+                    self.user_max_running_scans,
+                    "running",
+                    self.user_max_running_scans,
+                    "queued",
+                ),
+            ).fetchone()
+            if row is None:
+                return None
+
+            started_at = utc_now()
+            cursor = conn.execute(
+                """
+                UPDATE scans
+                SET status = ?, started_at = ?, completed_at = NULL, error_message = NULL
+                WHERE scan_id = ? AND status = ?
+                """,
+                ("running", started_at, row["scan_id"], "queued"),
+            )
+            if cursor.rowcount != 1:
+                return None
+            claimed = conn.execute("SELECT * FROM scans WHERE scan_id = ?", (row["scan_id"],)).fetchone()
+        return self._scan_from_row(claimed)
+
+    def count_running_scans(self, user_id: Optional[str] = None) -> int:
+        with self.connection() as conn:
+            if user_id is None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS count FROM scans WHERE status = ?",
+                    ("running",),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS count FROM scans WHERE status = ? AND user_id = ?",
+                    ("running", user_id),
+                ).fetchone()
+        return int(row["count"] or 0)
 
     def mark_scan_completed(
         self,
@@ -400,6 +618,22 @@ class AppDatabase:
                 ("failed", utc_now(), error_message[:4000], scan_id),
             )
 
+    def fail_stale_running_scans(self, older_than_seconds: int) -> int:
+        if older_than_seconds <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat().replace("+00:00", "Z")
+        message = "Worker recovery marked this scan failed after it stayed running too long."
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE scans
+                SET status = ?, completed_at = ?, error_message = ?
+                WHERE status = ? AND started_at IS NOT NULL AND started_at < ?
+                """,
+                ("failed", utc_now(), message, "running", cutoff),
+            )
+            return int(cursor.rowcount or 0)
+
     def get_report(self, scan_id: str) -> Optional[ReportMetadata]:
         with self.connection() as conn:
             row = conn.execute("SELECT * FROM reports WHERE scan_id = ?", (scan_id,)).fetchone()
@@ -427,6 +661,10 @@ class AppDatabase:
             email=row["email"],
             password_hash=row["password_hash"],
             created_at=row["created_at"],
+            plan_type=row["plan_type"],
+            scans_used=int(row["scans_used"] or 0),
+            scans_limit=int(row["scans_limit"] or 0),
+            last_scan_created_at=row["last_scan_created_at"],
         )
 
     @staticmethod
@@ -560,9 +798,6 @@ class ScanService:
         self.storage = storage
         self.runner = runner
         self.settings = settings
-        self.executor: Optional[ThreadPoolExecutor] = None
-        if not settings.run_scans_inline:
-            self.executor = ThreadPoolExecutor(max_workers=settings.scan_workers)
 
     def create_scan(self, user: User, payload: ScanCreateRequest) -> Scan:
         target = validate_target_url(payload.target)
@@ -577,34 +812,36 @@ class ScanService:
         crawl_enabled = bool(payload.crawl_enabled) and not exact_target_only
         max_urls = 1 if exact_target_only else payload.max_urls
 
-        scan = self.db.create_scan(
-            user_id=user.user_id,
-            target=target,
-            requested_mode=requested_mode,
-            effective_mode=requested_mode,
-            max_urls=max_urls,
-            crawl_enabled=crawl_enabled,
-            exact_target_only=exact_target_only,
-        )
-        self.submit(scan.scan_id)
-        return self.db.get_scan(scan.scan_id) or scan
+        try:
+            scan = self.db.create_scan(
+                user_id=user.user_id,
+                target=target,
+                requested_mode=requested_mode,
+                effective_mode=requested_mode,
+                max_urls=max_urls,
+                crawl_enabled=crawl_enabled,
+                exact_target_only=exact_target_only,
+            )
+        except ScanLimitReachedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Scan limit reached. Upgrade your plan.",
+            )
+        except ScanCreationThrottledError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Please wait before creating another scan.",
+                headers={"Retry-After": str(max(1, int(exc.retry_after_seconds)))},
+            )
+        return scan
 
-    def submit(self, scan_id: str) -> None:
-        if self.settings.run_scans_inline:
-            self.run_scan_job(scan_id)
-            return
-        if self.executor is None:
-            raise RuntimeError("Scan executor is not configured")
-        self.executor.submit(self.run_scan_job, scan_id)
-
-    def run_scan_job(self, scan_id: str) -> None:
-        scan = self.db.get_scan(scan_id)
+    def process_next_queued_scan(self) -> Optional[Scan]:
+        scan = self.db.claim_next_queued_scan()
         if scan is None:
-            return
-        self.db.mark_scan_running(scan_id)
-        running_scan = self.db.get_scan(scan_id)
-        if running_scan is None:
-            return
+            return None
+        return self.run_claimed_scan(scan)
+
+    def run_claimed_scan(self, running_scan: Scan) -> Scan:
         try:
             report_dir = self.storage.scan_dir(running_scan.user_id, running_scan.scan_id)
             result = self.runner.run(running_scan, report_dir)
@@ -616,11 +853,9 @@ class ScanService:
                 summary=result.summary,
             )
         except Exception as exc:
-            self.db.mark_scan_failed(scan_id, f"{type(exc).__name__}: {exc}")
+            self.db.mark_scan_failed(running_scan.scan_id, f"{type(exc).__name__}: {exc}")
 
-    def shutdown(self) -> None:
-        if self.executor is not None:
-            self.executor.shutdown(wait=False, cancel_futures=False)
+        return self.db.get_scan(running_scan.scan_id) or running_scan
 
 
 def normalize_email(email: str) -> str:
@@ -747,7 +982,14 @@ def validate_target_url(raw_target: str) -> str:
 
 
 def user_payload(user: User) -> Dict[str, Any]:
-    return {"user_id": user.user_id, "email": user.email, "created_at": user.created_at}
+    return {
+        "user_id": user.user_id,
+        "email": user.email,
+        "created_at": user.created_at,
+        "plan_type": user.plan_type,
+        "scans_used": user.scans_used,
+        "scans_limit": user.scans_limit,
+    }
 
 
 def report_payload(report: Optional[ReportMetadata]) -> Optional[Dict[str, Any]]:
@@ -803,7 +1045,14 @@ def require_completed_owned_scan(db: AppDatabase, scan_id: str, user: User) -> S
 
 def create_app(settings: Optional[Settings] = None, scanner_runner: Optional[Any] = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    db = AppDatabase(settings.database_path)
+    db = AppDatabase(
+        settings.database_path,
+        free_scan_limit=settings.free_scan_limit,
+        pro_scan_limit=settings.pro_scan_limit,
+        scan_creation_throttle_seconds=settings.scan_creation_throttle_seconds,
+        user_max_running_scans=settings.user_max_running_scans,
+        global_max_running_scans=settings.global_max_running_scans,
+    )
     db.initialize()
     storage = ReportStorage(settings.storage_root)
     runner = scanner_runner or ScannerCLIRunner(
@@ -812,19 +1061,14 @@ def create_app(settings: Optional[Settings] = None, scanner_runner: Optional[Any
     )
     service = ScanService(db=db, storage=storage, runner=runner, settings=settings)
     bearer = HTTPBearer(auto_error=False)
-
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> Iterator[None]:
-        try:
-            yield
-        finally:
-            service.shutdown()
-
-    app = FastAPI(title="SentinelHunter SaaS API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="SentinelHunter SaaS API", version="0.1.0")
     app.state.settings = settings
     app.state.db = db
     app.state.storage = storage
     app.state.scan_service = service
+    from app.billing import BillingService
+
+    app.state.billing = BillingService.from_env()
 
     def current_user(
         credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
@@ -858,6 +1102,16 @@ def create_app(settings: Optional[Settings] = None, scanner_runner: Optional[Any
     @app.get("/auth/me")
     def me(user: User = Depends(current_user)) -> Dict[str, Any]:
         return user_payload(user)
+
+    @app.post("/billing/upgrade")
+    def upgrade_plan(user: User = Depends(current_user)) -> Dict[str, Any]:
+        upgraded = db.upgrade_user_to_pro(user.user_id)
+        if upgraded is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return {
+            "user": user_payload(upgraded),
+            "billing": app.state.billing.status(),
+        }
 
     @app.post("/scans", status_code=status.HTTP_201_CREATED)
     def create_scan(payload: ScanCreateRequest, user: User = Depends(current_user)) -> Dict[str, Any]:
@@ -914,6 +1168,10 @@ def create_app(settings: Optional[Settings] = None, scanner_runner: Optional[Any
         if path is None or not path.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HTML report not found")
         return FileResponse(path, media_type="text/html", filename=f"sentinelhunter-{scan.scan_id}.html")
+
+    from app.ui import attach_ui_routes
+
+    attach_ui_routes(app)
 
     return app
 

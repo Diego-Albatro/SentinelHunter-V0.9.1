@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
     "beautifulsoup4",
     "fastapi",
+    "jinja2",
     "requests",
     "urllib3",
     "rich",
@@ -48,6 +49,7 @@ version = {attr = "sentinelhunter._version.__version__"}
 include-package-data = false
 
 [tool.setuptools.package-data]
+app = ["templates/*.html", "static/*"]
 core = ["wordlists/*.txt"]
 
 [tool.setuptools.packages.find]

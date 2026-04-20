@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title or "SentinelHunter" }} | SentinelHunter</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='/app.css') }}">
+  <script src="{{ url_for('static', path='/app.js') }}" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/dashboard" aria-label="SentinelHunter dashboard">
+      <img src="{{ url_for('static', path='/sentinel-mark.svg') }}" alt="" width="36" height="36">
+      <span>SentinelHunter</span>
+    </a>
+    {% if user %}
+    <nav class="nav-links" aria-label="Dashboard navigation">
+      <a href="/dashboard" class="{{ 'active' if active == 'dashboard' else '' }}">Home</a>
+      <a href="/dashboard/scans" class="{{ 'active' if active == 'scans' else '' }}">Scans</a>
+      <a href="/dashboard/scans/new" class="{{ 'active' if active == 'new_scan' else '' }}">New scan</a>
+    </nav>
+    <form class="logout-form" method="post" action="/logout">
+      <span class="plan-chip">{{ user.plan_type }}</span>
+      <span class="user-chip">{{ user.email }}</span>
+      <button type="submit" class="button secondary">Log out</button>
+    </form>
+    {% endif %}
+  </header>
+  <main class="page">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
