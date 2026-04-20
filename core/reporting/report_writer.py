@@ -1139,9 +1139,15 @@ def _apply_bounty_poc_context(finding):
 
 def _tested_value_for_finding(finding):
     evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = _safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _safe_dict(finding.get("evidence_structured"))
     value = _first_present(
         evidence.get("tested_value"),
         evidence.get("value"),
+        evidence_summary.get("tested_value"),
+        evidence_summary.get("value"),
+        evidence_structured.get("tested_value"),
+        evidence_structured.get("value"),
         finding.get("payload"),
     )
     if value not in (None, ""):
@@ -1183,6 +1189,18 @@ def _canonical_endpoint_for_delivery_key(finding):
         return endpoint.rstrip("/").lower()
 
 
+def _delivery_validation_reason(finding):
+    evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = _safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _safe_dict(finding.get("evidence_structured"))
+    return _first_present(
+        finding.get("validation_reason"),
+        evidence.get("validation_reason"),
+        evidence_summary.get("validation_reason"),
+        evidence_structured.get("validation_reason"),
+    )
+
+
 def _delivery_dedup_key(finding):
     finding_type = _finding_type(finding)
     if _is_auth_delivery_finding(finding):
@@ -1194,7 +1212,7 @@ def _delivery_dedup_key(finding):
         _canonical_endpoint_for_delivery_key(finding),
         str(finding.get("parameter") or finding.get("location") or "").lower(),
         _tested_value_for_finding(finding).lower(),
-        str(_safe_dict(finding.get("evidence")).get("validation_reason") or "").lower(),
+        str(_delivery_validation_reason(finding) or "").lower(),
     )
 
 

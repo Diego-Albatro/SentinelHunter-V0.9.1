@@ -387,6 +387,26 @@ def classify_waf_block_signal(baseline_status, baseline_body, response):
     return None
 
 
+def response_header_value(response, header_name):
+    expected = str(header_name or "").strip().lower()
+    for key, value in ((response or {}).get("headers") or {}).items():
+        if str(key).strip().lower() == expected:
+            return value
+    return ""
+
+
+def is_browser_executable_xss_response(response):
+    content_type = normalize_content_type(response_header_value(response, "Content-Type"))
+    if not content_type:
+        return True
+
+    return content_type in {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+    }
+
+
 def validate_reflected_xss_payload(context, unique_marker, candidate_payload, candidate_body):
     lower_candidate_body = (candidate_body or "").lower()
 
@@ -2866,6 +2886,9 @@ class ActiveStage:
                     xss_waf_retry_executed = 0
                     xss_waf_retry_confirmed = 0
                     xss_waf_retry_reason = "not_needed"
+                    validated_payload = None
+                    validated_reason = None
+                    validated_content_type = ""
 
                     for xss_payload in payload_candidates:
 
@@ -2890,6 +2913,10 @@ class ActiveStage:
                             candidate_body
                         )
 
+                        if valid and not is_browser_executable_xss_response(test_response):
+                            valid = False
+                            validation_reason = "payload reflected in non-browser-executable response"
+
                         if not valid:
                             last_reason = validation_reason or last_reason
 
@@ -2897,6 +2924,11 @@ class ActiveStage:
                             xss_valid = True
                             test_body = candidate_body
                             test_url = candidate_url
+                            validated_payload = candidate_payload
+                            validated_reason = "reflected_payload_executable_context"
+                            validated_content_type = normalize_content_type(
+                                response_header_value(test_response, "Content-Type")
+                            )
                             log_info(f"[XSS] Validation succeeded for param={param} context={context}")
                             break
 
@@ -2961,11 +2993,20 @@ class ActiveStage:
                                     retry_body
                                 )
 
+                                if retry_valid and not is_browser_executable_xss_response(retry_response):
+                                    retry_valid = False
+                                    retry_failure_reason = "payload reflected in non-browser-executable response"
+
                                 if retry_valid:
                                     xss_valid = True
                                     xss_waf_retry_confirmed = 1
                                     test_body = retry_body
                                     test_url = retry_url
+                                    validated_payload = retry_payload
+                                    validated_reason = "reflected_payload_executable_context_waf_retry"
+                                    validated_content_type = normalize_content_type(
+                                        response_header_value(retry_response, "Content-Type")
+                                    )
                                     log_info(
                                         f"[XSS] Validation succeeded for param={param} "
                                         f"context={context} via waf_retry variant={variant_name}"
@@ -3014,6 +3055,17 @@ class ActiveStage:
 
                         base = get_base_score("high")
                         risk = calculate_risk(base, conf)
+                        evidence = {
+                            "validation_status": "validated",
+                            "validation_reason": validated_reason or "reflected_payload_executable_context",
+                            "reportability": "client_reportable",
+                            "context": context,
+                            "payload_reflected": True,
+                            "content_type": validated_content_type,
+                            "marker": unique_marker,
+                            "waf_retry_confirmed": bool(xss_waf_retry_confirmed),
+                            "waf_retry_reason": xss_waf_retry_reason,
+                        }
 
                         local_findings.append(validate_finding(Finding(
                             vuln_type="xss_reflected",
@@ -3021,7 +3073,9 @@ class ActiveStage:
                             parameter=param,
                             url=test_url,
                             confidence=conf,
-                            risk_score=risk
+                            risk_score=risk,
+                            payload=validated_payload,
+                            evidence=evidence
                         )))
 
             dom_confirmed = 0

@@ -1563,6 +1563,9 @@ def evaluate_auth_context_sanity(prepared_contexts):
         },
         "user_a_classification": "WEAK_AUTH_CONTEXT",
         "user_b_classification": "WEAK_AUTH_CONTEXT",
+        "user_a_status": "WEAK_AUTH_CONTEXT",
+        "user_b_status": "WEAK_AUTH_CONTEXT",
+        "user_a_vs_user_b_distinct": False,
         "checked_endpoints": 0,
         "message": "Auth context sanity could not be determined"
     }
@@ -1657,6 +1660,9 @@ def evaluate_auth_context_sanity(prepared_contexts):
         result["user_b_metrics"],
         result["checked_endpoints"]
     )
+    result["user_a_status"] = result["user_a_classification"]
+    result["user_b_status"] = result["user_b_classification"]
+    result["user_a_vs_user_b_distinct"] = result["users_distinct_from_each_other"]
     result["message"] = (
         f"Auth context sanity checked {result['checked_endpoints']} sensitive endpoints | "
         f"user_a={result['user_a_classification']} | "
@@ -1705,7 +1711,8 @@ def analyze_auth_differences(target, stored_contexts):
             "events": events,
             "available_contexts": available_contexts,
             "compared_endpoints": 0,
-            "message": "Auth differential analysis requires multiple contexts"
+            "message": "Auth differential analysis requires multiple contexts",
+            "auth_context_sanity": sanity
         }
 
     all_urls = sorted({
@@ -2064,5 +2071,6 @@ def analyze_auth_differences(target, stored_contexts):
         "events": events,
         "available_contexts": available_contexts,
         "compared_endpoints": compared_endpoints,
-        "message": message
+        "message": message,
+        "auth_context_sanity": sanity
     }

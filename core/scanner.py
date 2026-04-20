@@ -12,7 +12,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from core.license_manager import LicenseManager
-from core.scan_controller import MODE_URL_LIMITS, ScanController, _filter_reportable_findings
+from core.scan_controller import (
+    MODE_URL_LIMITS,
+    ScanController,
+    _auth_validation_decision,
+    _filter_reportable_findings,
+)
 from core.logger import log_info, set_verbose
 from core.cli_gui import launch_scan_wizard, select_mode
 
@@ -35,8 +40,8 @@ The author is not responsible for misuse.
 MODE_HELP = (
     "Scan mode. If omitted, the interactive selector is shown.\n"
     "quick: quickest first-pass scan, crawl depth 1, scans up to 10 URLs.\n"
-    "balanced: recommended general-purpose scan, crawl depth 1, scans up to 20 URLs.\n"
-    "deep: broader, slower scan with additional payload paths, crawl depth 1, scans up to 35 URLs."
+    "balanced: recommended general-purpose scan, crawl depth 2, scans up to 20 URLs.\n"
+    "deep: broader, slower scan with additional payload paths, crawl depth 4, scans up to 35 URLs."
 )
 FEATURE_HELP = (
     "Select built-in feature groups.\n"
@@ -585,9 +590,21 @@ def apply_scan_config(args, scan_config, config_path):
 
     if not getattr(args, "mode", None) and scan_config.get("mode"):
         args.mode = str(scan_config.get("mode")).lower()
+        if args.mode == "custom":
+            args.custom_url_limit = True
+
+    if not getattr(args, "effective_mode", None):
+        effective_mode = (
+            scan_config.get("effective_mode")
+            or scan_config.get("behavior_mode")
+            or ("balanced" if getattr(args, "mode", None) == "custom" else None)
+        )
+        if effective_mode:
+            args.effective_mode = str(effective_mode).lower()
 
     if getattr(args, "max_urls", None) is None and scan_config.get("max_urls") is not None:
         args.max_urls = int(scan_config.get("max_urls"))
+        args.custom_url_limit = True
 
     if not getattr(args, "features", None) and scan_config.get("features"):
         features = scan_config.get("features")
@@ -802,9 +819,11 @@ def validate_real_target_safe_target(target):
 
 def apply_real_target_safe_overrides(args):
     args.mode = "quick"
+    args.effective_mode = "quick"
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
+    args.custom_url_limit = False
     return args
 
 
@@ -888,9 +907,11 @@ def apply_bounty_mode_overrides(args):
     args.bounty_mode = True
     args.real_target_safe = True
     args.mode = "quick"
+    args.effective_mode = "quick"
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
+    args.custom_url_limit = False
     args.bounty_max_rps = _coerce_bounty_rps(getattr(args, "bounty_max_rps", None))
 
     if not getattr(args, "features", None):
@@ -1099,6 +1120,8 @@ def run_scan(
     controlled_execution=False,
     bounty_mode=False,
     bounty_context=None,
+    custom_url_limit=False,
+    effective_mode=None,
     request_rate_limit=None
 ):
     if auth_context_profiles is None:
@@ -1124,6 +1147,8 @@ def run_scan(
         controlled_execution=controlled_execution,
         bounty_mode=bounty_mode,
         bounty_context=bounty_context,
+        custom_url_limit=custom_url_limit,
+        effective_mode=effective_mode,
         request_rate_limit=request_rate_limit
     )
     scan_id, results = controller.run()
@@ -1195,13 +1220,41 @@ def _promote_strong_auth_findings(findings):
         if not isinstance(evidence, dict):
             evidence = {}
 
+        keep, validation_status, validation_reason = _auth_validation_decision(finding)
+        if (
+            not keep
+            or validation_status != "validated"
+            or validation_reason != "cross_user_protected_content_delta"
+        ):
+            continue
+
         status = evidence.get("status", 200)
+        status_user_a = evidence.get("status_user_a") or evidence.get("user_a_status")
+        status_user_b = evidence.get("status_user_b") or evidence.get("user_b_status")
+        similarity = evidence.get("similarity")
         length_diff = evidence.get("length_difference") or evidence.get("len_diff") or 0
+
+        try:
+            status_user_a = int(status_user_a)
+            status_user_b = int(status_user_b)
+        except Exception:
+            continue
+
+        try:
+            similarity = float(similarity)
+        except Exception:
+            continue
 
         try:
             length_diff = float(length_diff)
         except Exception:
             length_diff = 0
+
+        if not (200 <= status_user_a < 300 and 200 <= status_user_b < 300):
+            continue
+
+        if similarity > 0.95:
+            continue
 
         if int(status) != 200:
             continue
@@ -3608,6 +3661,11 @@ def main():
         help="Directory for generated report files when reports are enabled (default: reports)"
     )
 
+    cli_custom_url_limit_supplied = any(
+        token == "--max-urls" or str(token).startswith("--max-urls=")
+        for token in sys.argv[1:]
+    )
+
     if len(sys.argv) == 1:
         args = launch_scan_wizard(
             default_out_dir="reports",
@@ -3617,6 +3675,12 @@ def main():
             return 0
     else:
         args = parser.parse_args()
+        args.custom_url_limit = cli_custom_url_limit_supplied
+
+    if not hasattr(args, "custom_url_limit"):
+        args.custom_url_limit = False
+    if not hasattr(args, "effective_mode"):
+        args.effective_mode = None
 
     if args.command == "license":
         return _handle_license_command(args)
@@ -3767,7 +3831,13 @@ def main():
             return 0
         if isinstance(selected_mode, dict):
             args.mode = selected_mode.get("mode")
-            if getattr(args, "max_urls", None) is None and selected_mode.get("max_urls") is not None:
+            args.effective_mode = selected_mode.get("effective_mode") or args.mode
+            args.custom_url_limit = bool(selected_mode.get("custom_url_limit"))
+            if (
+                args.custom_url_limit
+                and getattr(args, "max_urls", None) is None
+                and selected_mode.get("max_urls") is not None
+            ):
                 args.max_urls = int(selected_mode.get("max_urls"))
         else:
             args.mode = selected_mode
@@ -3775,8 +3845,21 @@ def main():
     if not args.url:
         parser.error("scan requires -u/--url or a config file with 'target' or 'url'.")
 
-    if args.mode not in ("quick", "balanced", "deep"):
-        parser.error("scan mode must be one of: quick, balanced, deep.")
+    if getattr(args, "mode", None) == "custom":
+        args.custom_url_limit = True
+        if not getattr(args, "effective_mode", None):
+            args.effective_mode = "balanced"
+    elif not getattr(args, "effective_mode", None):
+        args.effective_mode = args.mode
+
+    if args.mode not in ("quick", "balanced", "deep", "custom"):
+        parser.error("scan mode must be one of: quick, balanced, deep, custom.")
+
+    if args.effective_mode not in ("quick", "balanced", "deep"):
+        parser.error("effective scan behavior must be one of: quick, balanced, deep.")
+
+    if args.mode == "custom" and getattr(args, "max_urls", None) is None:
+        parser.error("custom scan mode requires a positive --max-urls value.")
 
     # -----------------------------
     # URL VALIDATION (add this)
@@ -3877,8 +3960,12 @@ def main():
         auth_label=getattr(args, "auth_label", None)
     )
 
-    selected_url_limit = getattr(args, "max_urls", None) or MODE_URL_LIMITS.get(
-        args.mode,
+    selected_url_limit = (
+        getattr(args, "max_urls", None)
+        if getattr(args, "custom_url_limit", False)
+        else None
+    ) or MODE_URL_LIMITS.get(
+        args.effective_mode,
         MODE_URL_LIMITS["balanced"]
     )
 
@@ -3887,7 +3974,7 @@ def main():
     )
     log_info(
         f"[CLI] URL limit: {selected_url_limit}"
-        f"{' (custom override)' if getattr(args, 'max_urls', None) else ' (mode default)'}"
+        f"{' (custom cap; maximum)' if getattr(args, 'custom_url_limit', False) else ' (mode default maximum)'}"
     )
     log_info(f"[CLI] Log output: {'verbose' if args.verbose else 'normal'}")
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
@@ -3924,6 +4011,7 @@ def main():
         target=args.url,
         profile=None,
         mode=args.mode,
+        effective_mode=args.effective_mode,
         no_crawl=args.no_crawl,
         feature_groups=selected_feature_groups,
         max_urls_override=getattr(args, "max_urls", None),
@@ -3935,6 +4023,7 @@ def main():
         controlled_execution=getattr(args, "real_target_safe", False),
         bounty_mode=getattr(args, "bounty_mode", False),
         bounty_context=_bounty_report_context(args),
+        custom_url_limit=getattr(args, "custom_url_limit", False),
         request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
@@ -3986,7 +4075,7 @@ def main():
                 sig = inspect.signature(runner.run_modules)
 
                 if "mode" in sig.parameters:
-                    extra_findings = runner.run_modules(args.url, mode=args.mode) or []
+                    extra_findings = runner.run_modules(args.url, mode=args.effective_mode) or []
                 else:
                     extra_findings = runner.run_modules(args.url) or []
 

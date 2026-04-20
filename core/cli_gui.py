@@ -206,20 +206,26 @@ def select_mode(allow_back=False, default="2"):
     if choice == "1":
         return {
             "mode": "quick",
+            "effective_mode": "quick",
             "mode_label": "quick",
             "max_urls": STANDARD_MODE_URL_LIMITS["quick"],
+            "custom_url_limit": False,
         }
     if choice == "2":
         return {
             "mode": "balanced",
+            "effective_mode": "balanced",
             "mode_label": "balanced",
             "max_urls": STANDARD_MODE_URL_LIMITS["balanced"],
+            "custom_url_limit": False,
         }
     if choice == "3":
         return {
             "mode": "deep",
+            "effective_mode": "deep",
             "mode_label": "deep",
             "max_urls": STANDARD_MODE_URL_LIMITS["deep"],
+            "custom_url_limit": False,
         }
 
     custom_limit = _ask_custom_url_limit(allow_back=allow_back)
@@ -228,9 +234,11 @@ def select_mode(allow_back=False, default="2"):
     if custom_limit is None:
         return None
     return {
-        "mode": "balanced",
+        "mode": "custom",
+        "effective_mode": "balanced",
         "mode_label": "custom URL limit (balanced behavior)",
         "max_urls": custom_limit,
+        "custom_url_limit": True,
     }
 
 
@@ -512,11 +520,13 @@ def _base_scan_config():
         "profiles_file": DEFAULT_PROFILES_FILE,
         "url": None,
         "mode": None,
+        "effective_mode": None,
         "mode_label": None,
         "crawl": True,
         "no_crawl": False,
         "features": None,
         "max_urls": None,
+        "custom_url_limit": False,
         "real_target_safe": False,
         "enable_modules": False,
         "print_findings": False,
@@ -557,7 +567,7 @@ def _render_run_summary(config):
             ("Target", config.get("url")),
             ("Manifest", config.get("engagement_manifest")),
             ("Mode", config.get("mode_label") or config.get("mode")),
-            ("URL limit", config.get("max_urls")),
+            ("URL cap (maximum)", config.get("max_urls")),
             ("Crawl", "exact target only" if config.get("no_crawl") else "same-origin crawl enabled"),
             ("Safe mode", "enabled" if config.get("real_target_safe") else "not enabled"),
             ("Bounty Mode", "enabled" if config.get("bounty_mode") else None),
@@ -1081,11 +1091,13 @@ def _advanced_custom_workflow(default_out_dir, supported_feature_groups):
             "workflow_label": "Advanced Custom Scan",
             "url": state["target"],
             "mode": mode_config["mode"],
+            "effective_mode": mode_config.get("effective_mode") or mode_config["mode"],
             "mode_label": mode_config["mode_label"],
             "crawl": not no_crawl,
             "no_crawl": no_crawl,
             "features": state.get("features"),
             "max_urls": mode_config["max_urls"],
+            "custom_url_limit": bool(mode_config.get("custom_url_limit")),
             "real_target_safe": state.get("real_target_safe", False),
             "print_findings": state.get("print_findings", False),
             "verbose": state.get("verbose", False),

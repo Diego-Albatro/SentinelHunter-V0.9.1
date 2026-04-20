@@ -106,6 +106,42 @@ class Phase7DeliveryLayerTests(unittest.TestCase):
         ]
         self.assertEqual(len(consolidated), 1)
 
+    def test_equivalent_auth_findings_consolidate_across_validation_metadata_sources(self):
+        auth_diff = _validated_auth_finding()
+        confirmed_bola = _validated_auth_finding()
+        confirmed_bola["type"] = "confirmed_bola_candidate"
+        confirmed_bola["vuln_type"] = "confirmed_bola_candidate"
+        confirmed_bola["validation_status"] = "validated"
+        confirmed_bola["validation_reason"] = "cross_user_protected_content_delta"
+        confirmed_bola["evidence"] = dict(confirmed_bola["evidence"])
+        confirmed_bola["evidence"].pop("validation_reason", None)
+        confirmed_bola["evidence_summary"] = {
+            "validation_status": "validated",
+            "validation_reason": "cross_user_protected_content_delta",
+            "tested_value": "2",
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path = write_json_report(
+                out_dir=temp_dir,
+                scan_id="phase7-mixed-metadata-dedup",
+                target="https://api.example.com/v1/users",
+                mode="quick",
+                findings=[auth_diff, confirmed_bola],
+            )
+            payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["summary"]["total"], 1)
+        self.assertEqual(payload["summary"]["validated_auth_findings"], 1)
+        self.assertEqual(
+            payload["findings"][0]["evidence_summary"].get("consolidated_instances"),
+            2,
+        )
+        self.assertEqual(
+            payload["findings"][0]["evidence_summary"].get("validation_reason"),
+            "cross_user_protected_content_delta",
+        )
+
     def test_remediation_guidance_is_added_to_major_delivery_findings(self):
         sensitive_finding = {
             "type": "sensitive_information_disclosure",

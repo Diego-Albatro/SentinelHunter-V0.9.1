@@ -9,6 +9,10 @@ from core.scan_controller import (
     _auth_validation_decision,
     _filter_reportable_findings,
 )
+from core.stages.active_stage import (
+    is_browser_executable_xss_response,
+    validate_reflected_xss_payload,
+)
 from core.scanner import (
     apply_scan_config,
     apply_real_target_safe_overrides,
@@ -165,6 +169,69 @@ class Phase6HardeningTests(unittest.TestCase):
 
         self.assertEqual(filtered, [])
         self.assertEqual(suppressed, 1)
+
+    def test_unvalidated_reflected_xss_is_suppressed(self):
+        finding = {
+            "type": "xss_reflected",
+            "url": "https://example.com/search?q=<script>XSS</script>",
+            "parameter": "q",
+            "severity": "High",
+            "confidence": 0.9,
+            "risk_score": 7.0,
+            "evidence": {},
+        }
+
+        filtered, suppressed = _filter_reportable_findings([finding])
+
+        self.assertEqual(filtered, [])
+        self.assertEqual(suppressed, 1)
+        self.assertEqual(finding["evidence"]["validation_status"], "suppressed_noise")
+        self.assertEqual(finding["evidence"]["reportability"], "suppressed")
+
+    def test_validated_reflected_xss_survives_validation_gate(self):
+        finding = {
+            "type": "xss_reflected",
+            "url": "https://example.com/search?q=%3Cscript%3EXSS123%3C/script%3E",
+            "parameter": "q",
+            "severity": "High",
+            "confidence": 0.9,
+            "risk_score": 7.0,
+            "payload": "<script>XSS123</script>",
+            "evidence": {
+                "validation_status": "validated",
+                "validation_reason": "reflected_payload_executable_context",
+                "reportability": "client_reportable",
+                "context": "html",
+                "payload_reflected": True,
+            },
+        }
+
+        filtered, suppressed = _filter_reportable_findings([finding])
+
+        self.assertEqual(filtered, [finding])
+        self.assertEqual(suppressed, 0)
+        self.assertEqual(finding["evidence"]["validation_status"], "validated")
+        self.assertEqual(finding["evidence"]["reportability"], "client_reportable")
+
+    def test_reflected_xss_requires_browser_executable_response(self):
+        marker = "XSS123"
+        payload = f"<script>{marker}</script>"
+        body = f'{{"q": "{payload}"}}'
+
+        valid, reason = validate_reflected_xss_payload("html", marker, payload, body)
+
+        self.assertTrue(valid)
+        self.assertIsNone(reason)
+        self.assertFalse(
+            valid and is_browser_executable_xss_response({
+                "headers": {"Content-Type": "application/json"}
+            })
+        )
+        self.assertTrue(
+            valid and is_browser_executable_xss_response({
+                "headers": {"Content-Type": "text/html; charset=utf-8"}
+            })
+        )
 
     def test_suppressed_findings_do_not_leak_to_json_report(self):
         suppressed = {
