@@ -29,6 +29,14 @@ class SimpleArgs:
 
 
 class Phase6HardeningTests(unittest.TestCase):
+    def _valid_distinct_auth_context_fields(self):
+        return {
+            "auth_context_validation": "multi_context_auth_observed",
+            "user_a_context_validation": "VALID_AUTH_CONTEXT",
+            "user_b_context_validation": "VALID_AUTH_CONTEXT",
+            "user_a_vs_user_b_distinct": True,
+        }
+
     def test_real_target_safe_blocks_root_urls(self):
         accepted, reason = validate_real_target_safe_target("https://example.com/")
 
@@ -119,7 +127,7 @@ class Phase6HardeningTests(unittest.TestCase):
                 "user_b_length": 400,
                 "length_delta": 5600,
                 "similarity": 0.0667,
-                "auth_context_validation": "multi_context_auth_observed",
+                **self._valid_distinct_auth_context_fields(),
             },
         }
 
@@ -128,6 +136,93 @@ class Phase6HardeningTests(unittest.TestCase):
         self.assertTrue(keep)
         self.assertEqual(status, "validated")
         self.assertIn("cross_user", reason)
+
+    def test_legacy_multi_context_auth_diff_without_final_sanity_is_suppressed(self):
+        finding = {
+            "type": "auth_diff",
+            "url": "https://api.example.com/v1/users/123",
+            "evidence": {
+                "status_user_a": 200,
+                "status_user_b": 200,
+                "user_a_length": 6000,
+                "user_b_length": 400,
+                "length_delta": 5600,
+                "similarity": 0.0667,
+                "auth_context_validation": "multi_context_auth_observed",
+            },
+        }
+
+        keep, status, reason = _auth_validation_decision(finding)
+
+        self.assertFalse(keep)
+        self.assertEqual(status, "suppressed_noise")
+        self.assertEqual(reason, "missing_final_auth_context_validation")
+
+    def test_weak_404_200_auth_diff_with_080_similarity_is_suppressed(self):
+        finding = {
+            "type": "auth_diff",
+            "url": "https://api.example.com/v1/users/123",
+            "evidence": {
+                "status_user_a": 404,
+                "status_user_b": 200,
+                "user_a_length": 800,
+                "user_b_length": 1000,
+                "length_delta": 200,
+                "similarity": 0.80,
+                **self._valid_distinct_auth_context_fields(),
+            },
+        }
+
+        filtered, suppressed = _filter_reportable_findings([finding])
+
+        self.assertEqual(filtered, [])
+        self.assertEqual(suppressed, 1)
+        self.assertEqual(finding["evidence"]["validation_status"], "suppressed_noise")
+        self.assertEqual(finding["evidence"]["validation_reason"], "non_2xx_status_pair_not_client_reportable")
+        self.assertEqual(finding["evidence"]["reportability"], "suppressed")
+
+    def test_confirmed_bola_requires_explicit_second_response_status(self):
+        finding = {
+            "type": "confirmed_bola_candidate",
+            "url": "https://api.example.com/v1/users/123",
+            "evidence": {
+                "status_user_a": 200,
+                "user_a_length": 6000,
+                "user_b_length": 400,
+                "length_delta": 5600,
+                "similarity": 0.0667,
+                **self._valid_distinct_auth_context_fields(),
+            },
+        }
+
+        filtered, suppressed = _filter_reportable_findings([finding])
+
+        self.assertEqual(filtered, [])
+        self.assertEqual(suppressed, 1)
+        self.assertEqual(finding["evidence"]["validation_status"], "suppressed_noise")
+        self.assertEqual(finding["evidence"]["validation_reason"], "missing_status_pair")
+        self.assertEqual(finding["evidence"]["reportability"], "suppressed")
+
+    def test_confirmed_bola_strong_2xx_low_similarity_survives(self):
+        finding = {
+            "type": "confirmed_bola_candidate",
+            "url": "https://api.example.com/v1/users/123",
+            "evidence": {
+                "status_user_a": 200,
+                "status_user_b": 200,
+                "user_a_length": 6000,
+                "user_b_length": 400,
+                "length_delta": 5600,
+                "similarity": 0.0667,
+                **self._valid_distinct_auth_context_fields(),
+            },
+        }
+
+        keep, status, reason = _auth_validation_decision(finding)
+
+        self.assertTrue(keep)
+        self.assertEqual(status, "validated")
+        self.assertEqual(reason, "confirmed_bola_protected_content_difference")
 
     def test_weak_cosmetic_auth_diff_is_suppressed(self):
         finding = {

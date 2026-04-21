@@ -57,6 +57,7 @@ AUTH_NOISE_MARKERS = {
 }
 
 VALID_AUTH_CONTEXT_LABEL = "VALID_AUTH_CONTEXT"
+AUTH_STRONG_SIMILARITY_MAX = 0.70
 WEAK_AUTH_CONTEXT_LABELS = {
     "INVALID_AUTH_CONTEXT",
     "UNSTABLE_AUTH_CONTEXT",
@@ -253,15 +254,23 @@ def _auth_context_support_decision(evidence):
     if auth_context_validation in WEAK_AUTH_CONTEXT_VALIDATIONS:
         return False, "weak_or_insufficient_auth_context"
 
-    has_final_context_health = any(
-        key in evidence
-        for key in (
-            "user_a_context_validation",
-            "user_b_context_validation",
-            "user_a_vs_user_b_distinct",
-        )
+    final_context_fields = (
+        "user_a_context_validation",
+        "user_b_context_validation",
+        "user_a_vs_user_b_distinct",
     )
-    if has_final_context_health:
+    has_any_final_context_health = any(
+        key in evidence
+        for key in final_context_fields
+    )
+    has_all_final_context_health = all(
+        key in evidence
+        for key in final_context_fields
+    )
+    if has_any_final_context_health and not has_all_final_context_health:
+        return False, "missing_final_auth_context_validation"
+
+    if has_all_final_context_health:
         user_a_label = _normalize_auth_context_label(
             evidence.get("user_a_context_validation")
         )
@@ -284,7 +293,7 @@ def _auth_context_support_decision(evidence):
         return True, "strong_auth_context"
 
     if auth_context_validation == "multi_context_auth_observed":
-        return True, "legacy_multi_context_auth_observed"
+        return False, "missing_final_auth_context_validation"
 
     return False, "missing_auth_context_validation"
 
@@ -311,49 +320,40 @@ def _auth_validation_decision(finding):
     if noise_marker in AUTH_NOISE_MARKERS:
         return False, "suppressed_noise", noise_marker
 
-    status_user_a = _to_int(
-        evidence.get("status_user_a")
-        or evidence.get("user_a_status")
-    )
-    status_user_b = _to_int(
-        evidence.get("status_user_b")
-        or evidence.get("user_b_status")
-    )
+    status_user_a = _to_int(evidence.get("status_user_a"))
+    status_user_b = _to_int(evidence.get("status_user_b"))
     similarity_raw = evidence.get("similarity")
     similarity = None if similarity_raw is None else _to_float(similarity_raw, default=1.0)
-    length_delta = _auth_length_delta(evidence)
     auth_context_supported, auth_context_reason = _auth_context_support_decision(evidence)
 
     if not auth_context_supported:
         return False, "suppressed_noise", auth_context_reason
 
     statuses_present = status_user_a is not None and status_user_b is not None
-    statuses_differ = statuses_present and status_user_a != status_user_b
+    if not statuses_present:
+        return False, "suppressed_noise", "missing_status_pair"
+
+    if similarity is None:
+        return False, "suppressed_noise", "missing_similarity_evidence"
+
     both_success = statuses_present and 200 <= status_user_a < 300 and 200 <= status_user_b < 300
-    one_success = statuses_present and (
-        (200 <= status_user_a < 300) != (200 <= status_user_b < 300)
-    )
-    material_body_delta = (
-        length_delta >= 1000
-        and similarity is not None
-        and similarity <= 0.95
-    )
+    strong_body_difference = similarity <= AUTH_STRONG_SIMILARITY_MAX
 
     if vuln_type == "confirmed_bola_candidate":
-        if both_success and material_body_delta:
-            return True, "validated", "confirmed_bola_material_cross_context_delta"
+        if not both_success:
+            return False, "suppressed_noise", "confirmed_bola_requires_2xx_pair"
+        if strong_body_difference:
+            return True, "validated", "confirmed_bola_protected_content_difference"
         return False, "suppressed_noise", "insufficient_confirmed_bola_evidence"
 
-    if both_success and material_body_delta:
+    if not both_success:
+        return False, "suppressed_noise", "non_2xx_status_pair_not_client_reportable"
+
+    if strong_body_difference:
         return True, "validated", "cross_user_protected_content_delta"
 
-    if one_success and (material_body_delta or length_delta >= 500):
-        return True, "validated", "cross_context_authorization_boundary_difference"
-
-    if statuses_differ and material_body_delta:
-        return True, "validated", "material_status_and_body_difference"
-
-    if similarity is not None and similarity >= 0.98 and length_delta < 1000:
+    length_delta = _auth_length_delta(evidence)
+    if similarity >= 0.98 and length_delta < 1000:
         return False, "suppressed_noise", "cosmetic_or_near_identical_response"
 
     return False, "suppressed_noise", "insufficient_cross_context_evidence"
@@ -520,7 +520,7 @@ def _promote_strong_auth_findings(findings):
             continue
         if not (200 <= status_user_a < 300 and 200 <= status_user_b < 300):
             continue
-        if similarity > 0.95:
+        if similarity > AUTH_STRONG_SIMILARITY_MAX:
             continue
 
         user_keywords = [
