@@ -73,6 +73,7 @@ WEAK_AUTH_CONTEXT_VALIDATIONS = {
 
 FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS = 1.5
 RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS = 2.0
+MAX_SESSION_BOOTSTRAP_REQUESTS = 2
 
 
 def _read_finding_field(finding, name, default=None):
@@ -765,6 +766,79 @@ class ScanController:
             except Exception:
                 continue
 
+    def _is_same_origin_url(self, candidate_url):
+        try:
+            target = urlparse(str(self.target or ""))
+            candidate = urlparse(str(candidate_url or ""))
+            return (
+                target.scheme in {"http", "https"}
+                and candidate.scheme in {"http", "https"}
+                and target.scheme.lower() == candidate.scheme.lower()
+                and target.netloc.lower() == candidate.netloc.lower()
+            )
+        except Exception:
+            return False
+
+    def _session_warmup_urls(self):
+        warmup_urls = []
+
+        try:
+            target_url, _ = urldefrag(str(self.target or "").strip())
+            parsed = urlparse(target_url)
+            root_url = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+        except Exception:
+            target_url = str(self.target or "").strip()
+            root_url = ""
+
+        for candidate in (target_url, root_url):
+            if len(warmup_urls) >= MAX_SESSION_BOOTSTRAP_REQUESTS:
+                break
+            clean_url, _ = urldefrag(str(candidate or "").strip())
+            if not clean_url or clean_url in warmup_urls:
+                continue
+            if not self._is_same_origin_url(clean_url):
+                continue
+            warmup_urls.append(clean_url)
+
+        return warmup_urls
+
+    def _warm_up_session(self, request_engine):
+        requests_attempted = 0
+        same_origin_count = 0
+
+        try:
+            warmup_urls = self._session_warmup_urls()[:MAX_SESSION_BOOTSTRAP_REQUESTS]
+        except Exception:
+            warmup_urls = []
+
+        for warmup_url in warmup_urls:
+            if requests_attempted >= MAX_SESSION_BOOTSTRAP_REQUESTS:
+                break
+            if not self._is_same_origin_url(warmup_url):
+                continue
+            same_origin_count += 1
+            requests_attempted += 1
+            try:
+                request_engine.get(
+                    warmup_url,
+                    allow_redirects=True,
+                    use_cache=False
+                )
+            except Exception:
+                continue
+
+        try:
+            cookie_count = int(
+                request_engine.session_cookie_summary().get("count", 0)
+            )
+        except Exception:
+            cookie_count = 0
+
+        log_info(
+            "[Session] Warm-up complete: "
+            f"requests={requests_attempted} cookies={cookie_count} same_origin={same_origin_count}"
+        )
+
     def _bind_auth_diff_observer(self, request_engine):
         if request_engine is None or self._auth_diff_session is None:
             return
@@ -1360,8 +1434,9 @@ class ScanController:
             verify_ssl=False
         )
         self._apply_auth_context(request_engine)
-        self._bind_auth_diff_observer(request_engine)
         _share_baseline_pacing_state(temp_engine, request_engine)
+        self._warm_up_session(request_engine)
+        self._bind_auth_diff_observer(request_engine)
 
         # -----------------------------------------------------
         # Initialize Adaptive Scan Profile (ONCE PER SCAN)

@@ -169,6 +169,36 @@ class RequestEngine:
         )
         return status in RATE_LIMIT_RECOVERY_STATUSES and has_retry_after
 
+    def _sync_active_context_cookies_from_session(self):
+        context_key = str(getattr(self, "_active_context_name", "unauth") or "unauth")
+        jar = requests.cookies.RequestsCookieJar()
+
+        for cookie in self.session.cookies:
+            try:
+                jar.set(
+                    cookie.name,
+                    cookie.value,
+                    domain=cookie.domain,
+                    path=cookie.path
+                )
+            except Exception:
+                continue
+
+        self._context_cookie_jars[context_key] = jar
+
+    def session_cookie_summary(self):
+        names = []
+
+        for cookie in self.session.cookies:
+            name = str(getattr(cookie, "name", "") or "").strip()
+            if name:
+                names.append(name)
+
+        return {
+            "count": len(names),
+            "names": sorted(set(names)),
+        }
+
     def _build_cache_key(
         self,
         method,
@@ -403,6 +433,11 @@ class RequestEngine:
                             set_cookie_list = rh.getlist("Set-Cookie") or []
                 except Exception:
                     set_cookie_list = []
+
+                try:
+                    self._sync_active_context_cookies_from_session()
+                except Exception:
+                    pass
 
                 result = {
                     "status_code": response.status_code,
