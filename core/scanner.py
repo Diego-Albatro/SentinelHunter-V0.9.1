@@ -41,7 +41,8 @@ MODE_HELP = (
     "Scan mode. If omitted, the interactive selector is shown.\n"
     "quick: quickest first-pass scan, crawl depth 1, scans up to 10 URLs.\n"
     "balanced: recommended general-purpose scan, crawl depth 2, scans up to 20 URLs.\n"
-    "deep: broader, slower scan with additional payload paths, crawl depth 4, scans up to 35 URLs."
+    "deep: broader, slower scan with additional payload paths, crawl depth 4, scans up to 35 URLs.\n"
+    "custom: manual URL cap with --custom-profile behavior."
 )
 FEATURE_HELP = (
     "Select built-in feature groups.\n"
@@ -83,6 +84,7 @@ DEFAULT_FEATURE_GROUPS = {
     "advanced"
 }
 SUPPORTED_REPORT_FORMATS = {"json", "html"}
+CUSTOM_PROFILE_CHOICES = {"quick", "balanced", "deep"}
 BOUNTY_SAFE_MAX_RPS = 3.0
 ENGAGEMENT_PRESETS = {
     "auth-validation": {
@@ -593,14 +595,26 @@ def apply_scan_config(args, scan_config, config_path):
         if args.mode == "custom":
             args.custom_url_limit = True
 
+    if not getattr(args, "custom_profile", None):
+        custom_profile = (
+            scan_config.get("custom_profile")
+            or scan_config.get("behavior_profile")
+        )
+        if custom_profile:
+            args.custom_profile = str(custom_profile).lower()
+
     if not getattr(args, "effective_mode", None):
         effective_mode = (
-            scan_config.get("effective_mode")
+            getattr(args, "custom_profile", None)
+            or scan_config.get("effective_mode")
             or scan_config.get("behavior_mode")
             or ("balanced" if getattr(args, "mode", None) == "custom" else None)
         )
         if effective_mode:
             args.effective_mode = str(effective_mode).lower()
+
+    if getattr(args, "mode", None) == "custom" and not getattr(args, "custom_profile", None):
+        args.custom_profile = str(getattr(args, "effective_mode", None) or "balanced").lower()
 
     if getattr(args, "max_urls", None) is None and scan_config.get("max_urls") is not None:
         args.max_urls = int(scan_config.get("max_urls"))
@@ -820,6 +834,7 @@ def validate_real_target_safe_target(target):
 def apply_real_target_safe_overrides(args):
     args.mode = "quick"
     args.effective_mode = "quick"
+    args.custom_profile = None
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
@@ -908,6 +923,7 @@ def apply_bounty_mode_overrides(args):
     args.real_target_safe = True
     args.mode = "quick"
     args.effective_mode = "quick"
+    args.custom_profile = None
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
@@ -1122,7 +1138,8 @@ def run_scan(
     bounty_context=None,
     custom_url_limit=False,
     effective_mode=None,
-    request_rate_limit=None
+    request_rate_limit=None,
+    custom_profile=None
 ):
     if auth_context_profiles is None:
         try:
@@ -1149,7 +1166,8 @@ def run_scan(
         bounty_context=bounty_context,
         custom_url_limit=custom_url_limit,
         effective_mode=effective_mode,
-        request_rate_limit=request_rate_limit
+        request_rate_limit=request_rate_limit,
+        custom_profile=custom_profile
     )
     scan_id, results = controller.run()
     workflow_context = {
@@ -1165,7 +1183,8 @@ def run_scan(
         ),
         "controlled_execution": bool(getattr(controller, "controlled_execution", False)),
         "bounty_mode": bool(getattr(controller, "bounty_mode", False)),
-        "bounty_context": dict(getattr(controller, "bounty_context", {}) or {})
+        "bounty_context": dict(getattr(controller, "bounty_context", {}) or {}),
+        "custom_profile": getattr(controller, "custom_profile", None)
     }
     return scan_id, results, workflow_context
 
@@ -3499,8 +3518,14 @@ def main():
 
     scan_parser.add_argument(
         "-m", "--mode",
-        choices=["quick", "balanced", "deep"],
+        choices=["quick", "balanced", "deep", "custom"],
         help=MODE_HELP
+    )
+
+    scan_parser.add_argument(
+        "--custom-profile",
+        choices=["quick", "balanced", "deep"],
+        help="Behavior profile for --mode custom. Defaults to balanced if omitted."
     )
 
     crawl_group = scan_parser.add_mutually_exclusive_group()
@@ -3681,6 +3706,8 @@ def main():
         args.custom_url_limit = False
     if not hasattr(args, "effective_mode"):
         args.effective_mode = None
+    if not hasattr(args, "custom_profile"):
+        args.custom_profile = None
 
     if args.command == "license":
         return _handle_license_command(args)
@@ -3832,6 +3859,7 @@ def main():
         if isinstance(selected_mode, dict):
             args.mode = selected_mode.get("mode")
             args.effective_mode = selected_mode.get("effective_mode") or args.mode
+            args.custom_profile = selected_mode.get("custom_profile")
             args.custom_url_limit = bool(selected_mode.get("custom_url_limit"))
             if (
                 args.custom_url_limit
@@ -3847,8 +3875,12 @@ def main():
 
     if getattr(args, "mode", None) == "custom":
         args.custom_url_limit = True
-        if not getattr(args, "effective_mode", None):
-            args.effective_mode = "balanced"
+        args.custom_profile = str(
+            getattr(args, "custom_profile", None)
+            or getattr(args, "effective_mode", None)
+            or "balanced"
+        ).lower()
+        args.effective_mode = args.custom_profile
     elif not getattr(args, "effective_mode", None):
         args.effective_mode = args.mode
 
@@ -3857,6 +3889,9 @@ def main():
 
     if args.effective_mode not in ("quick", "balanced", "deep"):
         parser.error("effective scan behavior must be one of: quick, balanced, deep.")
+
+    if getattr(args, "custom_profile", None) and args.custom_profile not in CUSTOM_PROFILE_CHOICES:
+        parser.error("custom profile must be one of: quick, balanced, deep.")
 
     if args.mode == "custom" and getattr(args, "max_urls", None) is None:
         parser.error("custom scan mode requires a positive --max-urls value.")
@@ -3980,6 +4015,9 @@ def main():
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
     log_info(f"[CLI] Report formats: {','.join(report_formats) if report_formats else 'none'}")
     log_info(f"[CLI] Scan context: {scan_context_label}")
+    if args.mode == "custom":
+        log_info("[CLI] Mode: custom")
+        log_info(f"[CLI] Behavior: {args.effective_mode}")
     if getattr(args, "engagement_preset", None):
         log_info(f"[CLI] Engagement preset: {args.engagement_preset}")
     if getattr(args, "delivery_bundle", False):
@@ -4024,7 +4062,8 @@ def main():
         bounty_mode=getattr(args, "bounty_mode", False),
         bounty_context=_bounty_report_context(args),
         custom_url_limit=getattr(args, "custom_url_limit", False),
-        request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None
+        request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None,
+        custom_profile=getattr(args, "custom_profile", None)
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 

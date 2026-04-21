@@ -7,6 +7,7 @@
 import time
 import threading
 import logging
+import hashlib
 import requests
 import urllib3
 from urllib.parse import urlparse
@@ -18,16 +19,25 @@ DEFAULT_BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
+        "Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,image/apng,*/*;q=0.8"
+        "image/avif,image/webp,image/apng,*/*;q=0.8,"
+        "application/signed-exchange;v=b3;q=0.7"
     ),
     "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "max-age=0",
     "Connection": "keep-alive",
+}
+DOCUMENT_GET_HEADERS = {
     "Upgrade-Insecure-Requests": "1",
 }
+REQUEST_JITTER_MIN_SECONDS = 0.03
+REQUEST_JITTER_MAX_SECONDS = 0.12
+RATE_LIMIT_FALLBACK_BACKOFF_SECONDS = 1.5
+RATE_LIMIT_MAX_BACKOFF_SECONDS = 5.0
+RATE_LIMIT_RECOVERY_STATUSES = {403, 429, 503}
 
 
 class RateLimiter:
@@ -72,6 +82,8 @@ class RequestEngine:
         self.response_observer = None
         self.request_context = None
         self.auth_context = {}
+        self._rate_limit_recovery_remaining = 0
+        self._rate_limit_recovery_next_request_only = False
         self._auth_context_usage_counts = {}
         self._context_cookie_jars = {
             "unauth": requests.cookies.RequestsCookieJar(),
@@ -81,6 +93,81 @@ class RequestEngine:
         self._active_context_name = "unauth"
 
         self.session.headers.update(dict(DEFAULT_BROWSER_HEADERS))
+
+    def enable_rate_limit_recovery_once(self):
+        self._rate_limit_recovery_remaining = max(
+            int(getattr(self, "_rate_limit_recovery_remaining", 0) or 0),
+            1
+        )
+        self._rate_limit_recovery_next_request_only = True
+
+    def _clear_one_shot_rate_limit_recovery(self):
+        if getattr(self, "_rate_limit_recovery_next_request_only", False):
+            self._rate_limit_recovery_remaining = 0
+            self._rate_limit_recovery_next_request_only = False
+
+    def _has_header(self, headers, name):
+        expected = str(name or "").strip().lower()
+        return any(str(key or "").strip().lower() == expected for key in dict(headers or {}))
+
+    def _set_header_if_absent(self, headers, name, value):
+        if self._has_header(headers, name) or self._has_header(self.session.headers, name):
+            return
+        headers[name] = value
+
+    def _document_like_get(self, method, data=None, json=None):
+        if str(method or "").upper() != "GET":
+            return False
+        return data is None and json is None
+
+    def _apply_request_realism_headers(self, method, headers, data=None, json=None):
+        headers = dict(headers or {})
+        if self._document_like_get(method, data=data, json=json):
+            for name, value in DOCUMENT_GET_HEADERS.items():
+                self._set_header_if_absent(headers, name, value)
+        return headers
+
+    def _bounded_jitter_delay(self, method, url):
+        span = REQUEST_JITTER_MAX_SECONDS - REQUEST_JITTER_MIN_SECONDS
+        if span <= 0:
+            return max(0.0, REQUEST_JITTER_MIN_SECONDS)
+        seed = f"{str(method or '').upper()}:{url}".encode("utf-8", errors="ignore")
+        bucket = int(hashlib.sha256(seed).hexdigest()[:4], 16) / 0xFFFF
+        return REQUEST_JITTER_MIN_SECONDS + (span * bucket)
+
+    def _rate_limit_delay(self, headers):
+        retry_after = None
+        for key, value in dict(headers or {}).items():
+            if str(key or "").strip().lower() == "retry-after":
+                retry_after = value
+                break
+
+        delay = None
+        try:
+            if retry_after not in (None, ""):
+                delay = float(str(retry_after).strip())
+        except Exception:
+            delay = None
+
+        if delay is None or delay <= 0:
+            delay = RATE_LIMIT_FALLBACK_BACKOFF_SECONDS
+
+        return min(max(0.0, delay), RATE_LIMIT_MAX_BACKOFF_SECONDS)
+
+    def _is_rate_limited_response(self, status_code, headers):
+        try:
+            status = int(status_code)
+        except Exception:
+            status = 0
+
+        if status == 429:
+            return True
+
+        has_retry_after = any(
+            str(key or "").strip().lower() == "retry-after"
+            for key in dict(headers or {})
+        )
+        return status in RATE_LIMIT_RECOVERY_STATUSES and has_retry_after
 
     def _build_cache_key(
         self,
@@ -204,6 +291,20 @@ class RequestEngine:
                 headers.pop("Cookie", None)
                 self.session.headers.pop("Cookie", None)
 
+        headers = self._apply_request_realism_headers(
+            method,
+            headers,
+            data=data,
+            json=json
+        )
+        rate_limit_recovery_for_request = bool(
+            getattr(self, "_rate_limit_recovery_next_request_only", False)
+            and int(getattr(self, "_rate_limit_recovery_remaining", 0) or 0) > 0
+            and str(method or "").upper() == "GET"
+        )
+        if getattr(self, "_rate_limit_recovery_next_request_only", False) and not rate_limit_recovery_for_request:
+            self._clear_one_shot_rate_limit_recovery()
+
         try:
             context_label = str(
                 getattr(self, "request_context", None)
@@ -238,6 +339,8 @@ class RequestEngine:
 
         if use_cache and cache_key in self._response_cache:
             cached_result = self._response_cache[cache_key]
+            if rate_limit_recovery_for_request:
+                self._clear_one_shot_rate_limit_recovery()
             self._notify_response_observer(
                 method=method,
                 url=url,
@@ -247,6 +350,9 @@ class RequestEngine:
             return cached_result
 
         self.rate_limiter.wait()
+        jitter_delay = self._bounded_jitter_delay(method, url)
+        if jitter_delay > 0:
+            time.sleep(jitter_delay)
         attempt = 0
 
         while attempt <= self.retries:
@@ -307,6 +413,25 @@ class RequestEngine:
                     "url": response.url
                 }
 
+                if (
+                    rate_limit_recovery_for_request
+                    and int(getattr(self, "_rate_limit_recovery_remaining", 0) or 0) > 0
+                    and self._is_rate_limited_response(response.status_code, response.headers)
+                ):
+                    self._rate_limit_recovery_remaining -= 1
+                    self._rate_limit_recovery_next_request_only = False
+                    backoff_delay = self._rate_limit_delay(response.headers)
+                    logging.getLogger(__name__).info(
+                        "[RateLimit] One-shot recovery after HTTP %s; waiting %.2fs",
+                        response.status_code,
+                        backoff_delay
+                    )
+                    time.sleep(backoff_delay)
+                    continue
+
+                if rate_limit_recovery_for_request:
+                    self._clear_one_shot_rate_limit_recovery()
+
                 if use_cache:
                     self._response_cache[cache_key] = result
 
@@ -323,6 +448,9 @@ class RequestEngine:
                 attempt += 1
 
                 if attempt > self.retries:
+                    if rate_limit_recovery_for_request:
+                        self._clear_one_shot_rate_limit_recovery()
+
                     result = {
                         "error": str(e),
                         "status_code": None,

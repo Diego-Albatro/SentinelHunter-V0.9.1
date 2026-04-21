@@ -192,7 +192,7 @@ def select_mode(allow_back=False, default="2"):
             ("1", "Quick - first-pass validation, up to 10 URLs"),
             ("2", "Balanced - recommended standard scan, up to 20 URLs"),
             ("3", "Deep - broader coverage, up to 35 URLs"),
-            ("4", "Custom URL limit - balanced behavior with a manual cap"),
+            ("4", "Custom URL limit - choose behavior profile with a manual cap"),
         ],
         "Select mode",
         default=default,
@@ -233,10 +233,16 @@ def select_mode(allow_back=False, default="2"):
         return BACK
     if custom_limit is None:
         return None
+    custom_profile = _ask_custom_profile(allow_back=allow_back)
+    if _is_back(custom_profile):
+        return BACK
+    if custom_profile is None:
+        return None
     return {
         "mode": "custom",
-        "effective_mode": "balanced",
-        "mode_label": "custom URL limit (balanced behavior)",
+        "effective_mode": custom_profile,
+        "custom_profile": custom_profile,
+        "mode_label": "custom URL limit",
         "max_urls": custom_limit,
         "custom_url_limit": True,
     }
@@ -263,6 +269,29 @@ def _ask_custom_url_limit(allow_back=False, default=None):
             continue
 
         return url_limit
+
+
+def _ask_custom_profile(allow_back=False, default="2"):
+    choice = _ask_choice(
+        "Custom Behavior Profile",
+        [
+            ("1", "Quick behavior"),
+            ("2", "Balanced behavior"),
+            ("3", "Deep behavior"),
+        ],
+        "Select behavior profile for custom scan",
+        default=default,
+        allow_back=allow_back,
+    )
+    if _is_back(choice):
+        return BACK
+    if _is_cancel(choice):
+        return None
+    return {
+        "1": "quick",
+        "2": "balanced",
+        "3": "deep",
+    }.get(choice, "balanced")
 
 
 def _ask_target_url(prompt="Target endpoint or URL", default=None, allow_back=False):
@@ -521,6 +550,7 @@ def _base_scan_config():
         "url": None,
         "mode": None,
         "effective_mode": None,
+        "custom_profile": None,
         "mode_label": None,
         "crawl": True,
         "no_crawl": False,
@@ -567,7 +597,12 @@ def _render_run_summary(config):
             ("Target", config.get("url")),
             ("Manifest", config.get("engagement_manifest")),
             ("Mode", config.get("mode_label") or config.get("mode")),
-            ("URL cap (maximum)", config.get("max_urls")),
+            ("Behavior profile", config.get("custom_profile") if config.get("mode") == "custom" else None),
+            (
+                "Requested URL cap",
+                f"{config.get('max_urls')} maximum" if config.get("mode") == "custom" and config.get("max_urls") is not None else None,
+            ),
+            ("URL cap (maximum)", None if config.get("mode") == "custom" else config.get("max_urls")),
             ("Crawl", "exact target only" if config.get("no_crawl") else "same-origin crawl enabled"),
             ("Safe mode", "enabled" if config.get("real_target_safe") else "not enabled"),
             ("Bounty Mode", "enabled" if config.get("bounty_mode") else None),
@@ -1092,6 +1127,7 @@ def _advanced_custom_workflow(default_out_dir, supported_feature_groups):
             "url": state["target"],
             "mode": mode_config["mode"],
             "effective_mode": mode_config.get("effective_mode") or mode_config["mode"],
+            "custom_profile": mode_config.get("custom_profile"),
             "mode_label": mode_config["mode_label"],
             "crawl": not no_crawl,
             "no_crawl": no_crawl,

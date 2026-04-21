@@ -9,6 +9,7 @@ from core.cancel import CancellationToken
 from core.stage_engine import Stage, StageEngine
 from core.request_engine import RequestEngine
 from core.crawler import run_crawler
+from core.browser_discovery import run_browser_discovery
 from core.scope import ScopeController
 from core.auth_diff import AuthDiffSession, AuthDiffStore, analyze_auth_differences
 from core.result_store import ResultStore
@@ -588,10 +589,15 @@ class ScanController:
         bounty_context=None,
         custom_url_limit=False,
         effective_mode=None,
-        request_rate_limit=None
+        request_rate_limit=None,
+        custom_profile=None,
+        browser_discovery=False
     ):
         self.target = target
         self.profile = profile
+        self.browser_discovery = bool(
+            browser_discovery or getattr(profile, "browser_discovery", False)
+        )
         self.controlled_execution = bool(controlled_execution)
         self.bounty_mode = bool(bounty_mode)
         self.bounty_context = dict(bounty_context or {})
@@ -602,12 +608,21 @@ class ScanController:
             and not self.bounty_mode
         )
         self.mode = "quick" if self.controlled_execution else selected_mode
-        fallback_effective_mode = "balanced" if self.mode == "custom" else self.mode
+        selected_custom_profile = str(
+            custom_profile or effective_mode or "balanced"
+        ).lower()
+        fallback_effective_mode = selected_custom_profile if self.mode == "custom" else self.mode
+        selected_effective_mode = (
+            selected_custom_profile
+            if self.mode == "custom"
+            else str(effective_mode or fallback_effective_mode).lower()
+        )
         self.effective_mode = (
             "quick"
             if self.controlled_execution
-            else str(effective_mode or fallback_effective_mode).lower()
+            else selected_effective_mode
         )
+        self.custom_profile = self.effective_mode if self.mode == "custom" else None
         self.no_crawl = True if self.controlled_execution else no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
@@ -1408,6 +1423,9 @@ class ScanController:
 
         log_info("[ScanController] === Crawl discovery ===")
 
+        crawl_stats = {}
+        discovery_degraded = False
+
         if self.no_crawl:
             log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
@@ -1434,6 +1452,12 @@ class ScanController:
                 MODE_URL_LIMITS["balanced"]
             )
 
+            try:
+                request_engine.enable_rate_limit_recovery_once()
+                log_info("[RateLimit] Crawl seed recovery armed: one bounded retry on rate limit")
+            except Exception:
+                pass
+
             discovered_urls, crawl_stats = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
@@ -1445,6 +1469,10 @@ class ScanController:
                 avg_latency=avg_latency
             )
             self.crawl_stats = dict(crawl_stats or {})
+            discovery_degraded = bool(
+                (crawl_stats or {}).get("discovery_degraded")
+                or (crawl_stats or {}).get("seed_rate_limited")
+            )
 
             if not discovered_urls:
                 discovered_urls = [self.target]
@@ -1469,9 +1497,26 @@ class ScanController:
             if len(discovered_urls) <= 1 and fetch_failures > 0:
                 log_info("[Crawler] Fallback to seed URL only (degraded discovery)")
                 discovered_urls = [self.target]
+                discovery_degraded = True
 
             log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")
             log_info(f"[Crawler] Effective URL list size: {len(discovered_urls)}")
+
+        if discovery_degraded or self.browser_discovery:
+            try:
+                existing_browser_urls = set(discovered_urls or [])
+                browser_urls = run_browser_discovery(self.target)
+                added_browser_urls = [
+                    url for url in browser_urls
+                    if url not in existing_browser_urls
+                ]
+                if added_browser_urls:
+                    discovered_urls.extend(added_browser_urls)
+                log_info(
+                    f"[BrowserDiscovery] Added {len(added_browser_urls)} URLs from headless browser"
+                )
+            except Exception as exc:
+                log_info(f"[BrowserDiscovery] Skipped: {exc}")
 
         # =====================================================
         # JS ENDPOINT EXPANSION (SAFE ADDITIVE UPGRADE)
