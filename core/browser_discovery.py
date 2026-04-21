@@ -1,12 +1,17 @@
 import logging
 import os
 import random
+import re
 import time
 from typing import List
 from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.request import urlopen
 
 
 BROWSER_DISCOVERY_LIMIT = 50
+MAX_JS_FILES = 10
+MAX_JS_SIZE_BYTES = 1_000_000
+EXTRA_WAIT_MS = 2000
 ALLOWED_RUNTIME_RESOURCE_TYPES = {
     "",
     "document",
@@ -124,6 +129,14 @@ INJECTED_URL_SCRIPT = """
   }
 }
 """
+INLINE_SCRIPT_PATTERN = re.compile(
+    r"<script\b(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+URL_LIKE_PATTERN = re.compile(
+    r"https?://[^\s\"'`<>()]+|/(?:api|graphql|v[0-9]+|data)[^\s\"'`<>()]*",
+    re.IGNORECASE,
+)
 
 
 def _same_origin(target_url, candidate_url):
@@ -152,6 +165,19 @@ def _jitter_seconds():
 
 def _safe_delay(page=None):
     delay_ms = int(_jitter_seconds() * 1000)
+    if page is not None:
+        try:
+            page.wait_for_timeout(delay_ms)
+            return
+        except Exception:
+            pass
+    time.sleep(delay_ms / 1000)
+
+
+def _fixed_delay(page, milliseconds):
+    delay_ms = max(0, min(int(milliseconds or 0), EXTRA_WAIT_MS))
+    if delay_ms <= 0:
+        return
     if page is not None:
         try:
             page.wait_for_timeout(delay_ms)
@@ -212,6 +238,28 @@ def _performance_resource_type(entry):
     return initiator_type
 
 
+def _script_url_candidates(text):
+    normalized_text = str(text or "").replace("\\/", "/")
+    for match in URL_LIKE_PATTERN.finditer(normalized_text):
+        candidate = match.group(0).strip().rstrip(".,;")
+        if candidate:
+            yield candidate
+
+
+def _read_js_file(js_url):
+    try:
+        with urlopen(js_url, timeout=5) as response:
+            final_url = str(getattr(response, "url", "") or response.geturl() or js_url)
+            if not _same_origin(js_url, final_url):
+                return ""
+            payload = response.read(MAX_JS_SIZE_BYTES + 1)
+            if len(payload) > MAX_JS_SIZE_BYTES:
+                return ""
+            return payload.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
 def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
     target_url = str(target_url or "").strip()
     if not target_url:
@@ -221,10 +269,10 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
     collected = []
     seen = set()
     source_counts = {
-        "request": 0,
-        "response": 0,
+        "runtime": 0,
+        "inline": 0,
+        "js": 0,
         "perf": 0,
-        "injected": 0,
     }
 
     def add_url(candidate_url, resource_type="", source=None, base_url=None):
@@ -247,10 +295,10 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
         return True
 
     def add_request_url(request):
-        add_url(getattr(request, "url", ""), _resource_type(request), source="request")
+        add_url(getattr(request, "url", ""), _resource_type(request), source="runtime")
 
     def add_response_url(response):
-        add_url(getattr(response, "url", ""), _response_resource_type(response), source="response")
+        add_url(getattr(response, "url", ""), _response_resource_type(response), source="runtime")
 
     def add_frame_urls(current_page):
         try:
@@ -263,9 +311,12 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
         try:
             base_url = getattr(current_page, "url", "") or target_url
             for item in current_page.evaluate(PERFORMANCE_URL_SCRIPT):
+                resource_type = _performance_resource_type(item if isinstance(item, dict) else {})
+                if not _allowed_runtime_resource(resource_type):
+                    resource_type = ""
                 add_url(
                     item.get("name") if isinstance(item, dict) else "",
-                    _performance_resource_type(item if isinstance(item, dict) else {}),
+                    resource_type,
                     source="perf",
                     base_url=base_url,
                 )
@@ -277,11 +328,50 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
             for captured_url in current_page.evaluate(INJECTED_URL_SCRIPT):
                 add_url(
                     captured_url,
-                    source="injected",
+                    source="runtime",
                     base_url=base_url,
                 )
         except Exception as exc:
             LOGGER.warning("Browser discovery runtime URL extraction warning: %s", exc)
+
+    def harvest_inline_script_urls(current_page):
+        try:
+            base_url = getattr(current_page, "url", "") or target_url
+            html = current_page.content()
+            for script_body in INLINE_SCRIPT_PATTERN.findall(html or ""):
+                for candidate in _script_url_candidates(script_body):
+                    add_url(candidate, source="inline", base_url=base_url)
+        except Exception as exc:
+            LOGGER.warning("Browser discovery inline script extraction warning: %s", exc)
+
+    def harvest_same_origin_js_urls(current_page):
+        try:
+            base_url = getattr(current_page, "url", "") or target_url
+            script_sources = current_page.eval_on_selector_all(
+                "script[src]",
+                "scripts => scripts.map(script => script.src).filter(Boolean)",
+            )
+        except Exception as exc:
+            LOGGER.warning("Browser discovery script source extraction warning: %s", exc)
+            return
+
+        fetched = 0
+        seen_scripts = set()
+        for script_src in script_sources:
+            if fetched >= MAX_JS_FILES:
+                break
+            script_url, _ = urldefrag(urljoin(str(base_url), str(script_src or "").strip()))
+            if not script_url or script_url in seen_scripts:
+                continue
+            seen_scripts.add(script_url)
+            if not _same_origin(target_url, script_url):
+                continue
+            fetched += 1
+            script_text = _read_js_file(script_url)
+            if not script_text:
+                continue
+            for candidate in _script_url_candidates(script_text):
+                add_url(candidate, source="js", base_url=script_url)
 
     try:
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -322,8 +412,10 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
             except Exception as exc:
                 LOGGER.warning("Browser discovery network-idle warning: %s", exc)
 
-            _safe_delay(page)
+            _fixed_delay(page, EXTRA_WAIT_MS)
             harvest_runtime_collections(page)
+            harvest_inline_script_urls(page)
+            harvest_same_origin_js_urls(page)
             add_url(page.url, "document")
             add_frame_urls(page)
             try:
@@ -349,11 +441,11 @@ def run_browser_discovery(target_url: str, timeout: int = 10) -> List[str]:
                 pass
 
     LOGGER.info(
-        "[BrowserDiscovery] harvested_counts: request=%s response=%s perf=%s injected=%s total=%s",
-        source_counts["request"],
-        source_counts["response"],
+        "[BrowserDiscovery] aggressive_counts: runtime=%s inline=%s js=%s perf=%s total=%s",
+        source_counts["runtime"],
+        source_counts["inline"],
+        source_counts["js"],
         source_counts["perf"],
-        source_counts["injected"],
         min(len(collected), BROWSER_DISCOVERY_LIMIT),
     )
     return collected[:BROWSER_DISCOVERY_LIMIT]
