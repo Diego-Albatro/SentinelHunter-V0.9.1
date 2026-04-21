@@ -199,6 +199,81 @@ class RequestEngine:
             "names": sorted(set(names)),
         }
 
+    def _parse_cookie_header(self, cookie_header):
+        cookies = {}
+
+        for part in str(cookie_header or "").split(";"):
+            segment = part.strip()
+            if not segment or "=" not in segment:
+                continue
+            name, value = segment.split("=", 1)
+            name = str(name or "").strip()
+            if name:
+                cookies[name] = str(value or "").strip()
+
+        return cookies
+
+    def apply_auth_input(
+        self,
+        cookies=None,
+        cookie_header=None,
+        headers=None,
+        auth_header=None,
+        target=None,
+        context_name=None,
+    ):
+        header_map = dict(headers or {})
+        auth_value = str(auth_header or "").strip()
+        if auth_value:
+            header_map["Authorization"] = auth_value
+
+        if header_map:
+            self.update_headers(header_map)
+
+        cookie_map = {}
+        if cookie_header:
+            cookie_map.update(self._parse_cookie_header(cookie_header))
+        if isinstance(cookies, dict):
+            cookie_map.update({
+                str(name): str(value)
+                for name, value in dict(cookies or {}).items()
+                if str(name or "").strip()
+            })
+
+        loaded = 0
+        if cookie_map:
+            loaded = self.load_cookies(
+                context_name or getattr(self, "_active_context_name", "unauth"),
+                cookie_map,
+                target=target,
+            )
+            if loaded:
+                self.use_context(context_name or getattr(self, "_active_context_name", "unauth"))
+
+        return self.auth_input_summary()
+
+    def auth_input_summary(self):
+        cookie_summary = self.session_cookie_summary()
+        header_names = sorted(
+            {
+                str(name)
+                for name in self.session.headers.keys()
+                if str(name or "").strip()
+            }
+        )
+        auth_present = any(
+            str(name or "").strip().lower() == "authorization"
+            for name in header_names
+        )
+
+        return {
+            "cookies": int(cookie_summary.get("count", 0) or 0),
+            "cookie_names": list(cookie_summary.get("names", []) or []),
+            "headers": len(header_names),
+            "header_names": header_names,
+            "auth_present": auth_present,
+        }
+
     def _build_cache_key(
         self,
         method,

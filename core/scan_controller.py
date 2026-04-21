@@ -727,6 +727,18 @@ class ScanController:
             pass
 
         try:
+            if self.auth_headers or self.auth_cookies:
+                request_engine.apply_auth_input(
+                    cookies=dict(self.auth_cookies or {}),
+                    headers=dict(self.auth_headers or {}),
+                    target=self.target,
+                    context_name=self.scan_context_label,
+                )
+                return
+        except Exception:
+            pass
+
+        try:
             if self.auth_headers:
                 request_engine.update_headers(dict(self.auth_headers))
         except Exception:
@@ -765,6 +777,31 @@ class ScanController:
                     request_engine.session.cookies.set(cookie_name, cookie_value)
             except Exception:
                 continue
+
+    def _log_auth_input_summary(self, request_engine):
+        try:
+            summary = request_engine.auth_input_summary()
+        except Exception:
+            summary = {}
+
+        try:
+            auth_present = bool(
+                any(
+                    str(name or "").strip().lower() == "authorization"
+                    for name in dict(self.auth_headers or {}).keys()
+                )
+            )
+            header_count = len(dict(self.auth_headers or {}))
+            cookie_count = int(summary.get("cookies", 0) or 0)
+        except Exception:
+            auth_present = False
+            header_count = 0
+            cookie_count = 0
+
+        log_info(
+            "[AuthInput] Applied: "
+            f"cookies={cookie_count} headers={header_count} auth_present={auth_present}"
+        )
 
     def _is_same_origin_url(self, candidate_url):
         try:
@@ -1434,6 +1471,7 @@ class ScanController:
             verify_ssl=False
         )
         self._apply_auth_context(request_engine)
+        self._log_auth_input_summary(request_engine)
         _share_baseline_pacing_state(temp_engine, request_engine)
         self._warm_up_session(request_engine)
         self._bind_auth_diff_observer(request_engine)

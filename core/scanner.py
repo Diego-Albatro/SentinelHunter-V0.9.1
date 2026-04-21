@@ -374,6 +374,24 @@ def resolve_auth_headers(raw_values):
     return headers
 
 
+def resolve_scan_auth_headers(header_values=None, auth_header_values=None):
+    headers = resolve_auth_headers(header_values)
+
+    for raw_value in list(auth_header_values or []):
+        header_line = str(raw_value or "").strip()
+
+        if not header_line:
+            continue
+
+        if ":" in header_line:
+            headers.update(resolve_auth_headers([header_line]))
+            continue
+
+        headers["Authorization"] = header_line
+
+    return headers
+
+
 def resolve_auth_cookies(raw_values):
     cookies = {}
 
@@ -410,6 +428,25 @@ def resolve_auth_cookies(raw_values):
             )
 
     return cookies
+
+
+def resolve_scan_auth_cookies(cookie_values=None, auth_cookie_values=None, cookie_header_values=None):
+    raw_values = []
+    raw_values.extend(list(auth_cookie_values or []))
+    raw_values.extend(list(cookie_values or []))
+
+    for raw_value in list(cookie_header_values or []):
+        cookie_header = str(raw_value or "").strip()
+
+        if not cookie_header:
+            continue
+
+        if cookie_header.lower().startswith("cookie:"):
+            raw_values.append(cookie_header)
+        else:
+            raw_values.append(f"Cookie: {cookie_header}")
+
+    return resolve_auth_cookies(raw_values)
 
 
 def _coerce_config_bool(value):
@@ -585,6 +622,9 @@ def apply_scan_config(args, scan_config, config_path):
     cli_auth_material_supplied = bool(
         getattr(args, "auth_header", None)
         or getattr(args, "auth_cookie", None)
+        or getattr(args, "header", None)
+        or getattr(args, "cookie", None)
+        or getattr(args, "cookie_header", None)
     )
 
     if not getattr(args, "url", None):
@@ -1004,6 +1044,18 @@ def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=No
 def apply_auth_context(request_engine, target, auth_headers=None, auth_cookies=None):
     if request_engine is None:
         return
+
+    try:
+        if hasattr(request_engine, "apply_auth_input"):
+            request_engine.apply_auth_input(
+                cookies=dict(auth_cookies or {}),
+                headers=dict(auth_headers or {}),
+                target=target,
+                context_name="manual",
+            )
+            return
+    except Exception:
+        pass
 
     try:
         if auth_headers:
@@ -3664,9 +3716,27 @@ def main():
     )
 
     scan_parser.add_argument(
+        "--cookie",
+        action="append",
+        help="Apply an operator-provided cookie, repeatable, format 'name=value'"
+    )
+
+    scan_parser.add_argument(
+        "--cookie-header",
+        action="append",
+        help="Apply a raw Cookie header value, e.g. 'sid=abc123; csrftoken=xyz'"
+    )
+
+    scan_parser.add_argument(
+        "--header",
+        action="append",
+        help="Apply an operator-provided HTTP header, repeatable, format 'Header-Name: value'"
+    )
+
+    scan_parser.add_argument(
         "--auth-header",
         action="append",
-        help="Apply an authenticated header to all scan requests, e.g. 'Authorization: Bearer <token>'"
+        help="Apply Authorization value or a header line, e.g. 'Bearer <token>' or 'Authorization: Bearer <token>'"
     )
 
     scan_parser.add_argument(
@@ -3968,8 +4038,15 @@ def main():
             report_formats = ["json", "html"]
         if getattr(args, "delivery_bundle", False) and "json" not in report_formats:
             report_formats.insert(0, "json")
-        auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
-        auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
+        auth_headers = resolve_scan_auth_headers(
+            header_values=getattr(args, "header", None),
+            auth_header_values=getattr(args, "auth_header", None),
+        )
+        auth_cookies = resolve_scan_auth_cookies(
+            cookie_values=getattr(args, "cookie", None),
+            auth_cookie_values=getattr(args, "auth_cookie", None),
+            cookie_header_values=getattr(args, "cookie_header", None),
+        )
         bounty_headers = resolve_auth_headers(getattr(args, "bounty_header", None))
     except ValueError as exc:
         parser.error(str(exc))
