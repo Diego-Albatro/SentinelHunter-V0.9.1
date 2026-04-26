@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
@@ -6,6 +7,54 @@ from core.logger import log_info
 from core.models import Finding
 from core.scoring import calculate_risk, get_base_score
 from core.validator import validate_finding
+
+
+WEAK_GENERIC_PATH_NAMES = {"s", "r", "go", "api", "rest"}
+WEAK_GENERIC_PATH_MARKERS = ("bootstrap", "loader", "redirect", "shell")
+
+
+def _site_root(url):
+    parsed = urlparse(str(url or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        return str(url or "").strip()
+
+    return urlunparse(parsed._replace(path="/", params="", query="", fragment=""))
+
+
+def _is_weak_generic_endpoint(url):
+    parsed = urlparse(str(url or "").strip())
+    path = (parsed.path or "/").strip()
+    stripped = path.strip("/")
+
+    if not stripped:
+        return False
+
+    lower_path = stripped.lower()
+    segments = [segment for segment in lower_path.split("/") if segment]
+    last_segment = segments[-1] if segments else lower_path
+
+    if len(stripped) < 3:
+        return True
+
+    if last_segment in WEAK_GENERIC_PATH_NAMES:
+        return True
+
+    return any(marker in lower_path for marker in WEAK_GENERIC_PATH_MARKERS)
+
+
+def _prefer_human_endpoint(candidate_urls, fallback_url):
+    candidates = [str(url or "").strip() for url in list(candidate_urls or [])]
+    fallback = str(fallback_url or "").strip()
+
+    for candidate in candidates:
+        if candidate and not _is_weak_generic_endpoint(candidate):
+            return candidate
+
+    if fallback and not _is_weak_generic_endpoint(fallback):
+        return fallback
+
+    root_source = fallback or next((candidate for candidate in candidates if candidate), "")
+    return _site_root(root_source) or root_source
 
 
 class ClientTokenPostureModule:
@@ -79,8 +128,9 @@ class ClientTokenPostureModule:
             return token_value
         return token_value[:12] + "..." + token_value[-5:]
 
-    def _add_finding(self, findings, vuln_type, severity, parameter, url, evidence):
-        key = (vuln_type, parameter, url)
+    def _add_finding(self, findings, vuln_type, severity, parameter, url, evidence, fallback_url=None):
+        affected_url = _prefer_human_endpoint([url], fallback_url or url)
+        key = (vuln_type, parameter, affected_url)
         if key in self._seen_findings:
             return
 
@@ -94,7 +144,7 @@ class ClientTokenPostureModule:
             vuln_type=vuln_type,
             severity=severity,
             parameter=parameter,
-            url=url,
+            url=affected_url,
             confidence=confidence,
             risk_score=risk,
             evidence=evidence
@@ -115,6 +165,10 @@ class ClientTokenPostureModule:
         body = response.get("body", "") or ""
         if not body:
             return findings
+        page_url = _prefer_human_endpoint(
+            [response.get("url"), target],
+            target
+        )
 
         soup = BeautifulSoup(body, "html.parser")
 
@@ -143,7 +197,15 @@ class ClientTokenPostureModule:
                         f"{storage_name} stores {token_kind}-style material under {storage_key}: "
                         f"{self._preview(token_value)}"
                     )
-                    self._add_finding(findings, vuln_type, severity, storage_name, target, evidence)
+                    self._add_finding(
+                        findings,
+                        vuln_type,
+                        severity,
+                        storage_name,
+                        page_url,
+                        evidence,
+                        fallback_url=target
+                    )
 
             script_body_l = self._normalize_text(script_body)
             script_type = self._normalize_text(script.get("type"))
@@ -172,8 +234,9 @@ class ClientTokenPostureModule:
                     "embedded_client_auth_token",
                     "high",
                     bootstrap_key,
-                    target,
-                    evidence
+                    page_url,
+                    evidence,
+                    fallback_url=target
                 )
 
         if findings:

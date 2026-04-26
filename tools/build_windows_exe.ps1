@@ -11,6 +11,9 @@ $ExePath = Join-Path $RepoRoot "dist\sentinelhunter\sentinelhunter.exe"
 Set-Location $RepoRoot
 
 python -m PyInstaller --clean --noconfirm $SpecPath
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller CLI build failed."
+}
 
 if (-not (Test-Path $ExePath)) {
     throw "Build completed, but expected executable was not found: $ExePath"

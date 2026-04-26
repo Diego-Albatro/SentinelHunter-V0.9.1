@@ -1,4 +1,11 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# CLI presentation layer is stable.
+# Any change must be explicitly approved.
+# ==========================================
+
 import argparse
+import shutil
 import textwrap
 from urllib.parse import urlparse
 
@@ -7,7 +14,13 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-console = Console()
+MAX_TERMINAL_WIDTH = 100
+console = Console(
+    width=min(
+        max(int(shutil.get_terminal_size(fallback=(100, 30)).columns or 100), 72),
+        MAX_TERMINAL_WIDTH
+    )
+)
 STANDARD_MODE_URL_LIMITS = {
     "quick": 10,
     "balanced": 20,
@@ -87,12 +100,18 @@ def _print_menu_option(key, label):
 
 
 def _render_message_block(title, lines, border_style="cyan"):
+    panel_width = max(min(_terminal_width() - 8, MAX_TERMINAL_WIDTH - 8), 40)
+
     if not _is_compact_layout():
         console.print(
             Panel(
-                "\n".join(str(line) for line in lines),
+                "\n".join(
+                    "\n".join(_wrap_display_lines(line, width=panel_width))
+                    for line in lines
+                ),
                 title=title,
                 border_style=border_style,
+                expand=False,
             )
         )
         return
@@ -109,7 +128,7 @@ def _render_message_block(title, lines, border_style="cyan"):
 
 
 def _prompt_text(prompt, default=None, **kwargs):
-    value = Prompt.ask(prompt, default=default, **kwargs)
+    value = Prompt.ask(prompt, default=default, console=console, **kwargs)
     if value is None:
         value = default if default is not None else ""
     return str(value).strip()
@@ -173,7 +192,7 @@ def select_mode(allow_back=False, default="2"):
             ("1", "Quick - first-pass validation, up to 10 URLs"),
             ("2", "Balanced - recommended standard scan, up to 20 URLs"),
             ("3", "Deep - broader coverage, up to 35 URLs"),
-            ("4", "Custom URL limit - balanced behavior with a manual cap"),
+            ("4", "Custom URL limit - choose behavior profile with a manual cap"),
         ],
         "Select mode",
         default=default,
@@ -187,20 +206,26 @@ def select_mode(allow_back=False, default="2"):
     if choice == "1":
         return {
             "mode": "quick",
+            "effective_mode": "quick",
             "mode_label": "quick",
             "max_urls": STANDARD_MODE_URL_LIMITS["quick"],
+            "custom_url_limit": False,
         }
     if choice == "2":
         return {
             "mode": "balanced",
+            "effective_mode": "balanced",
             "mode_label": "balanced",
             "max_urls": STANDARD_MODE_URL_LIMITS["balanced"],
+            "custom_url_limit": False,
         }
     if choice == "3":
         return {
             "mode": "deep",
+            "effective_mode": "deep",
             "mode_label": "deep",
             "max_urls": STANDARD_MODE_URL_LIMITS["deep"],
+            "custom_url_limit": False,
         }
 
     custom_limit = _ask_custom_url_limit(allow_back=allow_back)
@@ -208,10 +233,18 @@ def select_mode(allow_back=False, default="2"):
         return BACK
     if custom_limit is None:
         return None
+    custom_profile = _ask_custom_profile(allow_back=allow_back)
+    if _is_back(custom_profile):
+        return BACK
+    if custom_profile is None:
+        return None
     return {
-        "mode": "balanced",
-        "mode_label": "custom URL limit (balanced behavior)",
+        "mode": "custom",
+        "effective_mode": custom_profile,
+        "custom_profile": custom_profile,
+        "mode_label": "custom URL limit",
         "max_urls": custom_limit,
+        "custom_url_limit": True,
     }
 
 
@@ -236,6 +269,29 @@ def _ask_custom_url_limit(allow_back=False, default=None):
             continue
 
         return url_limit
+
+
+def _ask_custom_profile(allow_back=False, default="2"):
+    choice = _ask_choice(
+        "Custom Behavior Profile",
+        [
+            ("1", "Quick behavior"),
+            ("2", "Balanced behavior"),
+            ("3", "Deep behavior"),
+        ],
+        "Select behavior profile for custom scan",
+        default=default,
+        allow_back=allow_back,
+    )
+    if _is_back(choice):
+        return BACK
+    if _is_cancel(choice):
+        return None
+    return {
+        "1": "quick",
+        "2": "balanced",
+        "3": "deep",
+    }.get(choice, "balanced")
 
 
 def _ask_target_url(prompt="Target endpoint or URL", default=None, allow_back=False):
@@ -493,11 +549,14 @@ def _base_scan_config():
         "profiles_file": DEFAULT_PROFILES_FILE,
         "url": None,
         "mode": None,
+        "effective_mode": None,
+        "custom_profile": None,
         "mode_label": None,
         "crawl": True,
         "no_crawl": False,
         "features": None,
         "max_urls": None,
+        "custom_url_limit": False,
         "real_target_safe": False,
         "enable_modules": False,
         "print_findings": False,
@@ -538,7 +597,12 @@ def _render_run_summary(config):
             ("Target", config.get("url")),
             ("Manifest", config.get("engagement_manifest")),
             ("Mode", config.get("mode_label") or config.get("mode")),
-            ("URL limit", config.get("max_urls")),
+            ("Behavior profile", config.get("custom_profile") if config.get("mode") == "custom" else None),
+            (
+                "Requested URL cap",
+                f"{config.get('max_urls')} maximum" if config.get("mode") == "custom" and config.get("max_urls") is not None else None,
+            ),
+            ("URL cap (maximum)", None if config.get("mode") == "custom" else config.get("max_urls")),
             ("Crawl", "exact target only" if config.get("no_crawl") else "same-origin crawl enabled"),
             ("Safe mode", "enabled" if config.get("real_target_safe") else "not enabled"),
             ("Bounty Mode", "enabled" if config.get("bounty_mode") else None),
@@ -582,14 +646,17 @@ def _render_run_summary(config):
                 console.print(f"  {wrapped_line}", markup=False)
         return
 
-    table = Table(show_header=False, box=None, pad_edge=False)
-    table.add_column(style="bold cyan")
-    table.add_column(overflow="fold")
+    table = Table(show_header=False, box=None, pad_edge=False, expand=False)
+    table.add_column(style="bold cyan", no_wrap=True)
+    table.add_column(
+        overflow="fold",
+        max_width=max(min(_terminal_width() - 28, MAX_TERMINAL_WIDTH - 28), 28)
+    )
 
     for label, value in visible_rows:
         table.add_row(label, value)
 
-    console.print(Panel(table, title="Run Summary", border_style="cyan"))
+    console.print(Panel(table, title="Run Summary", border_style="cyan", expand=False))
 
 
 def _confirm_or_cancel(config, prompt="Start this workflow?"):
@@ -603,12 +670,13 @@ def _confirm_or_cancel(config, prompt="Start this workflow?"):
             console.print("[yellow]Launcher cancelled.[/yellow]")
             return None
     console.print("[yellow]Run only against systems you are authorized to test or manage.[/yellow]")
-    confirmed = _ask_confirm(prompt, default=True)
+    confirmed = _ask_confirm(prompt, default=False)
     if _is_back(confirmed):
         return BACK
     if _is_cancel(confirmed) or not confirmed:
         console.print("[yellow]Launcher cancelled.[/yellow]")
         return None
+    console.print()
     return _namespace({key: value for key, value in config.items() if key not in {"workflow_label", "operation_label"}})
 
 
@@ -1058,11 +1126,14 @@ def _advanced_custom_workflow(default_out_dir, supported_feature_groups):
             "workflow_label": "Advanced Custom Scan",
             "url": state["target"],
             "mode": mode_config["mode"],
+            "effective_mode": mode_config.get("effective_mode") or mode_config["mode"],
+            "custom_profile": mode_config.get("custom_profile"),
             "mode_label": mode_config["mode_label"],
             "crawl": not no_crawl,
             "no_crawl": no_crawl,
             "features": state.get("features"),
             "max_urls": mode_config["max_urls"],
+            "custom_url_limit": bool(mode_config.get("custom_url_limit")),
             "real_target_safe": state.get("real_target_safe", False),
             "print_findings": state.get("print_findings", False),
             "verbose": state.get("verbose", False),

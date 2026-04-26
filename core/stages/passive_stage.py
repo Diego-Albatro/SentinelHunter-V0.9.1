@@ -38,6 +38,52 @@ SERVICE_URL_RE = re.compile(
     re.IGNORECASE
 )
 COOKIE_HEADER_SPLIT_RE = re.compile(r",(?=\s*[^;,=\s]+=)")
+WEAK_GENERIC_PATH_NAMES = {"s", "r", "go", "api", "rest"}
+WEAK_GENERIC_PATH_MARKERS = ("bootstrap", "loader", "redirect", "shell")
+
+
+def _site_root(url):
+    parsed = urlparse(str(url or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        return str(url or "").strip()
+
+    return urlunparse(parsed._replace(path="/", params="", query="", fragment=""))
+
+
+def _is_weak_generic_endpoint(url):
+    parsed = urlparse(str(url or "").strip())
+    path = (parsed.path or "/").strip()
+    stripped = path.strip("/")
+
+    if not stripped:
+        return False
+
+    lower_path = stripped.lower()
+    segments = [segment for segment in lower_path.split("/") if segment]
+    last_segment = segments[-1] if segments else lower_path
+
+    if len(stripped) < 3:
+        return True
+
+    if last_segment in WEAK_GENERIC_PATH_NAMES:
+        return True
+
+    return any(marker in lower_path for marker in WEAK_GENERIC_PATH_MARKERS)
+
+
+def _prefer_human_endpoint(candidate_urls, fallback_url):
+    candidates = [str(url or "").strip() for url in list(candidate_urls or [])]
+    fallback = str(fallback_url or "").strip()
+
+    for candidate in candidates:
+        if candidate and not _is_weak_generic_endpoint(candidate):
+            return candidate
+
+    if fallback and not _is_weak_generic_endpoint(fallback):
+        return fallback
+
+    root_source = fallback or next((candidate for candidate in candidates if candidate), "")
+    return _site_root(root_source) or root_source
 
 
 def try_decode_jwt_header(token: str):
@@ -250,11 +296,6 @@ class PassiveStage:
             clean_target = urlunparse(parsed_url._replace(query=""))
 
             baseline_response = request_engine.get(clean_target)
-            log_info(f"[DEBUG JWT] target={target}")
-            log_info(f"[DEBUG JWT] baseline_response_type={type(baseline_response).__name__}")
-            log_info(f"[DEBUG JWT] baseline_response_keys={list((baseline_response or {}).keys())}")
-            log_info(f"[DEBUG JWT] raw_set_cookie_field={repr((baseline_response or {}).get('set_cookie'))[:500]}")
-            log_info(f"[DEBUG JWT] header_keys={list((((baseline_response or {}).get('headers')) or {}).keys())}")
 
             if baseline_response:
 
@@ -290,28 +331,19 @@ class PassiveStage:
 
                 seen_cookie_names = set()
                 cookie_pairs = _extract_set_cookie_pairs(baseline_response)
-                log_info(f"[DEBUG JWT] extracted_cookie_pairs_count={len(cookie_pairs)}")
 
                 for cookie_name, cookie_value in cookie_pairs:
                     jwt_key = ("unsigned_jwt_cookie_exposed", cookie_name.lower())
-                    log_info(
-                        f"[DEBUG JWT] cookie_name={cookie_name} "
-                        f"parts={len(str(cookie_value).split('.'))} "
-                        f"dedup_seen={cookie_name in seen_cookie_names} "
-                        f"global_seen={jwt_key in profile._passive_global_keys}"
-                    )
 
                     if cookie_name in seen_cookie_names or jwt_key in profile._passive_global_keys:
                         continue
 
                     header_payload = try_decode_jwt_header(cookie_value)
-                    log_info(f"[DEBUG JWT] decoded_header for {cookie_name} => {header_payload}")
 
                     if not header_payload:
                         continue
 
                     alg_value = str(header_payload.get("alg") or "").strip().lower()
-                    log_info(f"[DEBUG JWT] alg_value for {cookie_name} => {alg_value}")
 
                     if alg_value != "none":
                         continue
@@ -333,14 +365,10 @@ class PassiveStage:
                             f"manual validation required"
                         )
                     ))
-                    log_info(f"[DEBUG JWT] validate_finding result for {cookie_name} => {finding}")
 
                     if finding is not None:
                         findings.append(finding)
                         profile._passive_global_keys.add(jwt_key)
-                        log_info(f"[DEBUG JWT] EMITTED unsigned_jwt_cookie_exposed for {cookie_name}")
-                    else:
-                        log_info(f"[DEBUG JWT] DROPPED unsigned_jwt_cookie_exposed for {cookie_name}")
 
                 config_marker, config_signals = _detect_client_config_exposure(body)
                 config_key = ("client_config_exposure", config_marker or "config")
@@ -364,7 +392,10 @@ class PassiveStage:
                         vuln_type="client_config_exposure",
                         severity="low",
                         parameter=config_marker,
-                        url=target,
+                        url=_prefer_human_endpoint(
+                            [baseline_response.get("url"), target],
+                            target
+                        ),
                         confidence=confidence,
                         risk_score=risk,
                         evidence=(

@@ -21,9 +21,12 @@ classifiers = [
 
 dependencies = [
     "beautifulsoup4",
+    "fastapi",
+    "jinja2",
     "requests",
     "urllib3",
-    "rich"
+    "rich",
+    "uvicorn[standard]"
 ]
 
 [project.scripts]
@@ -46,10 +49,11 @@ version = {attr = "sentinelhunter._version.__version__"}
 include-package-data = false
 
 [tool.setuptools.package-data]
+app = ["templates/*.html", "static/*"]
 core = ["wordlists/*.txt"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "sentinelhunter*"]
+include = ["app*", "core*", "sentinelhunter*"]
 exclude = [
     "logs*",
     "reports*",

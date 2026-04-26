@@ -12,7 +12,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from core.license_manager import LicenseManager
-from core.scan_controller import MODE_URL_LIMITS, ScanController, _filter_reportable_findings
+from core.scan_controller import (
+    MODE_URL_LIMITS,
+    ScanController,
+    _auth_validation_decision,
+    _filter_reportable_findings,
+)
 from core.logger import log_info, set_verbose
 from core.cli_gui import launch_scan_wizard, select_mode
 
@@ -35,8 +40,9 @@ The author is not responsible for misuse.
 MODE_HELP = (
     "Scan mode. If omitted, the interactive selector is shown.\n"
     "quick: quickest first-pass scan, crawl depth 1, scans up to 10 URLs.\n"
-    "balanced: recommended general-purpose scan, crawl depth 1, scans up to 20 URLs.\n"
-    "deep: broader, slower scan with additional payload paths, crawl depth 1, scans up to 35 URLs."
+    "balanced: recommended general-purpose scan, crawl depth 2, scans up to 20 URLs.\n"
+    "deep: broader, slower scan with additional payload paths, crawl depth 4, scans up to 35 URLs.\n"
+    "custom: manual URL cap with --custom-profile behavior."
 )
 FEATURE_HELP = (
     "Select built-in feature groups.\n"
@@ -78,6 +84,7 @@ DEFAULT_FEATURE_GROUPS = {
     "advanced"
 }
 SUPPORTED_REPORT_FORMATS = {"json", "html"}
+CUSTOM_PROFILE_CHOICES = {"quick", "balanced", "deep"}
 BOUNTY_SAFE_MAX_RPS = 3.0
 ENGAGEMENT_PRESETS = {
     "auth-validation": {
@@ -405,6 +412,28 @@ def resolve_auth_cookies(raw_values):
     return cookies
 
 
+def build_cli_auth_context_profiles(user_a_cookie=None, user_b_cookie=None):
+    user_a_cookie = str(user_a_cookie or "").strip()
+    user_b_cookie = str(user_b_cookie or "").strip()
+
+    if not user_a_cookie and not user_b_cookie:
+        return None
+
+    if not user_a_cookie or not user_b_cookie:
+        raise ValueError("--user-a-cookie and --user-b-cookie must be provided together.")
+
+    return {
+        "user_a": {
+            "label": "Authenticated (User A)",
+            "cookies": resolve_auth_cookies([user_a_cookie]),
+        },
+        "user_b": {
+            "label": "Authenticated (User B)",
+            "cookies": resolve_auth_cookies([user_b_cookie]),
+        },
+    }
+
+
 def _coerce_config_bool(value):
     if isinstance(value, bool):
         return value
@@ -578,6 +607,8 @@ def apply_scan_config(args, scan_config, config_path):
     cli_auth_material_supplied = bool(
         getattr(args, "auth_header", None)
         or getattr(args, "auth_cookie", None)
+        or getattr(args, "user_a_cookie", None)
+        or getattr(args, "user_b_cookie", None)
     )
 
     if not getattr(args, "url", None):
@@ -585,9 +616,33 @@ def apply_scan_config(args, scan_config, config_path):
 
     if not getattr(args, "mode", None) and scan_config.get("mode"):
         args.mode = str(scan_config.get("mode")).lower()
+        if args.mode == "custom":
+            args.custom_url_limit = True
+
+    if not getattr(args, "custom_profile", None):
+        custom_profile = (
+            scan_config.get("custom_profile")
+            or scan_config.get("behavior_profile")
+        )
+        if custom_profile:
+            args.custom_profile = str(custom_profile).lower()
+
+    if not getattr(args, "effective_mode", None):
+        effective_mode = (
+            getattr(args, "custom_profile", None)
+            or scan_config.get("effective_mode")
+            or scan_config.get("behavior_mode")
+            or ("balanced" if getattr(args, "mode", None) == "custom" else None)
+        )
+        if effective_mode:
+            args.effective_mode = str(effective_mode).lower()
+
+    if getattr(args, "mode", None) == "custom" and not getattr(args, "custom_profile", None):
+        args.custom_profile = str(getattr(args, "effective_mode", None) or "balanced").lower()
 
     if getattr(args, "max_urls", None) is None and scan_config.get("max_urls") is not None:
         args.max_urls = int(scan_config.get("max_urls"))
+        args.custom_url_limit = True
 
     if not getattr(args, "features", None) and scan_config.get("features"):
         features = scan_config.get("features")
@@ -802,9 +857,12 @@ def validate_real_target_safe_target(target):
 
 def apply_real_target_safe_overrides(args):
     args.mode = "quick"
+    args.effective_mode = "quick"
+    args.custom_profile = None
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
+    args.custom_url_limit = False
     return args
 
 
@@ -888,9 +946,12 @@ def apply_bounty_mode_overrides(args):
     args.bounty_mode = True
     args.real_target_safe = True
     args.mode = "quick"
+    args.effective_mode = "quick"
+    args.custom_profile = None
     args.no_crawl = True
     args.crawl = False
     args.max_urls = 1
+    args.custom_url_limit = False
     args.bounty_max_rps = _coerce_bounty_rps(getattr(args, "bounty_max_rps", None))
 
     if not getattr(args, "features", None):
@@ -935,6 +996,20 @@ def _scan_execution_context(args, license_context=None):
         execution_context.update(bounty_context)
 
     return execution_context or None
+
+
+def _crawl_execution_context(workflow_context):
+    crawl_stats = dict((workflow_context or {}).get("crawl_stats") or {})
+    if not crawl_stats.get("discovery_degraded"):
+        return None
+
+    return {
+        "discovery_degraded": True,
+        "discovery_degraded_reasons": list(crawl_stats.get("degraded_reasons") or []),
+        "discovery_failure_reason": crawl_stats.get("seed_fetch_failure_reason"),
+        "discovery_seed_only_fallback": bool(crawl_stats.get("seed_only_fallback")),
+        "discovery_seed_rate_limited": bool(crawl_stats.get("seed_rate_limited")),
+    }
 
 
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
@@ -1085,7 +1160,10 @@ def run_scan(
     controlled_execution=False,
     bounty_mode=False,
     bounty_context=None,
-    request_rate_limit=None
+    custom_url_limit=False,
+    effective_mode=None,
+    request_rate_limit=None,
+    custom_profile=None
 ):
     if auth_context_profiles is None:
         try:
@@ -1110,6 +1188,8 @@ def run_scan(
         controlled_execution=controlled_execution,
         bounty_mode=bounty_mode,
         bounty_context=bounty_context,
+        custom_url_limit=custom_url_limit,
+        effective_mode=effective_mode,
         request_rate_limit=request_rate_limit
     )
     scan_id, results = controller.run()
@@ -1118,7 +1198,7 @@ def run_scan(
         "selected_urls": list(getattr(controller, "selected_urls", []) or []),
         "crawl_stats": dict(getattr(controller, "crawl_stats", {}) or {}),
         "scan_context_label": scan_context_label,
-        "authenticated": bool(auth_headers or auth_cookies),
+        "authenticated": bool(auth_headers or auth_cookies or auth_context_profiles),
         "auth_diff_contexts": list(getattr(controller, "auth_diff_contexts", []) or []),
         "auth_diff_message": str(getattr(controller, "auth_diff_message", "") or ""),
         "auth_diff_compared_endpoints": int(
@@ -1126,7 +1206,8 @@ def run_scan(
         ),
         "controlled_execution": bool(getattr(controller, "controlled_execution", False)),
         "bounty_mode": bool(getattr(controller, "bounty_mode", False)),
-        "bounty_context": dict(getattr(controller, "bounty_context", {}) or {})
+        "bounty_context": dict(getattr(controller, "bounty_context", {}) or {}),
+        "custom_profile": getattr(controller, "custom_profile", None)
     }
     return scan_id, results, workflow_context
 
@@ -1181,13 +1262,41 @@ def _promote_strong_auth_findings(findings):
         if not isinstance(evidence, dict):
             evidence = {}
 
+        keep, validation_status, validation_reason = _auth_validation_decision(finding)
+        if (
+            not keep
+            or validation_status != "validated"
+            or validation_reason != "cross_user_protected_content_delta"
+        ):
+            continue
+
         status = evidence.get("status", 200)
+        status_user_a = evidence.get("status_user_a") or evidence.get("user_a_status")
+        status_user_b = evidence.get("status_user_b") or evidence.get("user_b_status")
+        similarity = evidence.get("similarity")
         length_diff = evidence.get("length_difference") or evidence.get("len_diff") or 0
+
+        try:
+            status_user_a = int(status_user_a)
+            status_user_b = int(status_user_b)
+        except Exception:
+            continue
+
+        try:
+            similarity = float(similarity)
+        except Exception:
+            continue
 
         try:
             length_diff = float(length_diff)
         except Exception:
             length_diff = 0
+
+        if not (200 <= status_user_a < 300 and 200 <= status_user_b < 300):
+            continue
+
+        if similarity > 0.95:
+            continue
 
         if int(status) != 200:
             continue
@@ -2470,52 +2579,6 @@ def _render_terminal_findings(scan_id, findings_list):
 
         return
 
-    summary_table = Table(
-        box=box.SIMPLE_HEAVY,
-        header_style="bold cyan",
-        pad_edge=False,
-        collapse_padding=True
-    )
-    summary_table.add_column("#", justify="right", no_wrap=True, width=2)
-    summary_table.add_column("Severity", no_wrap=True, width=8)
-    summary_table.add_column(
-        "Type",
-        overflow="ellipsis",
-        max_width=24 if layout_mode == "wide" else 18
-    )
-    summary_table.add_column(
-        "Detail",
-        overflow="ellipsis",
-        max_width=18 if layout_mode == "wide" else 12
-    )
-    summary_table.add_column("Risk/Conf", no_wrap=True, width=11)
-    summary_table.add_column(
-        "URL",
-        overflow="fold",
-        min_width=30 if layout_mode == "wide" else 24,
-        max_width=60 if layout_mode == "wide" else 38,
-        ratio=2
-    )
-
-    for index, finding in enumerate(normalized_findings, start=1):
-        risk_conf = "-"
-        if finding["risk"] or finding["confidence"]:
-            risk_conf = f"{finding['risk'] or '-'} / {finding['confidence'] or '-'}"
-
-        summary_table.add_row(
-            str(index),
-            finding["severity"] or "-",
-            finding["vuln_type"],
-            finding["parameter"] or "-",
-            risk_conf,
-            _format_summary_url(
-                finding["url"],
-                max_length=_summary_url_max_length()
-            ) or "-"
-        )
-
-    RESULTS_CONSOLE.print(summary_table)
-
     for index, finding in enumerate(normalized_findings, start=1):
         detail_table = Table(show_header=False, box=None, pad_edge=False)
         detail_table.add_column(style="bold cyan")
@@ -3245,11 +3308,11 @@ def main():
     issue_dev_parser.add_argument(
         "--days-valid",
         default=30,
-        help="Number of days before the development test license expires; accepts values such as 30 or 30d (default: 30)"
+        help="Duration before the development test license expires; accepts values such as 5m, 2h, 30, or 30d (default: 30 days)"
     )
     issue_dev_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 30m, 2h, 14d, or 365d"
     )
     issue_dev_parser.add_argument(
         "--plain",
@@ -3280,11 +3343,11 @@ def main():
     issue_tester_parser.add_argument(
         "--days-valid",
         default=14,
-        help="Number of days before the tester license expires; accepts values such as 14 or 14d (default: 14)"
+        help="Duration before the tester license expires; accepts values such as 5m, 2h, 14, or 14d (default: 14 days)"
     )
     issue_tester_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 14d, 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 30m, 2h, 14d, or 365d"
     )
     issue_tester_parser.add_argument(
         "--plain",
@@ -3319,11 +3382,11 @@ def main():
     issue_paid_parser.add_argument(
         "--days-valid",
         default=365,
-        help="Number of days before the paid/private license expires; accepts values such as 365 or 365d (default: 365)"
+        help="Duration before the paid/private license expires; accepts values such as 2h, 30d, 365, or 365d (default: 365 days)"
     )
     issue_paid_parser.add_argument(
         "--duration",
-        help="Duration alias for --days-valid, such as 30d, 90d, or 365d"
+        help="Duration alias for --days-valid, such as 5m, 2h, 30d, 90d, or 365d"
     )
     issue_paid_parser.add_argument(
         "--plain",
@@ -3478,8 +3541,14 @@ def main():
 
     scan_parser.add_argument(
         "-m", "--mode",
-        choices=["quick", "balanced", "deep"],
+        choices=["quick", "balanced", "deep", "custom"],
         help=MODE_HELP
+    )
+
+    scan_parser.add_argument(
+        "--custom-profile",
+        choices=["quick", "balanced", "deep"],
+        help="Behavior profile for --mode custom. Defaults to balanced if omitted."
     )
 
     crawl_group = scan_parser.add_mutually_exclusive_group()
@@ -3630,6 +3699,16 @@ def main():
     )
 
     scan_parser.add_argument(
+        "--user-a-cookie",
+        help="Apply authenticated cookies for auth-diff User A, e.g. 'session=abc123; csrf=xyz'"
+    )
+
+    scan_parser.add_argument(
+        "--user-b-cookie",
+        help="Apply authenticated cookies for auth-diff User B, e.g. 'session=def456; csrf=uvw'"
+    )
+
+    scan_parser.add_argument(
         "--auth-label",
         help="Optional scan-context label for manual comparison, e.g. 'User A'"
     )
@@ -3638,6 +3717,11 @@ def main():
         "--out-dir",
         default="reports",
         help="Directory for generated report files when reports are enabled (default: reports)"
+    )
+
+    cli_custom_url_limit_supplied = any(
+        token == "--max-urls" or str(token).startswith("--max-urls=")
+        for token in sys.argv[1:]
     )
 
     if len(sys.argv) == 1:
@@ -3649,6 +3733,14 @@ def main():
             return 0
     else:
         args = parser.parse_args()
+        args.custom_url_limit = cli_custom_url_limit_supplied
+
+    if not hasattr(args, "custom_url_limit"):
+        args.custom_url_limit = False
+    if not hasattr(args, "effective_mode"):
+        args.effective_mode = None
+    if not hasattr(args, "custom_profile"):
+        args.custom_profile = None
 
     if args.command == "license":
         return _handle_license_command(args)
@@ -3799,7 +3891,14 @@ def main():
             return 0
         if isinstance(selected_mode, dict):
             args.mode = selected_mode.get("mode")
-            if getattr(args, "max_urls", None) is None and selected_mode.get("max_urls") is not None:
+            args.effective_mode = selected_mode.get("effective_mode") or args.mode
+            args.custom_profile = selected_mode.get("custom_profile")
+            args.custom_url_limit = bool(selected_mode.get("custom_url_limit"))
+            if (
+                args.custom_url_limit
+                and getattr(args, "max_urls", None) is None
+                and selected_mode.get("max_urls") is not None
+            ):
                 args.max_urls = int(selected_mode.get("max_urls"))
         else:
             args.mode = selected_mode
@@ -3807,8 +3906,28 @@ def main():
     if not args.url:
         parser.error("scan requires -u/--url or a config file with 'target' or 'url'.")
 
-    if args.mode not in ("quick", "balanced", "deep"):
-        parser.error("scan mode must be one of: quick, balanced, deep.")
+    if getattr(args, "mode", None) == "custom":
+        args.custom_url_limit = True
+        args.custom_profile = str(
+            getattr(args, "custom_profile", None)
+            or getattr(args, "effective_mode", None)
+            or "balanced"
+        ).lower()
+        args.effective_mode = args.custom_profile
+    elif not getattr(args, "effective_mode", None):
+        args.effective_mode = args.mode
+
+    if args.mode not in ("quick", "balanced", "deep", "custom"):
+        parser.error("scan mode must be one of: quick, balanced, deep, custom.")
+
+    if args.effective_mode not in ("quick", "balanced", "deep"):
+        parser.error("effective scan behavior must be one of: quick, balanced, deep.")
+
+    if getattr(args, "custom_profile", None) and args.custom_profile not in CUSTOM_PROFILE_CHOICES:
+        parser.error("custom profile must be one of: quick, balanced, deep.")
+
+    if args.mode == "custom" and getattr(args, "max_urls", None) is None:
+        parser.error("custom scan mode requires a positive --max-urls value.")
 
     # -----------------------------
     # URL VALIDATION (add this)
@@ -3884,6 +4003,14 @@ def main():
             report_formats.insert(0, "json")
         auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
         auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
+        cli_auth_context_profiles = build_cli_auth_context_profiles(
+            getattr(args, "user_a_cookie", None),
+            getattr(args, "user_b_cookie", None)
+        )
+        if cli_auth_context_profiles:
+            auth_context_profiles = dict(getattr(args, "auth_context_profiles", None) or {})
+            auth_context_profiles.update(cli_auth_context_profiles)
+            args.auth_context_profiles = auth_context_profiles
         bounty_headers = resolve_auth_headers(getattr(args, "bounty_header", None))
     except ValueError as exc:
         parser.error(str(exc))
@@ -3908,9 +4035,18 @@ def main():
         auth_cookies=auth_cookies,
         auth_label=getattr(args, "auth_label", None)
     )
+    if getattr(args, "auth_context_profiles", None) and all(
+        (getattr(args, "auth_context_profiles", {}) or {}).get(context_name)
+        for context_name in ("user_a", "user_b")
+    ):
+        scan_context_label = "Authenticated (User A vs User B)"
 
-    selected_url_limit = getattr(args, "max_urls", None) or MODE_URL_LIMITS.get(
-        args.mode,
+    selected_url_limit = (
+        getattr(args, "max_urls", None)
+        if getattr(args, "custom_url_limit", False)
+        else None
+    ) or MODE_URL_LIMITS.get(
+        args.effective_mode,
         MODE_URL_LIMITS["balanced"]
     )
 
@@ -3919,12 +4055,17 @@ def main():
     )
     log_info(
         f"[CLI] URL limit: {selected_url_limit}"
-        f"{' (custom override)' if getattr(args, 'max_urls', None) else ' (mode default)'}"
+        f"{' (custom cap; maximum)' if getattr(args, 'custom_url_limit', False) else ' (mode default maximum)'}"
     )
     log_info(f"[CLI] Log output: {'verbose' if args.verbose else 'normal'}")
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
     log_info(f"[CLI] Report formats: {','.join(report_formats) if report_formats else 'none'}")
     log_info(f"[CLI] Scan context: {scan_context_label}")
+    if scan_context_label == "Authenticated (User A vs User B)":
+        log_info("[AUTH] Multi-context mode enabled (user_a vs user_b)")
+    if args.mode == "custom":
+        log_info("[CLI] Mode: custom")
+        log_info(f"[CLI] Behavior: {args.effective_mode}")
     if getattr(args, "engagement_preset", None):
         log_info(f"[CLI] Engagement preset: {args.engagement_preset}")
     if getattr(args, "delivery_bundle", False):
@@ -3956,6 +4097,7 @@ def main():
         target=args.url,
         profile=None,
         mode=args.mode,
+        effective_mode=args.effective_mode,
         no_crawl=args.no_crawl,
         feature_groups=selected_feature_groups,
         max_urls_override=getattr(args, "max_urls", None),
@@ -3967,7 +4109,9 @@ def main():
         controlled_execution=getattr(args, "real_target_safe", False),
         bounty_mode=getattr(args, "bounty_mode", False),
         bounty_context=_bounty_report_context(args),
-        request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None
+        custom_url_limit=getattr(args, "custom_url_limit", False),
+        request_rate_limit=getattr(args, "bounty_max_rps", None) if getattr(args, "bounty_mode", False) else None,
+        custom_profile=getattr(args, "custom_profile", None)
     )
     findings_list, parent_dict, parent_key = _extract_findings_container(results)
 
@@ -4018,7 +4162,7 @@ def main():
                 sig = inspect.signature(runner.run_modules)
 
                 if "mode" in sig.parameters:
-                    extra_findings = runner.run_modules(args.url, mode=args.mode) or []
+                    extra_findings = runner.run_modules(args.url, mode=args.effective_mode) or []
                 else:
                     extra_findings = runner.run_modules(args.url) or []
 
@@ -4105,6 +4249,10 @@ def main():
 
             report_paths = {}
             execution_context = _scan_execution_context(args, license_context)
+            crawl_execution_context = _crawl_execution_context(workflow_context)
+            if crawl_execution_context:
+                execution_context = dict(execution_context or {})
+                execution_context.update(crawl_execution_context)
             if "json" in report_formats:
                 json_path = write_json_report(
                     out_dir=args.out_dir,

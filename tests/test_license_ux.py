@@ -199,7 +199,7 @@ class LicenseUxTests(unittest.TestCase):
             )
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Duration must be a positive number of days", result.stdout)
+        self.assertIn("Duration must be a positive duration", result.stdout)
 
     def test_issue_paid_output_supports_private_customer_delivery(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -292,6 +292,62 @@ class LicenseUxTests(unittest.TestCase):
             expires_at = manager._parse_timestamp(payload["expires_at"])
 
         self.assertEqual((expires_at - issued_at).days, 14)
+
+    def test_license_manager_short_duration_aliases_set_expected_expiry(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = LicenseManager(env=self._env_for_license_dir(Path(temp_dir)))
+            _, five_minute_payload = manager.issue_tester_key(
+                tester="Short Duration Tester",
+                days_valid="5m",
+            )
+            _, two_hour_payload = manager.issue_development_key(
+                customer="Short Duration Dev",
+                tier="pro",
+                days_valid="2h",
+            )
+            _, one_day_payload = manager.issue_paid_key(
+                customer="Short Duration Paid",
+                tier="private",
+                days_valid="1d",
+            )
+
+            five_minute_delta = (
+                manager._parse_timestamp(five_minute_payload["expires_at"])
+                - manager._parse_timestamp(five_minute_payload["issued_at"])
+            )
+            two_hour_delta = (
+                manager._parse_timestamp(two_hour_payload["expires_at"])
+                - manager._parse_timestamp(two_hour_payload["issued_at"])
+            )
+            one_day_delta = (
+                manager._parse_timestamp(one_day_payload["expires_at"])
+                - manager._parse_timestamp(one_day_payload["issued_at"])
+            )
+
+        self.assertEqual(five_minute_delta, timedelta(minutes=5))
+        self.assertEqual(two_hour_delta, timedelta(hours=2))
+        self.assertEqual(one_day_delta, timedelta(days=1))
+
+    def test_issue_tester_accepts_five_minute_duration_and_activates(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            issued = self._run_license(
+                ["issue-tester", "--tester", "Five Minute Tester", "--duration", "5m", "--plain"],
+                env,
+            )
+            self.assertEqual(issued.returncode, 0)
+            key = issued.stdout.strip()
+
+            activated = self._run_license(["activate", key], env)
+            self.assertEqual(activated.returncode, 0)
+            self.assertIn("VALID", activated.stdout)
+            self.assertIn("Mode            Tester", activated.stdout)
+
+            env[LicenseManager.ENV_VAR] = key
+            status = LicenseManager(env=env).get_status()
+
+        self.assertTrue(status.valid)
+        self.assertEqual(status.state, "tester")
 
     def test_tester_license_is_valid_but_not_paid(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -399,6 +455,29 @@ class LicenseUxTests(unittest.TestCase):
                 "customer": "Expired UX Test",
                 "issued_at": manager._format_timestamp(issued_at),
                 "expires_at": manager._format_timestamp(expires_at),
+            })
+            env[manager.ENV_VAR] = key
+
+            status = LicenseManager(env=env).get_status()
+
+        self.assertFalse(status.valid)
+        self.assertEqual(status.state, "expired")
+        self.assertEqual(status.reason, "expired")
+
+    def test_short_lived_license_normalizes_expired_state(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self._env_for_license_dir(Path(temp_dir))
+            manager = LicenseManager(env=env)
+            issued_at = manager._now() - timedelta(minutes=10)
+            expires_at = issued_at + timedelta(minutes=5)
+            key = manager.build_key({
+                "product": manager.PRODUCT_NAME,
+                "license_id": "TEST-SHORT-EXPIRED",
+                "tier": "tester",
+                "customer": "Expired Short Test",
+                "issued_at": manager._format_timestamp(issued_at),
+                "expires_at": manager._format_timestamp(expires_at),
+                "issued_by": "private-tester",
             })
             env[manager.ENV_VAR] = key
 

@@ -1,3 +1,9 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# Reporting and finding normalization are stable.
+# Any change must be explicitly approved.
+# ==========================================
+
 # core/reporting/report_writer.py
 
 import os
@@ -94,6 +100,93 @@ def _dict_field(source, key):
     return value if isinstance(value, dict) else {}
 
 
+def _auth_safe_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _auth_first_present(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _as_int(value):
+    try:
+        if value in (None, ""):
+            return None
+        return int(value)
+    except Exception:
+        return None
+
+
+def _is_false(value):
+    if isinstance(value, bool):
+        return value is False
+    return str(value or "").strip().lower() in {"false", "0", "no"}
+
+
+def _is_weak_auth_state_anomaly(finding):
+    if not isinstance(finding, dict):
+        return False
+
+    if str(finding.get("vuln_type") or finding.get("type") or "").lower() != "auth_state_anomaly":
+        return False
+
+    evidence = _auth_safe_dict(finding.get("evidence"))
+    evidence_summary = _auth_safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _auth_safe_dict(finding.get("evidence_structured"))
+
+    validation_status = str(_auth_first_present(
+        finding.get("validation_status"),
+        evidence.get("validation_status"),
+        evidence_summary.get("validation_status"),
+        evidence_structured.get("validation_status"),
+        ""
+    )).lower()
+    auth_context_validation = str(_auth_first_present(
+        finding.get("auth_context_validation"),
+        evidence.get("auth_context_validation"),
+        evidence_summary.get("auth_context_validation"),
+        evidence_structured.get("auth_context_validation"),
+        ""
+    )).lower()
+
+    if validation_status == "validated" or auth_context_validation == "multi_context_auth_observed":
+        return False
+
+    status_user_a = _auth_first_present(finding.get("status_user_a"), evidence.get("status_user_a"), evidence_summary.get("status_user_a"), evidence_structured.get("status_user_a"))
+    status_user_b = _auth_first_present(finding.get("status_user_b"), evidence.get("status_user_b"), evidence_summary.get("status_user_b"), evidence_structured.get("status_user_b"))
+    user_a_length = _as_int(_auth_first_present(finding.get("user_a_length"), evidence.get("user_a_length"), evidence_summary.get("user_a_length"), evidence_structured.get("user_a_length")))
+    user_b_length = _as_int(_auth_first_present(finding.get("user_b_length"), evidence.get("user_b_length"), evidence_summary.get("user_b_length"), evidence_structured.get("user_b_length")))
+    if status_user_a is not None and status_user_b is not None and (user_a_length or 0) > 0 and (user_b_length or 0) > 0:
+        return False
+
+    user_a_context_validation = str(_auth_first_present(finding.get("user_a_context_validation"), evidence.get("user_a_context_validation"), evidence_summary.get("user_a_context_validation"), evidence_structured.get("user_a_context_validation"), "")).lower()
+    user_b_context_validation = str(_auth_first_present(finding.get("user_b_context_validation"), evidence.get("user_b_context_validation"), evidence_summary.get("user_b_context_validation"), evidence_structured.get("user_b_context_validation"), "")).lower()
+    distinct = _auth_first_present(finding.get("user_a_vs_user_b_distinct"), evidence.get("user_a_vs_user_b_distinct"), evidence_summary.get("user_a_vs_user_b_distinct"), evidence_structured.get("user_a_vs_user_b_distinct"))
+
+    return bool(
+        auth_context_validation == "insufficient_or_weak_auth_context"
+        or (user_a_context_validation == "weak_auth_context" and user_b_context_validation == "weak_auth_context")
+        or _is_false(distinct)
+    )
+
+
+def _mark_non_reportable_weak_auth_anomaly(finding):
+    if not _is_weak_auth_state_anomaly(finding):
+        return finding
+
+    evidence = dict(_auth_safe_dict(finding.get("evidence")))
+    evidence["validation_status"] = "suppressed"
+    evidence["reportability"] = "suppressed"
+    evidence["suppression_reason"] = "insufficient_or_weak_auth_context"
+    finding["evidence"] = evidence
+    finding["validation_status"] = "suppressed"
+    finding["reportability"] = "suppressed"
+    return finding
+
+
 def _preferred_finding_url(finding):
     candidates = []
 
@@ -162,6 +255,15 @@ def _finding_to_dict(f):
         response_hash_b = f.get("response_hash_b")
         identifier_fields = f.get("identifier_fields") or []
         ownership_indicators = f.get("ownership_indicators") or []
+        validation_status = f.get("validation_status")
+        reportability = f.get("reportability")
+        status_user_a = f.get("status_user_a")
+        status_user_b = f.get("status_user_b")
+        user_a_length = f.get("user_a_length")
+        user_b_length = f.get("user_b_length")
+        user_a_context_validation = f.get("user_a_context_validation")
+        user_b_context_validation = f.get("user_b_context_validation")
+        user_a_vs_user_b_distinct = f.get("user_a_vs_user_b_distinct")
         if isinstance(reproduction_steps, str):
             steps_lines = [line.strip() for line in reproduction_steps.splitlines() if line.strip()]
             reproduction_steps = steps_lines or [reproduction_steps]
@@ -173,13 +275,20 @@ def _finding_to_dict(f):
         evidence_summary = dict(f.get("evidence_summary") or {})
         if not evidence_summary:
             evidence_summary = {
-                "status_user_a": f.get("status_user_a"),
-                "status_user_b": f.get("status_user_b"),
+                "status_user_a": status_user_a,
+                "status_user_b": status_user_b,
+                "user_a_length": user_a_length,
+                "user_b_length": user_b_length,
                 "similarity": similarity,
                 "length_delta": length_delta,
                 "identifier_fields": identifier_fields,
                 "ownership_indicators": ownership_indicators,
                 "auth_context_validation": auth_context_validation,
+                "user_a_context_validation": user_a_context_validation,
+                "user_b_context_validation": user_b_context_validation,
+                "user_a_vs_user_b_distinct": user_a_vs_user_b_distinct,
+                "validation_status": validation_status,
+                "reportability": reportability,
             }
 
         vuln_type_lower = str(vuln_type or "").lower()
@@ -263,6 +372,15 @@ def _finding_to_dict(f):
             "identifier_fields": identifier_fields,
             "ownership_indicators": ownership_indicators,
             "evidence_summary": evidence_summary,
+            "validation_status": validation_status,
+            "reportability": reportability,
+            "status_user_a": status_user_a,
+            "status_user_b": status_user_b,
+            "user_a_length": user_a_length,
+            "user_b_length": user_b_length,
+            "user_a_context_validation": user_a_context_validation,
+            "user_b_context_validation": user_b_context_validation,
+            "user_a_vs_user_b_distinct": user_a_vs_user_b_distinct,
         }
         finding_dict["location"] = _finding_location(finding_dict)
         finding_dict["evidence_text"] = _format_display_value(evidence)
@@ -299,6 +417,15 @@ def _finding_to_dict(f):
     response_hash_b = getattr(f, "response_hash_b", None)
     identifier_fields = getattr(f, "identifier_fields", None) or []
     ownership_indicators = getattr(f, "ownership_indicators", None) or []
+    validation_status = getattr(f, "validation_status", None)
+    reportability = getattr(f, "reportability", None)
+    status_user_a = getattr(f, "status_user_a", None)
+    status_user_b = getattr(f, "status_user_b", None)
+    user_a_length = getattr(f, "user_a_length", None)
+    user_b_length = getattr(f, "user_b_length", None)
+    user_a_context_validation = getattr(f, "user_a_context_validation", None)
+    user_b_context_validation = getattr(f, "user_b_context_validation", None)
+    user_a_vs_user_b_distinct = getattr(f, "user_a_vs_user_b_distinct", None)
     if isinstance(reproduction_steps, str):
         steps_lines = [line.strip() for line in reproduction_steps.splitlines() if line.strip()]
         reproduction_steps = steps_lines or [reproduction_steps]
@@ -310,13 +437,20 @@ def _finding_to_dict(f):
     evidence_summary = dict(getattr(f, "evidence_summary", None) or {})
     if not evidence_summary:
         evidence_summary = {
-            "status_user_a": getattr(f, "status_user_a", None),
-            "status_user_b": getattr(f, "status_user_b", None),
+            "status_user_a": status_user_a,
+            "status_user_b": status_user_b,
+            "user_a_length": user_a_length,
+            "user_b_length": user_b_length,
             "similarity": similarity,
             "length_delta": length_delta,
             "identifier_fields": identifier_fields,
             "ownership_indicators": ownership_indicators,
             "auth_context_validation": auth_context_validation,
+            "user_a_context_validation": user_a_context_validation,
+            "user_b_context_validation": user_b_context_validation,
+            "user_a_vs_user_b_distinct": user_a_vs_user_b_distinct,
+            "validation_status": validation_status,
+            "reportability": reportability,
         }
 
     vuln_type_lower = str(vuln_type or "").lower()
@@ -395,6 +529,15 @@ def _finding_to_dict(f):
         "identifier_fields": identifier_fields,
         "ownership_indicators": ownership_indicators,
         "evidence_summary": evidence_summary,
+        "validation_status": validation_status,
+        "reportability": reportability,
+        "status_user_a": status_user_a,
+        "status_user_b": status_user_b,
+        "user_a_length": user_a_length,
+        "user_b_length": user_b_length,
+        "user_a_context_validation": user_a_context_validation,
+        "user_b_context_validation": user_b_context_validation,
+        "user_a_vs_user_b_distinct": user_a_vs_user_b_distinct,
     }
     finding_dict["location"] = _finding_location(finding_dict)
     finding_dict["evidence_text"] = _format_display_value(evidence)
@@ -707,6 +850,7 @@ def normalize_findings(findings):
     out = []
     for f in findings:
         normalized = _finding_to_dict(f)
+        normalized = _mark_non_reportable_weak_auth_anomaly(normalized)
         formatted = format_auth_finding(normalized)
         out.append(_json_safe(formatted))
     return out
@@ -729,7 +873,11 @@ def _is_suppressed_report_finding(finding):
         or ""
     ).lower()
 
-    return status == "suppressed" or reportability == "suppressed"
+    return (
+        status == "suppressed"
+        or reportability == "suppressed"
+        or _is_weak_auth_state_anomaly(finding)
+    )
 
 
 AUTH_DELIVERY_TYPES = {
@@ -777,6 +925,22 @@ def _is_auth_delivery_finding(finding):
 
 def _safe_dict(value):
     return value if isinstance(value, dict) else {}
+
+
+def _is_auth_delivery_context(execution_context):
+    context = _safe_dict(execution_context)
+    if bool(context.get("bounty_mode")):
+        return True
+    if context.get("auth_diff_contexts") or context.get("auth_diff_compared_endpoints"):
+        return True
+    text = json.dumps(context, sort_keys=True).lower() if context else ""
+    return any(token in text for token in ("auth_diff", "bola", "idor"))
+
+
+def _apply_delivery_ready_context(summary, execution_context):
+    if _is_auth_delivery_context(execution_context) and int(summary.get("validated_auth_findings") or 0) <= 0:
+        summary["delivery_ready"] = False
+    return summary
 
 
 def _first_present(*values):
@@ -1133,9 +1297,15 @@ def _apply_bounty_poc_context(finding):
 
 def _tested_value_for_finding(finding):
     evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = _safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _safe_dict(finding.get("evidence_structured"))
     value = _first_present(
         evidence.get("tested_value"),
         evidence.get("value"),
+        evidence_summary.get("tested_value"),
+        evidence_summary.get("value"),
+        evidence_structured.get("tested_value"),
+        evidence_structured.get("value"),
         finding.get("payload"),
     )
     if value not in (None, ""):
@@ -1177,6 +1347,18 @@ def _canonical_endpoint_for_delivery_key(finding):
         return endpoint.rstrip("/").lower()
 
 
+def _delivery_validation_reason(finding):
+    evidence = _safe_dict(finding.get("evidence"))
+    evidence_summary = _safe_dict(finding.get("evidence_summary"))
+    evidence_structured = _safe_dict(finding.get("evidence_structured"))
+    return _first_present(
+        finding.get("validation_reason"),
+        evidence.get("validation_reason"),
+        evidence_summary.get("validation_reason"),
+        evidence_structured.get("validation_reason"),
+    )
+
+
 def _delivery_dedup_key(finding):
     finding_type = _finding_type(finding)
     if _is_auth_delivery_finding(finding):
@@ -1188,7 +1370,7 @@ def _delivery_dedup_key(finding):
         _canonical_endpoint_for_delivery_key(finding),
         str(finding.get("parameter") or finding.get("location") or "").lower(),
         _tested_value_for_finding(finding).lower(),
-        str(_safe_dict(finding.get("evidence")).get("validation_reason") or "").lower(),
+        str(_delivery_validation_reason(finding) or "").lower(),
     )
 
 
@@ -1272,6 +1454,7 @@ def build_summary(findings_dicts):
 
     validated_findings = 0
     validated_auth_findings = 0
+    auth_delivery_present = False
 
     for f in findings_dicts:
         sev = (f.get("severity") or "unknown").lower()
@@ -1286,10 +1469,16 @@ def build_summary(findings_dicts):
 
         by_sev[sev] = by_sev.get(sev, 0) + 1
         by_type[typ] = by_type.get(typ, 0) + 1
+        if _is_auth_delivery_finding(f):
+            auth_delivery_present = True
         if validation_status == "validated":
             validated_findings += 1
             if _is_auth_delivery_finding(f):
                 validated_auth_findings += 1
+
+    delivery_ready = validated_findings > 0
+    if auth_delivery_present and validated_auth_findings == 0:
+        delivery_ready = False
 
     return {
         "total": len(findings_dicts),
@@ -1297,7 +1486,7 @@ def build_summary(findings_dicts):
         "by_type": dict(sorted(by_type.items(), key=lambda x: (-x[1], x[0]))),
         "validated_findings": validated_findings,
         "validated_auth_findings": validated_auth_findings,
-        "delivery_ready": bool(findings_dicts),
+        "delivery_ready": delivery_ready,
     }
 
 
@@ -1372,6 +1561,7 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index
     summary = build_summary(findings_dicts)
+    summary = _apply_delivery_ready_context(summary, execution_context)
     finding_groups = build_group_indexes(findings_dicts)
 
     payload = {
@@ -1435,6 +1625,7 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
     for index, finding in enumerate(findings_dicts, start=1):
         finding["index"] = index
     summary = build_summary(findings_dicts)
+    summary = _apply_delivery_ready_context(summary, execution_context)
     grouped_findings = _group_findings_by_severity(findings_dicts)
     generated_at = datetime.utcnow().isoformat() + "Z"
 
@@ -1472,6 +1663,15 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
                 f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
                 f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
                 f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
+            ])
+        if execution_context.get("discovery_degraded"):
+            discovery_reasons = execution_context.get("discovery_degraded_reasons") or []
+            if isinstance(discovery_reasons, (list, tuple)):
+                discovery_reasons = ", ".join(str(reason) for reason in discovery_reasons)
+            execution_items.extend([
+                f"<li><b>Discovery degraded</b>: {esc(execution_context.get('discovery_degraded'))}</li>",
+                f"<li><b>Discovery reasons</b>: {esc(discovery_reasons or '-')}</li>",
+                f"<li><b>Seed-only fallback</b>: {esc(execution_context.get('discovery_seed_only_fallback'))}</li>",
             ])
         execution_lines = "".join(execution_items)
 

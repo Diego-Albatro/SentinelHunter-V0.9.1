@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section-head">
+  <div>
+    <p class="eyebrow">New scan</p>
+    <h1>Create scan</h1>
+  </div>
+  <a href="/dashboard/scans" class="button secondary">Back to scans</a>
+</section>
+
+<section class="panel narrow-panel">
+  {% if error %}<div class="alert error">{{ error }}</div>{% endif %}
+  <form method="post" action="/dashboard/scans/new" class="form-grid">
+    <label class="wide">Target URL
+      <input name="target" type="url" placeholder="https://example.com/path" value="{{ values.target }}" required>
+    </label>
+    <label>Requested mode
+      <select name="requested_mode">
+        <option value="quick" {{ 'selected' if values.requested_mode == 'quick' else '' }}>quick</option>
+        <option value="balanced" {{ 'selected' if values.requested_mode == 'balanced' else '' }}>balanced</option>
+        <option value="deep" {{ 'selected' if values.requested_mode == 'deep' else '' }}>deep</option>
+      </select>
+    </label>
+    <label>Max URLs
+      <input name="max_urls" type="number" min="1" max="200" value="{{ values.max_urls }}">
+    </label>
+    <label class="check-row">
+      <input name="crawl_enabled" type="checkbox" {{ 'checked' if values.crawl_enabled else '' }}>
+      <span>Crawl same-origin URLs</span>
+    </label>
+    <label class="check-row">
+      <input name="exact_target_only" type="checkbox" {{ 'checked' if values.exact_target_only else '' }}>
+      <span>Exact target only</span>
+    </label>
+    <div class="form-actions wide">
+      <button type="submit" class="button primary">Create scan</button>
+      <a href="/dashboard/scans" class="button secondary">Cancel</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

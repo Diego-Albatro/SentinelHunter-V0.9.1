@@ -1,3 +1,10 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# ActiveStage is validated and stable.
+# ParamDiscovery + API handling finalized.
+# Any change must be explicitly approved.
+# ==========================================
+
 from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, urlunparse, quote
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -378,6 +385,26 @@ def classify_waf_block_signal(baseline_status, baseline_body, response):
             return f"block_keyword={hint}"
 
     return None
+
+
+def response_header_value(response, header_name):
+    expected = str(header_name or "").strip().lower()
+    for key, value in ((response or {}).get("headers") or {}).items():
+        if str(key).strip().lower() == expected:
+            return value
+    return ""
+
+
+def is_browser_executable_xss_response(response):
+    content_type = normalize_content_type(response_header_value(response, "Content-Type"))
+    if not content_type:
+        return True
+
+    return content_type in {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+    }
 
 
 def validate_reflected_xss_payload(context, unique_marker, candidate_payload, candidate_body):
@@ -787,6 +814,87 @@ class ActiveStage:
         params = {}
 
         # ==========================================
+        # NEW: Initialize Request Budget (ADDITIVE)
+        # ==========================================
+        budget = RequestBudget(self.mode)
+        if reduced_api_scan:
+            budget.max_requests = min(budget.max_requests, 60)
+
+        # ==========================================
+        # NEW: Safe request wrapper (ADDITIVE)
+        # ==========================================
+        def safe_get(url):
+            if time_budget_reached():
+                return None
+
+            if not budget.allow():
+                return None
+
+            try:
+                try:
+                    response = active_request_engine.get(url, use_cache=False)
+                except TypeError:
+                    response = active_request_engine.get(url)
+
+                time.sleep(0.02)
+                return response
+
+            except Exception:
+                return None
+
+        def safe_post(url, **kwargs):
+            if time_budget_reached():
+                return None
+
+            if not budget.allow():
+                return None
+
+            try:
+                return active_request_engine.post(url, **kwargs)
+            except Exception:
+                return None
+
+        # ==========================================
+        # Baseline request (NOW GUARDED)
+        # ==========================================
+        baseline_response = safe_get(target)
+
+        if baseline_response is None:
+            return findings
+
+        response_headers = baseline_response.get("headers") or {}
+        content_type = (
+            response_headers.get("Content-Type")
+            or response_headers.get("content-type")
+            or ""
+        ).lower()
+
+        is_json_response = "application/json" in content_type
+        target_lower = str(target or "").lower()
+        is_api_path = (
+            "/api/" in target_lower
+            or target_lower.endswith("/api")
+            or "/rest/" in target_lower
+            or target_lower.endswith("/rest")
+            or "/graphql" in target_lower
+        )
+        baseline_forms = []
+        form_params = []
+
+        baseline_forms = FormParser.extract_forms(
+            baseline_response.get("body", "") or "",
+            target
+        ) or []
+
+        for form in baseline_forms:
+            for name in form.get("params") or []:
+                name = str(name or "").strip()
+                if name and name not in form_params:
+                    form_params.append(name)
+
+        has_form_params = bool(form_params)
+
+        # ==========================================
         # PARAMETER DISCOVERY / SELECTION
         # ==========================================
 
@@ -795,6 +903,23 @@ class ActiveStage:
             real_params = list(dict.fromkeys(
                 key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
             ))
+            has_query_params = bool(real_params)
+            response_body = str((baseline_response or {}).get("body") or "").lower()
+
+            has_form_inputs = any(tag in response_body for tag in ("<input", "<textarea", "<select"))
+
+            low_signal_page = (
+                not real_params
+                and not has_form_inputs
+                and "?" not in str(target or "")
+            )
+            reduced_low_input_single_url = (
+                is_single_url_batch
+                and not real_params
+                and not has_form_params
+                and not is_json_response
+                and not is_api_path
+            )
 
             if self.mode == "quick":
                 param_limit = 2
@@ -802,6 +927,11 @@ class ActiveStage:
                 param_limit = 3
             else:
                 param_limit = 5
+
+            if reduced_low_input_single_url:
+                log_info("[Active] Reduced active scan due to low-input single URL")
+                log_info("[Active] No parameters available for single-URL balanced validation")
+                return findings
 
             # ------------------------------------------
             # If URL already has real params, use them directly
@@ -823,9 +953,26 @@ class ActiveStage:
                     log_info(f"[Active] Using real URL parameters: {filtered}")
 
             # ------------------------------------------
+            # If baseline HTML already exposed form params, use them directly
+            # ------------------------------------------
+            elif has_form_params:
+
+                ranked_form_params, _ = rank_param_names(
+                    form_params,
+                    source="form",
+                    context=parsed.path
+                )
+                filtered = ranked_form_params[:param_limit]
+
+                params = {p: ["1"] for p in filtered}
+
+                if filtered:
+                    log_info(f"[Active] Using form parameters from baseline: {filtered}")
+
+            # ------------------------------------------
             # Otherwise run parameter discovery
             # ------------------------------------------
-            else:
+            elif not is_json_response and not is_api_path and not low_signal_page:
 
                 normalized_path = parsed.path.rstrip("/") or "/"
                 cache_key = (parsed.netloc, normalized_path, self.mode)
@@ -889,47 +1036,6 @@ class ActiveStage:
         except Exception as e:
             log_info(f"[Active] Param discovery failed: {e}")
 
-
-        # ==========================================
-        # NEW: Initialize Request Budget (ADDITIVE)
-        # ==========================================
-        budget = RequestBudget(self.mode)
-        if reduced_api_scan:
-            budget.max_requests = min(budget.max_requests, 60)
-
-        # ==========================================
-        # NEW: Safe request wrapper (ADDITIVE)
-        # ==========================================
-        def safe_get(url):
-            if time_budget_reached():
-                return None
-
-            if not budget.allow():
-                return None
-
-            try:
-                try:
-                    response = active_request_engine.get(url, use_cache=False)
-                except TypeError:
-                    response = active_request_engine.get(url)
-
-                time.sleep(0.02)
-                return response
-
-            except Exception:
-                return None
-
-        def safe_post(url, **kwargs):
-            if time_budget_reached():
-                return None
-
-            if not budget.allow():
-                return None
-
-            try:
-                return active_request_engine.post(url, **kwargs)
-            except Exception:
-                return None
 
         def run_param_diff(url, params, request_func, baseline_response):
             if not params or not isinstance(params, dict) or len(params) > 3:
@@ -1031,14 +1137,6 @@ class ActiveStage:
             return safe_get(request_url)
 
 
-        # ==========================================
-        # Baseline request (NOW GUARDED)
-        # ==========================================
-        baseline_response = safe_get(target)
-
-        if baseline_response is None:
-            return findings
-
         try:
             if params and isinstance(params, dict):
                 run_param_diff(target, params, request_with_params, baseline_response)
@@ -1049,6 +1147,97 @@ class ActiveStage:
         baseline_headers = baseline_response.get("headers", {})
         baseline_status = baseline_response.get("status_code")
         target_kind = self.classify_active_target(target, baseline_headers)
+
+        ssrf_keywords = {
+            "url",
+            "uri",
+            "path",
+            "dest",
+            "destination",
+            "redirect",
+            "redirect_uri",
+            "redirect_url",
+            "next",
+            "return",
+            "return_to",
+            "return_url",
+            "callback",
+            "continue",
+            "feed",
+            "link",
+            "image",
+            "file"
+        }
+
+        rce_keywords = {
+            "cmd",
+            "exec",
+            "command",
+            "run",
+            "shell",
+            "process",
+            "daemon",
+            "host",
+            "ip",
+            "ping"
+        }
+
+        def is_ssrf_candidate_param(param_name, values=None):
+            lower_name = str(param_name or "").lower()
+
+            if lower_name in ssrf_keywords or any(keyword in lower_name for keyword in ssrf_keywords):
+                return True
+
+            for value in values or []:
+                lower_value = str(value or "").strip().lower()
+
+                if lower_value.startswith((
+                    "http://",
+                    "https://",
+                    "//",
+                    "file://",
+                    "gopher://",
+                    "ftp://"
+                )):
+                    return True
+
+            return False
+
+        real_query_params = {p.lower() for p in base_params.keys()}
+
+        ssrf_query_candidates = [
+            param for param, values in base_params.items()
+            if is_ssrf_candidate_param(param, values)
+        ]
+
+        get_form_ssrf_targets = []
+
+        for form in baseline_forms:
+            candidate_form_params = [
+                form_param for form_param in (form.get("params") or [])
+                if is_ssrf_candidate_param(form_param)
+            ]
+
+            if not candidate_form_params or (form.get("method") or "").lower() != "get":
+                continue
+
+            for form_param in candidate_form_params:
+                parsed_form_action = urlparse(form.get("action") or "")
+                form_query = parse_qs(parsed_form_action.query, keep_blank_values=True)
+                form_query[form_param] = ["https://example.com"]
+
+                ssrf_form_url = urlunparse(parsed_form_action._replace(
+                    query=urlencode(form_query, doseq=True)
+                ))
+
+                get_form_ssrf_targets.append((form_param, ssrf_form_url))
+
+        should_run_ssrf = bool(ssrf_query_candidates or get_form_ssrf_targets)
+
+        should_run_rce = any(
+            param in rce_keywords or any(keyword in param for keyword in rce_keywords)
+            for param in real_query_params
+        )
 
         if self.mode == "balanced" and target_kind == "api":
             active_request_engine.timeout = min(
@@ -1394,7 +1583,7 @@ class ActiveStage:
         # FORM DISCOVERY
         # ==========================================
 
-        forms = []
+        forms = baseline_forms
         form_content_type_counts = {
             "form": 0,
             "multipart": 0,
@@ -1402,7 +1591,6 @@ class ActiveStage:
         }
 
         if self.mode != "quick" and not time_budget_reached():
-            forms = FormParser.extract_forms(baseline_body, target)
 
             if forms:
                 log_info(f"[Active] Forms discovered: {len(forms)}")
@@ -1862,76 +2050,22 @@ class ActiveStage:
         # SSRF & RCE Professional Modules
         # ==========================================
 
-        if self.mode != "quick" and not time_budget_reached():
-
-            ssrf_keywords = {
-                "url",
-                "uri",
-                "path",
-                "dest",
-                "destination",
-                "redirect",
-                "redirect_uri",
-                "redirect_url",
-                "next",
-                "return",
-                "return_to",
-                "return_url",
-                "callback",
-                "continue",
-                "feed",
-                "link",
-                "image",
-                "file"
-            }
-
-            rce_keywords = {
-                "cmd",
-                "exec",
-                "command",
-                "run",
-                "shell",
-                "process",
-                "daemon",
-                "host",
-                "ip",
-                "ping"
-            }
-
-            def is_ssrf_candidate_param(param_name, values=None):
-                lower_name = str(param_name or "").lower()
-
-                if lower_name in ssrf_keywords or any(keyword in lower_name for keyword in ssrf_keywords):
-                    return True
-
-                for value in values or []:
-                    lower_value = str(value or "").strip().lower()
-
-                    if lower_value.startswith((
-                        "http://",
-                        "https://",
-                        "//",
-                        "file://",
-                        "gopher://",
-                        "ftp://"
-                    )):
-                        return True
-
-                return False
-
-            real_query_params = {p.lower() for p in base_params.keys()}
-
-            ssrf_query_candidates = [
-                param for param, values in base_params.items()
-                if is_ssrf_candidate_param(param, values)
-            ]
-
+        if self.mode == "quick":
+            if should_run_ssrf:
+                log_info("[SSRF] Skipped: quick mode")
+            if should_run_rce:
+                log_info("[RCE] Skipped: quick mode")
+        elif time_budget_reached():
+            if should_run_ssrf:
+                log_info("[SSRF] Skipped: active time budget reached before SSRF validation")
+            if should_run_rce:
+                log_info("[RCE] Skipped: active time budget reached before RCE validation")
+        else:
             ssrf_surface_signals = []
-            get_form_ssrf_targets = []
 
             for form in forms:
                 candidate_form_params = [
-                    form_param for form_param in form["params"]
+                    form_param for form_param in (form.get("params") or [])
                     if is_ssrf_candidate_param(form_param)
                 ]
 
@@ -1940,22 +2074,10 @@ class ActiveStage:
 
                 ssrf_surface_signals.append({
                     "source": "form",
-                    "method": form["method"],
-                    "url": form["action"],
+                    "method": form.get("method") or "",
+                    "url": form.get("action") or "",
                     "params": candidate_form_params
                 })
-
-                if form["method"] == "get":
-                    for form_param in candidate_form_params:
-                        parsed_form_action = urlparse(form["action"])
-                        form_query = parse_qs(parsed_form_action.query, keep_blank_values=True)
-                        form_query[form_param] = ["https://example.com"]
-
-                        ssrf_form_url = urlunparse(parsed_form_action._replace(
-                            query=urlencode(form_query, doseq=True)
-                        ))
-
-                        get_form_ssrf_targets.append((form_param, ssrf_form_url))
 
             if json_mutation_targets:
                 json_ssrf_candidates = []
@@ -1988,13 +2110,6 @@ class ActiveStage:
                     profile.ssrf_surface_signals.extend(ssrf_surface_signals)
                 except Exception:
                     pass
-
-            should_run_ssrf = bool(ssrf_query_candidates or get_form_ssrf_targets)
-
-            should_run_rce = any(
-                param in rce_keywords or any(keyword in param for keyword in rce_keywords)
-                for param in real_query_params
-            )
 
             def run_ssrf_detection(ssrf_target, candidate_params):
                 ssrf_detector = SSRFDetector(
@@ -2789,6 +2904,9 @@ class ActiveStage:
                     xss_waf_retry_executed = 0
                     xss_waf_retry_confirmed = 0
                     xss_waf_retry_reason = "not_needed"
+                    validated_payload = None
+                    validated_reason = None
+                    validated_content_type = ""
 
                     for xss_payload in payload_candidates:
 
@@ -2813,6 +2931,10 @@ class ActiveStage:
                             candidate_body
                         )
 
+                        if valid and not is_browser_executable_xss_response(test_response):
+                            valid = False
+                            validation_reason = "payload reflected in non-browser-executable response"
+
                         if not valid:
                             last_reason = validation_reason or last_reason
 
@@ -2820,6 +2942,11 @@ class ActiveStage:
                             xss_valid = True
                             test_body = candidate_body
                             test_url = candidate_url
+                            validated_payload = candidate_payload
+                            validated_reason = "reflected_payload_executable_context"
+                            validated_content_type = normalize_content_type(
+                                response_header_value(test_response, "Content-Type")
+                            )
                             log_info(f"[XSS] Validation succeeded for param={param} context={context}")
                             break
 
@@ -2884,11 +3011,20 @@ class ActiveStage:
                                     retry_body
                                 )
 
+                                if retry_valid and not is_browser_executable_xss_response(retry_response):
+                                    retry_valid = False
+                                    retry_failure_reason = "payload reflected in non-browser-executable response"
+
                                 if retry_valid:
                                     xss_valid = True
                                     xss_waf_retry_confirmed = 1
                                     test_body = retry_body
                                     test_url = retry_url
+                                    validated_payload = retry_payload
+                                    validated_reason = "reflected_payload_executable_context_waf_retry"
+                                    validated_content_type = normalize_content_type(
+                                        response_header_value(retry_response, "Content-Type")
+                                    )
                                     log_info(
                                         f"[XSS] Validation succeeded for param={param} "
                                         f"context={context} via waf_retry variant={variant_name}"
@@ -2937,6 +3073,17 @@ class ActiveStage:
 
                         base = get_base_score("high")
                         risk = calculate_risk(base, conf)
+                        evidence = {
+                            "validation_status": "validated",
+                            "validation_reason": validated_reason or "reflected_payload_executable_context",
+                            "reportability": "client_reportable",
+                            "context": context,
+                            "payload_reflected": True,
+                            "content_type": validated_content_type,
+                            "marker": unique_marker,
+                            "waf_retry_confirmed": bool(xss_waf_retry_confirmed),
+                            "waf_retry_reason": xss_waf_retry_reason,
+                        }
 
                         local_findings.append(validate_finding(Finding(
                             vuln_type="xss_reflected",
@@ -2944,7 +3091,9 @@ class ActiveStage:
                             parameter=param,
                             url=test_url,
                             confidence=conf,
-                            risk_score=risk
+                            risk_score=risk,
+                            payload=validated_payload,
+                            evidence=evidence
                         )))
 
             dom_confirmed = 0

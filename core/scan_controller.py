@@ -1,6 +1,7 @@
 import uuid
 import threading
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import time
 from urllib.parse import urljoin, urlparse, urldefrag
 
@@ -40,6 +41,8 @@ AUTH_VALIDATION_FINDING_TYPES = {
     "possible_idor",
 }
 
+REFLECTED_XSS_FINDING_TYPES = {"xss_reflected"}
+
 AUTH_NOISE_MARKERS = {
     "cache_artifact",
     "cache_hit",
@@ -52,6 +55,22 @@ AUTH_NOISE_MARKERS = {
     "timing_only",
     "unstable_response",
 }
+
+VALID_AUTH_CONTEXT_LABEL = "VALID_AUTH_CONTEXT"
+WEAK_AUTH_CONTEXT_LABELS = {
+    "INVALID_AUTH_CONTEXT",
+    "UNSTABLE_AUTH_CONTEXT",
+    "WEAK_AUTH_CONTEXT",
+}
+WEAK_AUTH_CONTEXT_VALIDATIONS = {
+    "insufficient_auth_context",
+    "insufficient_contexts",
+    "insufficient_or_weak_auth_context",
+    "weak_auth_context",
+}
+
+FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS = 1.5
+RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS = 2.0
 
 
 def _read_finding_field(finding, name, default=None):
@@ -84,6 +103,81 @@ def _to_float(value, default=0.0):
         return default
 
 
+def _header_value(headers, name):
+    expected = str(name).lower()
+    for key, value in (headers or {}).items():
+        if str(key).lower() == expected:
+            return value
+    return None
+
+
+def _parse_retry_after_seconds(value, reference_time=None):
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return None
+
+    try:
+        return max(0.0, float(raw_value))
+    except ValueError:
+        pass
+
+    try:
+        retry_after_at = parsedate_to_datetime(raw_value)
+        if retry_after_at.tzinfo is None:
+            retry_after_at = retry_after_at.replace(tzinfo=timezone.utc)
+        if reference_time is None:
+            reference = datetime.now(timezone.utc)
+        else:
+            reference = datetime.fromtimestamp(reference_time, tz=timezone.utc)
+        return max(0.0, (retry_after_at - reference).total_seconds())
+    except Exception:
+        return None
+
+
+def _baseline_to_crawler_cooldown(avg_latency, baseline_response, baseline_completed_at=None, now=None):
+    response = baseline_response or {}
+    headers = response.get("headers") or {}
+    retry_after = _parse_retry_after_seconds(
+        _header_value(headers, "Retry-After"),
+        reference_time=baseline_completed_at or now
+    )
+
+    try:
+        status_code = int(response.get("status_code") or 0)
+    except Exception:
+        status_code = 0
+
+    cooldown = 0.0
+    reason = None
+
+    if status_code == 429:
+        cooldown = retry_after if retry_after is not None else RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS
+        reason = "retry_after" if retry_after is not None else "baseline_429"
+    elif retry_after is not None:
+        cooldown = retry_after
+        reason = "retry_after"
+    elif avg_latency is not None and avg_latency < 1.0:
+        cooldown = FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS
+        reason = "fast_baseline"
+
+    if cooldown <= 0:
+        return 0.0, None
+
+    if now is None:
+        now = time.time()
+    if baseline_completed_at is not None:
+        cooldown = max(0.0, cooldown - max(0.0, now - baseline_completed_at))
+
+    return cooldown, reason
+
+
+def _share_baseline_pacing_state(baseline_engine, request_engine):
+    try:
+        request_engine.rate_limiter.last_request_time = baseline_engine.rate_limiter.last_request_time
+    except Exception:
+        pass
+
+
 def _to_int(value):
     try:
         return int(value)
@@ -100,6 +194,99 @@ def _auth_length_delta(evidence):
         or 0,
         default=0.0
     )
+
+
+def _normalize_auth_context_label(value):
+    return str(value or "").strip().upper()
+
+
+def _truthy_auth_flag(value):
+    if isinstance(value, bool):
+        return value
+
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _auth_context_summary_fields(sanity):
+    sanity = dict(sanity or {})
+    user_a_label = (
+        _normalize_auth_context_label(
+            sanity.get("user_a_classification") or sanity.get("user_a_status")
+        )
+        or "WEAK_AUTH_CONTEXT"
+    )
+    user_b_label = (
+        _normalize_auth_context_label(
+            sanity.get("user_b_classification") or sanity.get("user_b_status")
+        )
+        or "WEAK_AUTH_CONTEXT"
+    )
+    users_distinct = _truthy_auth_flag(
+        sanity.get("users_distinct_from_each_other")
+        if sanity.get("users_distinct_from_each_other") is not None
+        else sanity.get("user_a_vs_user_b_distinct")
+    )
+    supported = (
+        user_a_label == VALID_AUTH_CONTEXT_LABEL
+        and user_b_label == VALID_AUTH_CONTEXT_LABEL
+        and users_distinct
+    )
+
+    return {
+        "auth_context_validation": (
+            "multi_context_auth_observed"
+            if supported
+            else "insufficient_or_weak_auth_context"
+        ),
+        "user_a_context_validation": user_a_label,
+        "user_b_context_validation": user_b_label,
+        "user_a_vs_user_b_distinct": users_distinct,
+    }
+
+
+def _auth_context_support_decision(evidence):
+    evidence = evidence if isinstance(evidence, dict) else {}
+    auth_context_validation = str(
+        evidence.get("auth_context_validation") or ""
+    ).strip().lower()
+
+    if auth_context_validation in WEAK_AUTH_CONTEXT_VALIDATIONS:
+        return False, "weak_or_insufficient_auth_context"
+
+    has_final_context_health = any(
+        key in evidence
+        for key in (
+            "user_a_context_validation",
+            "user_b_context_validation",
+            "user_a_vs_user_b_distinct",
+        )
+    )
+    if has_final_context_health:
+        user_a_label = _normalize_auth_context_label(
+            evidence.get("user_a_context_validation")
+        )
+        user_b_label = _normalize_auth_context_label(
+            evidence.get("user_b_context_validation")
+        )
+
+        if user_a_label in WEAK_AUTH_CONTEXT_LABELS or user_b_label in WEAK_AUTH_CONTEXT_LABELS:
+            return False, "weak_or_insufficient_auth_context"
+
+        if (
+            user_a_label != VALID_AUTH_CONTEXT_LABEL
+            or user_b_label != VALID_AUTH_CONTEXT_LABEL
+        ):
+            return False, "missing_auth_context_validation"
+
+        if not _truthy_auth_flag(evidence.get("user_a_vs_user_b_distinct")):
+            return False, "non_distinct_auth_contexts"
+
+        return True, "strong_auth_context"
+
+    if auth_context_validation == "multi_context_auth_observed":
+        return True, "legacy_multi_context_auth_observed"
+
+    return False, "missing_auth_context_validation"
 
 
 def _auth_validation_decision(finding):
@@ -135,7 +322,10 @@ def _auth_validation_decision(finding):
     similarity_raw = evidence.get("similarity")
     similarity = None if similarity_raw is None else _to_float(similarity_raw, default=1.0)
     length_delta = _auth_length_delta(evidence)
-    auth_context_validation = str(evidence.get("auth_context_validation") or "").strip()
+    auth_context_supported, auth_context_reason = _auth_context_support_decision(evidence)
+
+    if not auth_context_supported:
+        return False, "suppressed_noise", auth_context_reason
 
     statuses_present = status_user_a is not None and status_user_b is not None
     statuses_differ = statuses_present and status_user_a != status_user_b
@@ -145,29 +335,23 @@ def _auth_validation_decision(finding):
     )
     material_body_delta = (
         length_delta >= 1000
-        and (similarity is None or similarity <= 0.95)
-    )
-    meaningful_context = (
-        auth_context_validation == "multi_context_auth_observed"
-        or statuses_present
-        or evidence.get("user_a_length") is not None
-        or evidence.get("user_b_length") is not None
+        and similarity is not None
+        and similarity <= 0.95
     )
 
-    if vuln_type == "confirmed_bola_candidate" and material_body_delta and meaningful_context:
-        return True, "validated", "confirmed_bola_material_cross_context_delta"
+    if vuln_type == "confirmed_bola_candidate":
+        if both_success and material_body_delta:
+            return True, "validated", "confirmed_bola_material_cross_context_delta"
+        return False, "suppressed_noise", "insufficient_confirmed_bola_evidence"
 
-    if both_success and material_body_delta and meaningful_context:
+    if both_success and material_body_delta:
         return True, "validated", "cross_user_protected_content_delta"
 
-    if one_success and (material_body_delta or length_delta >= 500) and meaningful_context:
+    if one_success and (material_body_delta or length_delta >= 500):
         return True, "validated", "cross_context_authorization_boundary_difference"
 
-    if statuses_differ and material_body_delta and meaningful_context:
+    if statuses_differ and material_body_delta:
         return True, "validated", "material_status_and_body_difference"
-
-    if length_delta >= 1000 and meaningful_context:
-        return True, "validated", "material_cross_context_length_delta"
 
     if similarity is not None and similarity >= 0.98 and length_delta < 1000:
         return False, "suppressed_noise", "cosmetic_or_near_identical_response"
@@ -189,6 +373,62 @@ def _annotate_auth_validation(finding, status, reason):
     _write_finding_field(finding, "evidence", evidence)
 
 
+def _xss_validation_decision(finding):
+    vuln_type = str(
+        _read_finding_field(finding, "vuln_type")
+        or _read_finding_field(finding, "type")
+        or ""
+    ).lower()
+
+    if vuln_type not in REFLECTED_XSS_FINDING_TYPES:
+        return True, "not_applicable", "non_xss_finding"
+
+    evidence = _finding_evidence_dict(finding)
+    validation_status = str(
+        _read_finding_field(finding, "validation_status")
+        or evidence.get("validation_status")
+        or ""
+    ).strip().lower()
+    validation_reason = str(
+        _read_finding_field(finding, "validation_reason")
+        or evidence.get("validation_reason")
+        or ""
+    ).strip().lower()
+    reportability = str(
+        _read_finding_field(finding, "reportability")
+        or evidence.get("reportability")
+        or ""
+    ).strip().lower()
+    context = str(evidence.get("context") or evidence.get("xss_context") or "").strip().lower()
+    payload = _read_finding_field(finding, "payload") or evidence.get("payload")
+    payload_reflected = _truthy_auth_flag(
+        evidence.get("payload_reflected")
+        or evidence.get("reflection_confirmed")
+    )
+
+    if (
+        validation_status == "validated"
+        and reportability == "client_reportable"
+        and validation_reason.startswith("reflected_payload_executable_context")
+        and context in {"html", "attribute", "script"}
+        and payload
+        and payload_reflected
+    ):
+        return True, "validated", validation_reason
+
+    return False, "suppressed_noise", "missing_reflected_xss_validation_evidence"
+
+
+def _annotate_xss_validation(finding, status, reason):
+    evidence = dict(_finding_evidence_dict(finding) or {})
+    evidence["validation_status"] = status
+    evidence["validation_reason"] = reason
+    evidence["reportability"] = (
+        "client_reportable" if status == "validated" else "suppressed"
+    )
+    _write_finding_field(finding, "evidence", evidence)
+
+
 def _filter_reportable_findings(findings):
     reportable = []
     suppressed = 0
@@ -198,6 +438,10 @@ def _filter_reportable_findings(findings):
 
         if status != "not_applicable":
             _annotate_auth_validation(finding, status, reason)
+        else:
+            keep, status, reason = _xss_validation_decision(finding)
+            if status != "not_applicable":
+                _annotate_xss_validation(finding, status, reason)
 
         if keep:
             reportable.append(finding)
@@ -237,7 +481,24 @@ def _promote_strong_auth_findings(findings):
         if not isinstance(evidence, dict):
             evidence = {}
 
+        keep, validation_status, validation_reason = _auth_validation_decision(finding)
+        if (
+            not keep
+            or validation_status != "validated"
+            or validation_reason != "cross_user_protected_content_delta"
+        ):
+            continue
+
         status = evidence.get("status", 200)
+        status_user_a = _to_int(
+            evidence.get("status_user_a")
+            or evidence.get("user_a_status")
+        )
+        status_user_b = _to_int(
+            evidence.get("status_user_b")
+            or evidence.get("user_b_status")
+        )
+        similarity = _to_float(evidence.get("similarity"), default=1.0)
         length_diff = (
             evidence.get("length_difference")
             or evidence.get("len_diff")
@@ -254,6 +515,13 @@ def _promote_strong_auth_findings(findings):
             length_diff = float(length_diff)
         except Exception:
             length_diff = 0.0
+
+        if status_user_a is None or status_user_b is None:
+            continue
+        if not (200 <= status_user_a < 300 and 200 <= status_user_b < 300):
+            continue
+        if similarity > 0.95:
+            continue
 
         user_keywords = [
             "users", "cards", "address", "basket", "complaints",
@@ -318,6 +586,8 @@ class ScanController:
         controlled_execution=False,
         bounty_mode=False,
         bounty_context=None,
+        custom_url_limit=False,
+        effective_mode=None,
         request_rate_limit=None
     ):
         self.target = target
@@ -325,7 +595,19 @@ class ScanController:
         self.controlled_execution = bool(controlled_execution)
         self.bounty_mode = bool(bounty_mode)
         self.bounty_context = dict(bounty_context or {})
-        self.mode = "quick" if self.controlled_execution else mode.lower()
+        selected_mode = str(mode or "quick").lower()
+        self.custom_url_limit = (
+            (bool(custom_url_limit) or selected_mode == "custom")
+            and not self.controlled_execution
+            and not self.bounty_mode
+        )
+        self.mode = "quick" if self.controlled_execution else selected_mode
+        fallback_effective_mode = "balanced" if self.mode == "custom" else self.mode
+        self.effective_mode = (
+            "quick"
+            if self.controlled_execution
+            else str(effective_mode or fallback_effective_mode).lower()
+        )
         self.no_crawl = True if self.controlled_execution else no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
@@ -630,6 +912,9 @@ class ScanController:
         self.auth_diff_compared_endpoints = int(
             analysis.get("compared_endpoints", 0) or 0
         )
+        auth_context_fields = _auth_context_summary_fields(
+            analysis.get("auth_context_sanity")
+        )
 
         events = list(analysis.get("events", []) or [])
         for event in events:
@@ -674,8 +959,8 @@ class ScanController:
                     "user_b_length": len_b,
                     "length_delta": delta,
                     "similarity": similarity,
-                    "auth_context_validation": "multi_context_auth_observed"
                 })
+                evidence.update(auth_context_fields)
 
                 finding["evidence"] = evidence
 
@@ -890,9 +1175,9 @@ class ScanController:
                         "user_b_length": user_b_length,
                         "length_delta": length_delta,
                         "similarity": similarity,
-                        "auth_context_validation": "multi_context_auth_observed"
                     }
                 })
+                fallback_findings[-1]["evidence"].update(auth_context_fields)
             except Exception:
                 continue
 
@@ -958,6 +1243,8 @@ class ScanController:
         log_info(f"[ScanController] Starting scan {self.scan_id}")
         log_info(f"[ScanController] Target: {self.target}")
         log_info(f"[ScanController] Mode: {self.mode}")
+        if self.mode != self.effective_mode:
+            log_info(f"[ScanController] Behavior: {self.effective_mode}")
         log_info(f"[ScanController] Scan context: {self.scan_context_label}")
         if self.controlled_execution:
             log_info(
@@ -972,7 +1259,7 @@ class ScanController:
             )
         log_info(
             f"[AUTH_DIFF] Replay limit for mode '{self.mode}': "
-            f"{AUTH_DIFF_REPLAY_LIMITS.get(self.mode, AUTH_DIFF_REPLAY_LIMITS['balanced'])}"
+            f"{AUTH_DIFF_REPLAY_LIMITS.get(self.effective_mode, AUTH_DIFF_REPLAY_LIMITS['balanced'])}"
         )
         self._auth_diff_session = AuthDiffSession(
             self.target,
@@ -999,14 +1286,18 @@ class ScanController:
         self._apply_auth_context(temp_engine)
         self._bind_auth_diff_observer(temp_engine)
 
+        baseline_response = None
+        baseline_completed_at = None
+
         try:
             samples = []
             log_info("[ScanController] Measuring baseline latency")
 
             for _ in range(1):
                 start = time.time()
-                temp_engine.get(self.target)
-                samples.append(time.time() - start)
+                baseline_response = temp_engine.get(self.target)
+                baseline_completed_at = time.time()
+                samples.append(baseline_completed_at - start)
 
             avg_latency = sum(samples) / len(samples) if samples else 1.0
 
@@ -1055,6 +1346,7 @@ class ScanController:
         )
         self._apply_auth_context(request_engine)
         self._bind_auth_diff_observer(request_engine)
+        _share_baseline_pacing_state(temp_engine, request_engine)
 
         # -----------------------------------------------------
         # Initialize Adaptive Scan Profile (ONCE PER SCAN)
@@ -1107,12 +1399,7 @@ class ScanController:
 
         # -----------------------------------------------------
 
-        if self.mode == "quick":
-            crawl_depth = 1
-        elif self.mode == "balanced":
-            crawl_depth = 1
-        else:
-            crawl_depth = 1
+        crawl_depth = self._resolve_depth()
 
         scope_controller = ScopeController(
             base_target=self.target,
@@ -1128,10 +1415,22 @@ class ScanController:
             log_info("[Crawler] Effective URL list size: 1")
 
         else:
+            crawler_start_cooldown, crawler_start_cooldown_reason = _baseline_to_crawler_cooldown(
+                avg_latency,
+                baseline_response,
+                baseline_completed_at
+            )
+            if crawler_start_cooldown > 0:
+                log_info(
+                    "[Crawler] Startup cooldown after baseline "
+                    f"({crawler_start_cooldown_reason}): {round(crawler_start_cooldown, 3)}s"
+                )
+                time.sleep(crawler_start_cooldown)
+
             log_info(f"[Crawler] Starting crawl (depth={crawl_depth})")
 
             mode_url_limit = self.max_urls_override or MODE_URL_LIMITS.get(
-                self.mode,
+                self.effective_mode,
                 MODE_URL_LIMITS["balanced"]
             )
 
@@ -1155,8 +1454,20 @@ class ScanController:
             if fetch_failures > 0:
                 log_info(f"[Crawler] Fetch failures observed: {fetch_failures}")
 
+            degraded_reasons = list((crawl_stats or {}).get("degraded_reasons") or [])
+            if (crawl_stats or {}).get("discovery_degraded"):
+                log_info(
+                    "[ScanController] Discovery degraded: "
+                    f"{','.join(degraded_reasons) if degraded_reasons else 'unknown'}"
+                )
+            if (crawl_stats or {}).get("seed_rate_limited") and mode_url_limit > 1:
+                log_info(
+                    "[ScanController] Deep/broad scan degraded by seed rate limiting; "
+                    "discovery is incomplete and results may be seed-only/root-only."
+                )
+
             if len(discovered_urls) <= 1 and fetch_failures > 0:
-                log_info("[Crawler] Fallback to seed URL only")
+                log_info("[Crawler] Fallback to seed URL only (degraded discovery)")
                 discovered_urls = [self.target]
 
             log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")
@@ -1222,7 +1533,7 @@ class ScanController:
 
         total_discovered_before_trim = len(discovered_urls)
         url_limit = self.max_urls_override or MODE_URL_LIMITS.get(
-            self.mode,
+            self.effective_mode,
             MODE_URL_LIMITS["balanced"]
         )
 
@@ -1235,7 +1546,13 @@ class ScanController:
             pass
 
         log_info(f"[ScanController] URLs discovered total: {total_discovered_before_trim}")
-        log_info(f"[ScanController] URL limit for mode '{self.mode}': {url_limit}")
+        if self.custom_url_limit:
+            log_info(
+                "[ScanController] Custom URL cap: "
+                f"{url_limit} (maximum; {self.effective_mode} crawl/scanner behavior)"
+            )
+        else:
+            log_info(f"[ScanController] URL limit for mode '{self.mode}': {url_limit}")
         log_info(f"[ScanController] URLs selected for scan: {len(discovered_urls)}")
 
         # -----------------------------------------------------
@@ -1300,12 +1617,13 @@ class ScanController:
             prioritized_urls = sorted(prioritized_urls, key=lambda value: str(value).lower())
             remaining_urls = sorted(remaining_urls, key=lambda value: str(value).lower())
             auth_diff_replay_limit = AUTH_DIFF_REPLAY_LIMITS.get(
-                self.mode,
+                self.effective_mode,
                 AUTH_DIFF_REPLAY_LIMITS["balanced"]
             )
             auth_diff_target_urls = (prioritized_urls + remaining_urls)[:auth_diff_replay_limit]
             log_info(
                 f"[AUTH_DIFF] Replay target selection: mode={self.mode} "
+                f"behavior={self.effective_mode} "
                 f"limit={auth_diff_replay_limit} prioritized={len(prioritized_urls)} "
                 f"remaining={len(remaining_urls)} selected={len(auth_diff_target_urls)}"
             )
@@ -1384,9 +1702,9 @@ class ScanController:
 
     def _resolve_depth(self):
 
-        if self.mode == "deep":
+        if self.effective_mode == "deep":
             return 4
-        elif self.mode == "balanced":
+        elif self.effective_mode == "balanced":
             return 2
 
         return 1
@@ -1397,15 +1715,15 @@ class ScanController:
 
         log_info("[ScanController] Initializing scan stages")
 
-        passive = PassiveStage(mode=self.mode)
+        passive = PassiveStage(mode=self.effective_mode)
 
         active = ActiveStage(
             attacker_host="test.loopteck.com",
-            mode=self.mode,
+            mode=self.effective_mode,
             aggressive_ssrf=self.aggressive_ssrf
         )
 
-        enrichment = EnrichmentStage(mode=self.mode)
+        enrichment = EnrichmentStage(mode=self.effective_mode)
 
         return [
             Stage(
@@ -1448,6 +1766,16 @@ class ScanController:
 
             if f is None:
                 continue
+
+            vuln_type = str(
+                getattr(f, "vuln_type", None)
+                or getattr(f, "type", None)
+                or ""
+            ).lower()
+            if vuln_type in AUTH_VALIDATION_FINDING_TYPES:
+                keep, _, _ = _auth_validation_decision(f)
+                if not keep:
+                    continue
 
             key = getattr(
                 f,
@@ -1585,9 +1913,6 @@ class ScanController:
                         if not validation_reason:
                             validation_reason = evidence.get("validation_reason")
 
-                    if not auth_context_validation and self.multi_context_enabled:
-                        auth_context_validation = "multi_context_auth_observed"
-
                     if not validation_status:
                         _, validation_status, validation_reason = _auth_validation_decision(f)
                         if validation_status == "not_applicable":
@@ -1620,7 +1945,11 @@ class ScanController:
                         evidence["validation_status"] = validation_status
                         if validation_reason:
                             evidence["validation_reason"] = validation_reason
-                        evidence.setdefault("reportability", "client_reportable")
+                        evidence["reportability"] = (
+                            "client_reportable"
+                            if validation_status == "validated"
+                            else "suppressed"
+                        )
                         formatted_finding["evidence"] = evidence
 
                     formatted_finding["evidence_summary"] = evidence_summary
@@ -1712,9 +2041,6 @@ class ScanController:
                         if not validation_reason:
                             validation_reason = evidence.get("validation_reason")
 
-                    if not auth_context_validation and self.multi_context_enabled:
-                        auth_context_validation = "multi_context_auth_observed"
-
                     if not validation_status:
                         _, validation_status, validation_reason = _auth_validation_decision(f)
                         if validation_status == "not_applicable":
@@ -1747,7 +2073,11 @@ class ScanController:
                         evidence["validation_status"] = validation_status
                         if validation_reason:
                             evidence["validation_reason"] = validation_reason
-                        evidence.setdefault("reportability", "client_reportable")
+                        evidence["reportability"] = (
+                            "client_reportable"
+                            if validation_status == "validated"
+                            else "suppressed"
+                        )
                         formatted_finding["evidence"] = evidence
 
                     formatted_finding["evidence_summary"] = evidence_summary

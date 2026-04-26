@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qsl, urlencode, urldefrag, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urldefrag, urlparse, urlsplit, urlunparse, urlunsplit
 
 from core.features.anomaly_promoter import promote_auth_anomalies
 from core.features.idor_detector import (
@@ -83,6 +83,27 @@ PUBLIC_PATH_MARKERS = (
     "/weekly-ad",
     "/gift-registry",
     "/store-locator"
+)
+TESTED_REQUEST_URL_FIELDS = (
+    "request_url",
+    "tested_url",
+    "replay_url",
+    "candidate_url",
+    "mutated_url",
+    "validation_url",
+    "final_url",
+)
+TESTED_REQUEST_VALUE_FIELDS = (
+    "tested_value",
+    "candidate_value",
+    "mutated_value",
+    "validation_value",
+    "replay_value",
+    "final_value",
+    "value",
+)
+REQUEST_EXAMPLE_URL_RE = re.compile(
+    r"(?i)\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://[^\s\"'<>]+)"
 )
 IDENTIFIER_TOKEN_LENGTH = 16
 OBJECT_PATH_TOKENS = (
@@ -618,6 +639,7 @@ def _classify_access_control_finding(
         f"Auth context validation: {left_context}={_sanity_label_for_context(left_context, sanity)}; "
         f"{right_context}={_sanity_label_for_context(right_context, sanity)}"
     )
+    tested_endpoint = _tested_endpoint_from_records(url, left_record, right_record)
 
     if similarity > 0.95:
         return None
@@ -662,7 +684,7 @@ def _classify_access_control_finding(
                 "Possible Public Data Exposure via auth differential analysis",
                 "high",
                 f"{unauth_label} vs {auth_label}",
-                url,
+                tested_endpoint,
                 0.78 if auth_health == "VALID_AUTH_CONTEXT" else 0.66,
                 7.6 if auth_health == "VALID_AUTH_CONTEXT" else 6.8,
                 "Unauthenticated and authenticated requests both returned HTTP 200, but the "
@@ -703,7 +725,7 @@ def _classify_access_control_finding(
             "Possible BOLA via cross-user object access",
             "critical",
             f"{left_context} vs {right_context}",
-            url,
+            tested_endpoint,
             0.94 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 0.84,
             9.5 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 8.6,
             "User A and User B both received HTTP 200 for a likely user-scoped object endpoint, "
@@ -726,7 +748,7 @@ def _classify_access_control_finding(
         "Possible IDOR via cross-user object access",
         "high",
         f"{left_context} vs {right_context}",
-        url,
+        tested_endpoint,
         0.88 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 0.76,
         8.4 if left_health == "VALID_AUTH_CONTEXT" and right_health == "VALID_AUTH_CONTEXT" else 7.4,
         "User A and User B both received HTTP 200 for an identifier-bearing endpoint, but the "
@@ -998,8 +1020,283 @@ def _comparison_evidence(left_label, left_record, right_label, right_record):
     return "\n".join(lines)
 
 
+def _absolute_http_url(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+
+    return text.rstrip("),];")
+
+
+def _request_example_url(value):
+    match = REQUEST_EXAMPLE_URL_RE.search(str(value or ""))
+    if not match:
+        return ""
+
+    return _absolute_http_url(match.group(1))
+
+
+def _mapping_value(mapping, fields):
+    if not isinstance(mapping, dict):
+        return ""
+
+    for field in fields:
+        value = mapping.get(field)
+        if value not in (None, ""):
+            return value
+
+    return ""
+
+
+def _tested_parameter_name(parameter, evidence, finding):
+    for candidate in (
+        _mapping_value(evidence, ("parameter", "param", "name")),
+        _mapping_value(finding, ("parameter", "param", "name")),
+        parameter,
+    ):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        if " vs " in text.lower() or re.search(r"[\s()]", text):
+            continue
+        return text
+
+    return ""
+
+
+def _build_tested_url(base_url, param, value):
+    try:
+        split = urlsplit(str(base_url))
+        query = parse_qsl(split.query, keep_blank_values=True)
+        query.append((str(param), str(value)))
+        return urlunsplit((
+            split.scheme,
+            split.netloc,
+            split.path,
+            urlencode(query),
+            split.fragment
+        ))
+    except Exception:
+        return str(base_url)
+
+
+def _append_tested_parameter(endpoint, parameter, value):
+    endpoint = _absolute_http_url(endpoint)
+    parameter = str(parameter or "").strip()
+    if not endpoint or not parameter or value in (None, ""):
+        return ""
+
+    parsed = urlparse(endpoint)
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if any(str(key or "") == parameter for key, _ in query_pairs):
+        return endpoint
+
+    return _build_tested_url(endpoint, parameter, value)
+
+
+def _strongest_tested_endpoint(url, evidence=None, finding=None, parameter=None):
+    evidence = evidence if isinstance(evidence, dict) else {}
+    finding = finding if isinstance(finding, dict) else {}
+
+    for source in (finding, evidence):
+        candidate = _absolute_http_url(_mapping_value(source, TESTED_REQUEST_URL_FIELDS))
+        if candidate:
+            return candidate
+
+        candidate = _request_example_url(
+            source.get("request_example") or source.get("request")
+        )
+        if candidate:
+            return candidate
+
+    for source in (finding, evidence):
+        for field in ("affected_url", "endpoint", "url"):
+            candidate = _absolute_http_url(source.get(field))
+            if candidate and urlparse(candidate).query:
+                return candidate
+
+    base_url = _absolute_http_url(url)
+    if base_url and urlparse(base_url).query:
+        return base_url
+
+    parameter_name = _tested_parameter_name(parameter, evidence, finding)
+    tested_value = _mapping_value(evidence, TESTED_REQUEST_VALUE_FIELDS)
+    if tested_value in (None, ""):
+        tested_value = _mapping_value(finding, TESTED_REQUEST_VALUE_FIELDS)
+
+    constructed = _append_tested_parameter(base_url, parameter_name, tested_value)
+    if constructed:
+        return constructed
+
+    return base_url or str(url or "").strip()
+
+
+def _tested_endpoint_from_records(url, left_record=None, right_record=None):
+    left_record = left_record if isinstance(left_record, dict) else {}
+    right_record = right_record if isinstance(right_record, dict) else {}
+    return _strongest_tested_endpoint(
+        url,
+        evidence=left_record,
+        finding=right_record,
+        parameter=(
+            left_record.get("parameter")
+            or left_record.get("param")
+            or right_record.get("parameter")
+            or right_record.get("param")
+        ),
+    )
+
+
+def _apply_auth_diff_endpoint_fields(finding, endpoint):
+    endpoint = _absolute_http_url(endpoint) or str(endpoint or "").strip()
+    if not isinstance(finding, dict) or not endpoint:
+        return finding
+
+    finding["url"] = endpoint
+    finding["affected_url"] = endpoint
+    finding["endpoint"] = endpoint
+    if "?" in endpoint:
+        finding["tested_url"] = endpoint
+        finding["request_url"] = endpoint
+        finding["final_url"] = endpoint
+        finding["validation_url"] = endpoint
+
+    evidence_summary = finding.get("evidence_summary")
+    evidence_summary = dict(evidence_summary) if isinstance(evidence_summary, dict) else {}
+    evidence_summary["affected_endpoint"] = endpoint
+    finding["evidence_summary"] = evidence_summary
+
+    evidence_structured = finding.get("evidence_structured")
+    evidence_structured = dict(evidence_structured) if isinstance(evidence_structured, dict) else {}
+    evidence_structured["endpoint"] = endpoint
+    finding["evidence_structured"] = evidence_structured
+
+    if "?" in endpoint and isinstance(finding.get("evidence"), dict):
+        evidence = dict(finding.get("evidence") or {})
+        for key in (
+            "affected_url",
+            "endpoint",
+            "tested_url",
+            "request_url",
+            "final_url",
+            "validation_url",
+        ):
+            evidence[key] = endpoint
+        finding["evidence"] = evidence
+
+    return finding
+
+
+def _patch_auth_diff_finding_model():
+    try:
+        from core.models import Finding
+    except Exception:
+        return
+
+    if getattr(Finding, "_auth_diff_tested_url_patch", False):
+        return
+
+    original_post_init = Finding.__post_init__
+    original_to_dict = Finding.to_dict
+
+    def patched_post_init(self):
+        vuln_type = str(getattr(self, "vuln_type", "") or "").lower()
+        evidence = getattr(self, "evidence", None)
+        parameter = str(getattr(self, "parameter", "") or "").strip()
+        tested_value = None
+
+        if vuln_type in {"auth_diff", "confirmed_bola_candidate"} and isinstance(evidence, dict):
+            tested_value = (
+                evidence.get("tested_value")
+                or evidence.get("value")
+                or evidence.get("candidate_value")
+                or evidence.get("mutated_value")
+                or evidence.get("validation_value")
+            )
+
+        if parameter and tested_value not in (None, ""):
+            tested_url = _build_tested_url(getattr(self, "url", ""), parameter, tested_value)
+            if "?" in str(tested_url or ""):
+                evidence = dict(evidence or {})
+                evidence["tested_url"] = tested_url
+                evidence["request_url"] = tested_url
+                evidence["affected_url"] = tested_url
+                evidence["endpoint"] = tested_url
+                evidence["final_url"] = tested_url
+                evidence["validation_url"] = tested_url
+
+                object.__setattr__(self, "url", tested_url)
+                object.__setattr__(self, "affected_url", tested_url)
+                object.__setattr__(self, "endpoint", tested_url)
+                object.__setattr__(self, "tested_url", tested_url)
+                object.__setattr__(self, "request_url", tested_url)
+                object.__setattr__(self, "final_url", tested_url)
+                object.__setattr__(self, "validation_url", tested_url)
+                object.__setattr__(self, "evidence", evidence)
+                object.__setattr__(self, "evidence_summary", {"affected_endpoint": tested_url})
+                object.__setattr__(self, "evidence_structured", {"endpoint": tested_url})
+
+        original_post_init(self)
+
+    def patched_to_dict(self):
+        data = original_to_dict(self)
+        vuln_type = str(data.get("type") or getattr(self, "vuln_type", "") or "").lower()
+        if vuln_type not in {"auth_diff", "confirmed_bola_candidate"}:
+            return data
+
+        evidence = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
+        tested_url = (
+            evidence.get("tested_url")
+            or evidence.get("request_url")
+            or getattr(self, "tested_url", "")
+            or getattr(self, "request_url", "")
+            or data.get("url")
+        )
+        if "?" not in str(tested_url or ""):
+            return data
+
+        for key in (
+            "url",
+            "affected_url",
+            "endpoint",
+            "tested_url",
+            "request_url",
+            "final_url",
+            "validation_url",
+        ):
+            data[key] = tested_url
+
+        evidence = dict(evidence)
+        evidence["tested_url"] = tested_url
+        evidence["request_url"] = tested_url
+        data["evidence"] = evidence
+
+        evidence_summary = data.get("evidence_summary")
+        evidence_summary = dict(evidence_summary) if isinstance(evidence_summary, dict) else {}
+        evidence_summary["affected_endpoint"] = tested_url
+        data["evidence_summary"] = evidence_summary
+
+        evidence_structured = data.get("evidence_structured")
+        evidence_structured = dict(evidence_structured) if isinstance(evidence_structured, dict) else {}
+        evidence_structured["endpoint"] = tested_url
+        data["evidence_structured"] = evidence_structured
+
+        return data
+
+    Finding.__post_init__ = patched_post_init
+    Finding.to_dict = patched_to_dict
+    Finding._auth_diff_tested_url_patch = True
+
+
+_patch_auth_diff_finding_model()
+
+
 def _build_finding(vuln_type, severity, parameter, url, confidence, risk_score, evidence):
-    return {
+    finding = {
         "type": vuln_type,
         "severity": severity,
         "parameter": parameter,
@@ -1008,17 +1305,25 @@ def _build_finding(vuln_type, severity, parameter, url, confidence, risk_score, 
         "risk_score": risk_score,
         "evidence": evidence
     }
+    endpoint = _strongest_tested_endpoint(
+        url,
+        evidence=evidence,
+        finding=finding,
+        parameter=parameter,
+    )
+    return _apply_auth_diff_endpoint_fields(finding, endpoint)
 
 
 def build_response_fingerprint(context_label, method, url, response, from_cache=False):
     response = dict(response or {})
     body_text = str(response.get("body", "") or "")
     headers = dict(response.get("headers", {}) or {})
+    normalized_url = normalize_url(url)
 
-    return {
+    fingerprint = {
         "context": str(context_label or "Unauthenticated"),
         "method": str(method or "GET").upper(),
-        "url": normalize_url(url),
+        "url": normalized_url,
         "status_code": response.get("status_code"),
         "body": body_text,
         "response_length": len(body_text),
@@ -1027,6 +1332,15 @@ def build_response_fingerprint(context_label, method, url, response, from_cache=
         "sensitive_keywords": _extract_sensitive_keywords(body_text),
         "from_cache": bool(from_cache)
     }
+    query_pairs = parse_qsl(urlparse(normalized_url).query, keep_blank_values=True)
+    if query_pairs:
+        fingerprint["request_url"] = normalized_url
+        fingerprint["tested_url"] = normalized_url
+        if len(query_pairs) == 1:
+            fingerprint["parameter"] = str(query_pairs[0][0])
+            fingerprint["tested_value"] = str(query_pairs[0][1])
+
+    return fingerprint
 
 
 class AuthDiffSession:
@@ -1249,6 +1563,9 @@ def evaluate_auth_context_sanity(prepared_contexts):
         },
         "user_a_classification": "WEAK_AUTH_CONTEXT",
         "user_b_classification": "WEAK_AUTH_CONTEXT",
+        "user_a_status": "WEAK_AUTH_CONTEXT",
+        "user_b_status": "WEAK_AUTH_CONTEXT",
+        "user_a_vs_user_b_distinct": False,
         "checked_endpoints": 0,
         "message": "Auth context sanity could not be determined"
     }
@@ -1343,6 +1660,9 @@ def evaluate_auth_context_sanity(prepared_contexts):
         result["user_b_metrics"],
         result["checked_endpoints"]
     )
+    result["user_a_status"] = result["user_a_classification"]
+    result["user_b_status"] = result["user_b_classification"]
+    result["user_a_vs_user_b_distinct"] = result["users_distinct_from_each_other"]
     result["message"] = (
         f"Auth context sanity checked {result['checked_endpoints']} sensitive endpoints | "
         f"user_a={result['user_a_classification']} | "
@@ -1391,7 +1711,8 @@ def analyze_auth_differences(target, stored_contexts):
             "events": events,
             "available_contexts": available_contexts,
             "compared_endpoints": 0,
-            "message": "Auth differential analysis requires multiple contexts"
+            "message": "Auth differential analysis requires multiple contexts",
+            "auth_context_sanity": sanity
         }
 
     all_urls = sorted({
@@ -1594,11 +1915,12 @@ def analyze_auth_differences(target, stored_contexts):
                 continue
 
             seen_findings.add(finding_key)
+            tested_endpoint = _tested_endpoint_from_records(url, left_record, right_record)
             findings.append(_build_finding(
                 comparison["finding_type"],
                 comparison.get("severity") or "medium",
                 f"{left_context} vs {right_context}",
-                url,
+                tested_endpoint,
                 comparison.get("confidence") or 0.64,
                 comparison.get("risk_score") or 6.4,
                 "Responses for the same endpoint differed materially across contexts; "
@@ -1690,11 +2012,23 @@ def analyze_auth_differences(target, stored_contexts):
 
     promoted_findings = promote_auth_anomalies(promotion_records)
     for promoted in promoted_findings:
-        findings.append(promoted)
+        endpoint = _strongest_tested_endpoint(
+            promoted.get("url") or promoted.get("affected_url") or promoted.get("endpoint"),
+            evidence=promoted.get("evidence"),
+            finding=promoted,
+            parameter=promoted.get("parameter"),
+        )
+        findings.append(_apply_auth_diff_endpoint_fields(promoted, endpoint))
 
     idor_findings = detect_idor_candidates(idor_records)
     for idor_finding in idor_findings:
-        findings.append(idor_finding)
+        endpoint = _strongest_tested_endpoint(
+            idor_finding.get("url") or idor_finding.get("affected_url") or idor_finding.get("endpoint"),
+            evidence=idor_finding.get("evidence"),
+            finding=idor_finding,
+            parameter=idor_finding.get("parameter"),
+        )
+        findings.append(_apply_auth_diff_endpoint_fields(idor_finding, endpoint))
     log_info(f"[IDOR] Total candidates: {len(idor_findings)}")
     events.append(f"[IDOR] Total candidates: {len(idor_findings)}")
 
@@ -1737,5 +2071,6 @@ def analyze_auth_differences(target, stored_contexts):
         "events": events,
         "available_contexts": available_contexts,
         "compared_endpoints": compared_endpoints,
-        "message": message
+        "message": message,
+        "auth_context_sanity": sanity
     }

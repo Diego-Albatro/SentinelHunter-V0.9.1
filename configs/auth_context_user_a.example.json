@@ -1,6 +1,0 @@
-{
-  "authorization": "Bearer <USER_A_TOKEN>",
-  "cookies": {
-    "session": "<USER_A_SESSION_COOKIE>"
-  }
-}

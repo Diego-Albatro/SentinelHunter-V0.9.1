@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section-head">
+  <div>
+    <p class="eyebrow">Scans</p>
+    <h1>Scan list</h1>
+  </div>
+  <a href="/dashboard/scans/new" class="button primary">New scan</a>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>All scans</h2>
+    <span class="poll-status" data-poll-status>Loading latest status...</span>
+  </div>
+  <div class="table-wrap" data-scan-list>
+    <table class="{{ '' if scans else 'is-hidden' }}" data-scan-table>
+      <thead>
+        <tr>
+          <th>Scan ID</th>
+          <th>Target</th>
+          <th>Requested mode</th>
+          <th>Status</th>
+          <th>Created</th>
+          <th>Completed</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody data-scan-list-body>
+        {% for scan in scans %}
+        <tr data-scan-row="{{ scan.scan_id }}">
+          <td><code title="{{ scan.scan_id }}">{{ scan.scan_id|short_id }}</code></td>
+          <td class="target-cell">{{ scan.target }}</td>
+          <td>{{ scan.requested_mode }}</td>
+          <td><span class="badge status-badge {{ scan.status }}">{{ scan.status }}</span></td>
+          <td>{{ scan.created_at|friendly_time }}</td>
+          <td>{{ scan.completed_at|friendly_time }}</td>
+          <td><a href="/dashboard/scans/{{ scan.scan_id }}">Open</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="empty-state {{ 'is-hidden' if scans else '' }}" data-empty-scans>
+    <h2>No scans found</h2>
+    <p>Your submitted scans will appear here.</p>
+    <a href="/dashboard/scans/new" class="button primary">New scan</a>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-layout">
+  <div class="auth-panel">
+    <p class="eyebrow">Operator access</p>
+    <h1>Log in</h1>
+    <p class="lede">Continue to your scan queue and reports.</p>
+    {% if error %}<div class="alert error">{{ error }}</div>{% endif %}
+    <form method="post" action="/login" class="form-stack">
+      <input type="hidden" name="next" value="{{ next_path }}">
+      <label>Email
+        <input name="email" type="email" autocomplete="email" value="{{ values.email or '' }}" required>
+      </label>
+      <label>Password
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit" class="button primary">Log in</button>
+    </form>
+    <p class="switch-link">New here? <a href="/register">Create an account</a>.</p>
+  </div>
+  <aside class="side-panel">
+    <img src="{{ url_for('static', path='/sentinel-mark.svg') }}" alt="" width="84" height="84">
+    <h2>Scans, reports, evidence.</h2>
+    <p>Keep each run tied to the account that requested it.</p>
+  </aside>
+</section>
+{% endblock %}

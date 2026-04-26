@@ -1,11 +1,21 @@
+# ==========================================
+# 🔒 FROZEN FILE — DO NOT MODIFY
+# Crawler and request engine are stable.
+# Any change must be explicitly approved.
+# ==========================================
+
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urljoin, urlparse, urldefrag, urlunparse
 from bs4 import BeautifulSoup
 import re
+import random
 import time
 
 from core.logger import log_info
 from core.js_endpoint_extractor import JSEndpointExtractor
 from core.js_param_miner import JSParamMiner
+from core.request_engine import DEFAULT_BROWSER_HEADERS
 
 
 RAW_HREF_RE = re.compile(
@@ -19,10 +29,11 @@ STATIC_PATH_EXTENSIONS = (
     ".mp4", ".mp3", ".avi", ".mov", ".webm",
     ".pdf", ".zip", ".rar", ".7z"
 )
-CRAWLER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    "Accept": "text/html,application/xhtml+xml"
-}
+CRAWLER_HEADERS = dict(DEFAULT_BROWSER_HEADERS)
+SEED_JITTER_MIN_SECONDS = 0.2
+SEED_JITTER_MAX_SECONDS = 0.8
+SEED_RETRY_AFTER_MAX_SECONDS = 10.0
+SEED_RATE_LIMIT_MAX_RETRIES = 2
 IMPORTANT_DISCOVERY_KEYWORDS = (
     "/api",
     "/auth",
@@ -45,6 +56,14 @@ IMPORTANT_PARAMS = (
     "search", "q", "query", "email",
     "file", "path", "page", "lang"
 )
+JS_QUOTED_URL_RE = re.compile(
+    r"""["']((?:https?://|/)[^"'<>{}\s\\]{2,500})["']""",
+    re.IGNORECASE
+)
+DEGRADED_EXPANSION_LOW_UNIQUE_THRESHOLD = 8
+DEGRADED_EXPANSION_MAX_FETCHES = 4
+DEGRADED_EXPANSION_QUEUE_CAP = 12
+DEGRADED_EXPANSION_MAX_NEW_URLS = 12
 
 
 def _extract_html_links(html):
@@ -247,6 +266,82 @@ def get_base_domain(netloc: str) -> str:
     return str(netloc or "")
 
 
+def _scope_allows_url(url, scope_controller, reference_url=None):
+    if scope_controller is None:
+        parsed_url = urlparse(str(url or ""))
+        parsed_reference = urlparse(str(reference_url or ""))
+        return bool(
+            parsed_url.scheme in ("http", "https")
+            and parsed_url.hostname
+            and parsed_reference.hostname
+            and parsed_url.hostname == parsed_reference.hostname
+        )
+
+    try:
+        return bool(scope_controller.in_scope(url))
+    except Exception:
+        return False
+
+
+def _script_source_allowed(script_url, page_url, scope_controller):
+    parsed_script = urlparse(str(script_url or ""))
+    parsed_page = urlparse(str(page_url or ""))
+
+    if parsed_script.scheme and parsed_script.scheme not in ("http", "https"):
+        return False
+
+    script_host = (parsed_script.hostname or parsed_script.netloc or "").lower()
+    page_host = (parsed_page.hostname or parsed_page.netloc or "").lower()
+
+    if not script_host or script_host == page_host:
+        return True
+
+    if _scope_allows_url(script_url, scope_controller):
+        return True
+
+    return bool(
+        page_host
+        and script_host
+        and get_base_domain(script_host) == get_base_domain(page_host)
+    )
+
+
+def _extract_safe_js_urls(js_content, base_url, scope_controller=None):
+    candidates = []
+
+    try:
+        candidates.extend(JSEndpointExtractor.extract(js_content, base_url))
+    except Exception:
+        pass
+
+    for match in JS_QUOTED_URL_RE.finditer(str(js_content or "")):
+        candidates.append(match.group(1))
+
+    safe_urls = []
+    seen_urls = set()
+
+    for candidate_url in candidates:
+        normalized_url = _canonical_crawl_url(urljoin(base_url, str(candidate_url or "").strip()))
+        parsed = urlparse(str(normalized_url or ""))
+
+        if parsed.scheme not in ("http", "https"):
+            continue
+
+        if not is_actionable_url(normalized_url):
+            continue
+
+        if not _scope_allows_url(normalized_url, scope_controller, base_url):
+            continue
+
+        if normalized_url in seen_urls:
+            continue
+
+        seen_urls.add(normalized_url)
+        safe_urls.append(normalized_url)
+
+    return safe_urls
+
+
 def _filter_actionable_bucket(urls):
     return [
         candidate_url
@@ -347,16 +442,16 @@ def _build_final_selection(
     weak_seed_fallback_urls,
     max_urls
 ):
-    max_final_urls = min(int(max_urls or 20), 20)
+    max_final_urls = max(1, int(max_urls or 20))
     target_has_query = bool(urlparse(str(explicit_target_url or "")).query)
     high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
 
     prioritized_urls = [explicit_target_url]
     prioritized_urls += list(observed_form_urls or [])
+    prioritized_urls += list(high_signal_param_urls or [])
     prioritized_urls += list(observed_html_urls or [])
     prioritized_urls += list(observed_js_endpoints or [])
     prioritized_urls += list(observed_js_script_urls or [])
-    prioritized_urls += list(high_signal_param_urls or [])
     prioritized_urls += list(neutral_param_urls or [])
     prioritized_urls += list(low_signal_param_urls or [])
     prioritized_urls += list(weak_seed_fallback_urls or [])
@@ -415,28 +510,60 @@ def _build_seed_fallback_urls(original_target):
     return _dedupe_urls(fallback_urls)
 
 
-def _seed_retry_delay(response):
-    headers = dict((response or {}).get("headers", {}) or {})
-    retry_after = str(headers.get("Retry-After", "") or "").strip()
+def _header_value(headers, name):
+    expected = str(name or "").strip().lower()
+
+    for key, value in dict(headers or {}).items():
+        if str(key or "").strip().lower() == expected:
+            return value
+
+    return None
+
+
+def _parse_retry_after_seconds(value):
+    raw_value = str(value or "").strip()
+
+    if not raw_value:
+        return None
 
     try:
-        retry_seconds = float(retry_after)
+        return max(0.0, float(raw_value))
+    except ValueError:
+        pass
+
+    try:
+        retry_at = parsedate_to_datetime(raw_value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
     except Exception:
-        retry_seconds = None
+        return None
+
+
+def _seed_request_jitter_delay():
+    return random.uniform(SEED_JITTER_MIN_SECONDS, SEED_JITTER_MAX_SECONDS)
+
+
+def _seed_retry_delay(response, retry_attempt=1):
+    headers = dict((response or {}).get("headers", {}) or {})
+    retry_seconds = _parse_retry_after_seconds(_header_value(headers, "Retry-After"))
 
     if retry_seconds is not None:
-        return max(1.0, min(retry_seconds, 5.0))
+        return min(retry_seconds, SEED_RETRY_AFTER_MAX_SECONDS)
 
-    status_code = response.get("status_code")
-    if int(status_code or 0) == 429:
-        return 2.0
+    try:
+        attempt = max(1, int(retry_attempt or 1))
+    except Exception:
+        attempt = 1
 
-    return 1.5
+    base_delay = min(float(attempt), 3.0)
+    jitter = random.uniform(0.0, min(1.0, base_delay))
+    return min(base_delay + jitter, 4.0)
 
 
 def _should_retry_seed_response(status_code):
     try:
-        return int(status_code) in {503}
+        return int(status_code) in {429, 503}
     except Exception:
         return False
 
@@ -511,7 +638,14 @@ def _normalize_fetch_response(response, fallback_url):
     }
 
 
-def _fetch_page(url, request_engine=None, session=None, timeout=None, shared_client=False):
+def _fetch_page(
+    url,
+    request_engine=None,
+    session=None,
+    timeout=None,
+    shared_client=False,
+    max_rate_limit_retries=1
+):
     def _perform_request_once():
         started_at = time.perf_counter()
 
@@ -560,21 +694,38 @@ def _fetch_page(url, request_engine=None, session=None, timeout=None, shared_cli
     if fetch_reason is not None:
         return normalized, fetch_reason
 
-    if int(normalized.get("status_code") or 0) == 429:
-        log_info("[Crawler] Rate limited, backing off...")
-        time.sleep(2)
+    try:
+        rate_limit_retries = max(0, int(max_rate_limit_retries or 0))
+    except Exception:
+        rate_limit_retries = 0
+
+    retry_attempt = 1
+
+    while int(normalized.get("status_code") or 0) == 429 and retry_attempt <= rate_limit_retries:
+        retry_delay = _seed_retry_delay(normalized, retry_attempt=retry_attempt)
+        retry_after = _parse_retry_after_seconds(
+            _header_value(normalized.get("headers", {}), "Retry-After")
+        )
+
+        if retry_after is not None:
+            log_info(f"[Crawler] Rate limited, honoring Retry-After: {round(retry_delay, 3)}s")
+        else:
+            log_info(f"[Crawler] Rate limited, retry backoff: {round(retry_delay, 3)}s")
+
+        time.sleep(retry_delay)
         retry_response, retry_reason = _perform_request_once()
 
         if retry_reason is not None:
             return retry_response, retry_reason
 
-        if int(retry_response.get("status_code") or 0) == 429:
-            log_info("[Crawler] Still rate limited, skipping URL")
-            retry_response["body"] = ""
-            retry_response["error"] = "rate_limited"
-            return retry_response, "rate_limited"
-
         normalized = retry_response
+        retry_attempt += 1
+
+    if int(normalized.get("status_code") or 0) == 429:
+        log_info("[Crawler] Still rate limited, skipping URL")
+        normalized["body"] = ""
+        normalized["error"] = "rate_limited"
+        return normalized, "rate_limited"
 
     if normalized.get("elapsed") is not None:
         log_info(f"[Crawler] Fetch completed in {normalized['elapsed']} seconds")
@@ -614,11 +765,26 @@ def run_crawler(
     shared_timeout = getattr(request_engine, "timeout", None)
     weak_seed_detected = False
     weak_seed_fallback_candidates = []
+    weak_seed_fallback_urls = []
     processed_script_files = set()
     seed_initial_status_code = None
     seed_retry_failed = False
     seed_no_js_extraction = False
     seed_non_200_html_parsed = False
+    seed_fetch_failure_reason = None
+    seed_only_fallback = False
+    fetched_urls = set()
+    duplicate_collapses = 0
+    origin_filtered = 0
+    script_skip_totals = {
+        "missing_src": 0,
+        "third_party": 0,
+        "out_of_scope": 0,
+        "duplicate": 0,
+        "invalid_scheme": 0,
+    }
+    inline_script_sources = []
+    js_script_sources = []
 
     def record_observed_url(bucket, candidate_url):
         normalized_url = _canonical_crawl_url(candidate_url)
@@ -631,15 +797,17 @@ def run_crawler(
         if urlparse(normalized_url).query and normalized_url not in observed_param_urls:
             observed_param_urls.append(normalized_url)
 
-    def enqueue_candidate(candidate_url, current_depth, source):
+    def enqueue_candidate(candidate_url, current_depth, source, reference_url=None):
         nonlocal html_link_candidates
         nonlocal js_url_candidates
         nonlocal js_endpoint_candidates
         nonlocal script_file_candidates
         nonlocal parameterized_url_candidates
+        nonlocal duplicate_collapses
+        nonlocal origin_filtered
 
         try:
-            new_url = urljoin(url, candidate_url)
+            new_url = urljoin(reference_url or url, candidate_url)
         except Exception:
             return False
 
@@ -649,16 +817,16 @@ def run_crawler(
         if parsed.scheme not in ["http", "https"]:
             return False
 
-        try:
-            if not scope_controller.in_scope(new_url):
-                return False
-        except Exception:
+        if not _scope_allows_url(new_url, scope_controller, reference_url or url):
+            origin_filtered += 1
             return False
 
         if new_url in visited:
+            duplicate_collapses += 1
             return False
 
         if any(q[0] == new_url for q in queue):
+            duplicate_collapses += 1
             return False
 
         if source == "html":
@@ -706,13 +874,20 @@ def run_crawler(
         if is_seed_page and request_engine is not None:
             log_info("[Crawler] Seed fetch using shared HTTP client")
 
+        if is_seed_page:
+            seed_jitter_delay = _seed_request_jitter_delay()
+            log_info(f"[Crawler] Seed fetch jitter delay: {round(seed_jitter_delay, 3)}s")
+            time.sleep(seed_jitter_delay)
+
         response, fetch_reason = _fetch_page(
             url,
             request_engine=request_engine,
             session=session,
             timeout=shared_timeout,
-            shared_client=is_seed_page and request_engine is not None
+            shared_client=is_seed_page and request_engine is not None,
+            max_rate_limit_retries=SEED_RATE_LIMIT_MAX_RETRIES if is_seed_page else 1
         )
+        fetched_urls.add(url)
 
         if is_seed_page and not fetch_reason:
             initial_status_code = response.get("status_code")
@@ -727,7 +902,8 @@ def run_crawler(
                     request_engine=request_engine,
                     session=session,
                     timeout=shared_timeout,
-                    shared_client=is_seed_page and request_engine is not None
+                    shared_client=is_seed_page and request_engine is not None,
+                    max_rate_limit_retries=SEED_RATE_LIMIT_MAX_RETRIES
                 )
 
                 retry_status_code = retry_response.get("status_code")
@@ -749,6 +925,8 @@ def run_crawler(
 
         if fetch_reason and not response.get("body"):
             fetch_failures += 1
+            if is_seed_page:
+                seed_fetch_failure_reason = fetch_reason
             if url in discovered:
                 discovered.remove(url)
             log_info(f"[Crawler] Fetch failed ({fetch_reason}): {url}")
@@ -882,6 +1060,7 @@ def run_crawler(
                 continue
 
             inline_js_extraction_ran = True
+            inline_script_sources.append((page_url, script_content))
 
             try:
                 endpoints = JSEndpointExtractor.extract(script_content, page_url)
@@ -925,23 +1104,12 @@ def run_crawler(
             base_url = page_url
             script_url = urljoin(base_url, src.strip())
             parsed_script = urlparse(script_url)
-            parsed_base = urlparse(base_url)
 
             if parsed_script.scheme and parsed_script.scheme not in ["http", "https"]:
                 skipped_script_reasons["invalid_scheme"] += 1
                 continue
 
-            script_host = (parsed_script.hostname or parsed_script.netloc or "").lower()
-            base_host = (parsed_base.hostname or parsed_base.netloc or "").lower()
-
-            if not script_host:
-                same_site = True
-            elif script_host == base_host:
-                same_site = True
-            elif scope_controller is not None:
-                same_site = scope_controller.in_scope(script_url)
-            else:
-                same_site = False
+            same_site = _script_source_allowed(script_url, base_url, scope_controller)
 
             if not same_site:
                 skipped_script_reasons["third_party"] += 1
@@ -950,11 +1118,7 @@ def run_crawler(
             js_file_url = _canonical_crawl_url(script_url)
             parsed_js_file = urlparse(js_file_url)
 
-            try:
-                if not scope_controller.in_scope(js_file_url):
-                    skipped_script_reasons["out_of_scope"] += 1
-                    continue
-            except Exception:
+            if not _script_source_allowed(js_file_url, base_url, scope_controller):
                 skipped_script_reasons["out_of_scope"] += 1
                 continue
 
@@ -984,6 +1148,7 @@ def run_crawler(
                     session=session,
                     timeout=shared_timeout
                 )
+                fetched_urls.add(js_file_url)
             except Exception:
                 continue
 
@@ -994,6 +1159,7 @@ def run_crawler(
                 js_content = js_response.get("body", "")
             except Exception:
                 continue
+            js_script_sources.append((page_url, js_file_url, js_content))
 
             try:
                 js_endpoints = JSEndpointExtractor.extract(js_content, js_file_url)
@@ -1029,6 +1195,9 @@ def run_crawler(
                         enqueue_candidate(generated_url, current_depth, "js_url")
             except Exception:
                 pass
+
+        for skip_reason, skip_count in skipped_script_reasons.items():
+            script_skip_totals[skip_reason] += skip_count
 
         if same_origin_script_queue_count:
             log_info(f"[Crawler] Queued same-origin script files: {same_origin_script_queue_count}")
@@ -1072,22 +1241,302 @@ def run_crawler(
                 for fallback_url in weak_seed_fallback_candidates:
                     enqueue_candidate(fallback_url, current_depth, "fallback")
 
-    observed_html_urls = _filter_actionable_bucket(observed_html_urls)
-    observed_form_urls = _filter_actionable_bucket(observed_form_urls)
-    observed_js_script_urls = _filter_actionable_bucket(observed_js_script_urls)
-    observed_js_endpoints = _filter_actionable_bucket(observed_js_endpoints)
-    observed_param_urls = _filter_actionable_bucket(observed_param_urls)
-    weak_seed_fallback_urls = _filter_actionable_bucket(weak_seed_fallback_candidates)
-    high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
+    discovery_limit = max(1, int(max_urls or 10))
+    degraded_expansion_triggered = False
+    degraded_expansion_reasons = []
+    degraded_expansion_urls_added = 0
+    degraded_expansion_fetches = 0
 
-    all_observed_urls = _dedupe_urls(
-        [explicit_target_url]
-        + observed_param_urls
-        + observed_form_urls
-        + observed_html_urls
-        + observed_js_endpoints
-        + observed_js_script_urls
-    )
+    def refresh_observed_buckets():
+        nonlocal observed_html_urls
+        nonlocal observed_form_urls
+        nonlocal observed_js_script_urls
+        nonlocal observed_js_endpoints
+        nonlocal observed_param_urls
+        nonlocal weak_seed_fallback_urls
+
+        observed_html_urls = _filter_actionable_bucket(observed_html_urls)
+        observed_form_urls = _filter_actionable_bucket(observed_form_urls)
+        observed_js_script_urls = _filter_actionable_bucket(observed_js_script_urls)
+        observed_js_endpoints = _filter_actionable_bucket(observed_js_endpoints)
+        observed_param_urls = _filter_actionable_bucket(observed_param_urls)
+        weak_seed_fallback_urls = _filter_actionable_bucket(weak_seed_fallback_candidates)
+
+    def current_all_observed_urls():
+        return _dedupe_urls(
+            [explicit_target_url]
+            + observed_param_urls
+            + observed_form_urls
+            + observed_html_urls
+            + observed_js_endpoints
+            + observed_js_script_urls
+        )
+
+    def degraded_expansion_reasons_for(all_observed):
+        reasons = []
+
+        if discovery_limit <= 10:
+            return []
+
+        has_expansion_sources = bool(
+            inline_script_sources
+            or js_script_sources
+            or weak_seed_fallback_candidates
+            or observed_html_urls
+            or observed_js_endpoints
+        )
+
+        if not has_expansion_sources:
+            return []
+
+        if html_link_candidates == 0:
+            reasons.append("link_candidates_zero")
+        if weak_seed_detected:
+            reasons.append("fallback_only")
+
+        low_unique_threshold = min(
+            discovery_limit,
+            DEGRADED_EXPANSION_LOW_UNIQUE_THRESHOLD
+        )
+        if len(all_observed) <= low_unique_threshold and len(all_observed) < discovery_limit:
+            reasons.append("low_unique_urls")
+
+        if not reasons or len(all_observed) >= discovery_limit:
+            return []
+
+        return list(dict.fromkeys(reasons))
+
+    def run_degraded_expansion(expansion_reasons, known_urls):
+        nonlocal html_pages
+        nonlocal fetch_failures
+        nonlocal non_html_responses
+        nonlocal html_link_candidates
+        nonlocal js_url_candidates
+        nonlocal js_endpoint_candidates
+        nonlocal script_file_candidates
+        nonlocal parameterized_url_candidates
+        nonlocal duplicate_collapses
+        nonlocal origin_filtered
+
+        known = set(known_urls or [])
+        remaining_new_urls = min(
+            DEGRADED_EXPANSION_MAX_NEW_URLS,
+            max(0, discovery_limit - len(known))
+        )
+        fetch_budget = min(
+            DEGRADED_EXPANSION_MAX_FETCHES,
+            max(0, discovery_limit - len(known))
+        )
+
+        if remaining_new_urls <= 0:
+            return 0, 0
+
+        added_count = 0
+        fetch_count = 0
+
+        def add_observed(bucket, candidate_url, source, reference_url):
+            nonlocal added_count
+            nonlocal html_link_candidates
+            nonlocal js_url_candidates
+            nonlocal js_endpoint_candidates
+            nonlocal script_file_candidates
+            nonlocal parameterized_url_candidates
+            nonlocal duplicate_collapses
+            nonlocal origin_filtered
+
+            if added_count >= remaining_new_urls:
+                return False
+
+            try:
+                normalized_url = _canonical_crawl_url(urljoin(reference_url, candidate_url))
+            except Exception:
+                return False
+
+            parsed_url = urlparse(str(normalized_url or ""))
+            if parsed_url.scheme not in ("http", "https"):
+                return False
+
+            if not _scope_allows_url(normalized_url, scope_controller, reference_url):
+                origin_filtered += 1
+                return False
+
+            if not is_actionable_url(normalized_url):
+                return False
+
+            if normalized_url in known:
+                duplicate_collapses += 1
+                return False
+
+            record_observed_url(bucket, normalized_url)
+            known.add(normalized_url)
+            added_count += 1
+
+            if source == "html":
+                html_link_candidates += 1
+            elif source == "js_url":
+                js_url_candidates += 1
+            elif source == "js_endpoint":
+                js_endpoint_candidates += 1
+            elif source == "script_file":
+                script_file_candidates += 1
+
+            if parsed_url.query:
+                parameterized_url_candidates += 1
+
+            return True
+
+        def add_expansion_queue_item(queue_items, candidate_url):
+            if len(queue_items) >= DEGRADED_EXPANSION_QUEUE_CAP:
+                return
+
+            normalized_url = _canonical_crawl_url(candidate_url)
+            if not normalized_url or normalized_url in queue_items:
+                return
+
+            if normalized_url in fetched_urls:
+                return
+
+            if not is_actionable_url(normalized_url):
+                return
+
+            if not _scope_allows_url(normalized_url, scope_controller, explicit_target_url):
+                return
+
+            queue_items.append(normalized_url)
+
+        for page_url, script_content in inline_script_sources[:DEGRADED_EXPANSION_QUEUE_CAP]:
+            for js_url in _extract_safe_js_urls(script_content, page_url, scope_controller):
+                add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+
+        for page_url, _js_file_url, js_content in js_script_sources[:DEGRADED_EXPANSION_QUEUE_CAP]:
+            for js_url in _extract_safe_js_urls(js_content, page_url, scope_controller):
+                add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+
+        expansion_queue = []
+        for candidate_url in (
+            list(weak_seed_fallback_candidates or [])
+            + list(observed_html_urls or [])
+            + list(observed_js_endpoints or [])
+        ):
+            add_expansion_queue_item(expansion_queue, candidate_url)
+
+        for expansion_url in expansion_queue:
+            if added_count >= remaining_new_urls or fetch_count >= fetch_budget:
+                break
+
+            try:
+                response, fetch_reason = _fetch_page(
+                    expansion_url,
+                    request_engine=request_engine,
+                    session=session,
+                    timeout=shared_timeout,
+                    max_rate_limit_retries=0
+                )
+                fetched_urls.add(expansion_url)
+                fetch_count += 1
+            except Exception:
+                fetch_failures += 1
+                continue
+
+            if fetch_reason and not response.get("body"):
+                fetch_failures += 1
+                continue
+
+            try:
+                content_type = str(response.get("headers", {}).get("Content-Type", "") or "")
+                html = str(response.get("body", "") or "")
+                page_url = _canonical_crawl_url(response.get("url") or expansion_url)
+            except Exception:
+                content_type = ""
+                html = ""
+                page_url = expansion_url
+
+            if not _looks_like_html(content_type, html):
+                non_html_responses += 1
+                continue
+
+            html_pages += 1
+            links, soup = _extract_html_links(html)
+
+            for href in links:
+                add_observed(observed_html_urls, href, "html", page_url)
+
+            scripts = soup.find_all("script") if soup is not None else []
+            inline_scripts = [script for script in scripts if not script.get("src")]
+            external_scripts = [script for script in scripts if script.get("src")]
+
+            for script in inline_scripts:
+                script_content = script.string or script.get_text("\n", strip=True)
+                if not script_content:
+                    continue
+                for js_url in _extract_safe_js_urls(script_content, page_url, scope_controller):
+                    add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+
+            for script in external_scripts:
+                src = str(script.get("src") or "").strip()
+                if not src:
+                    continue
+
+                script_url = _canonical_crawl_url(urljoin(page_url, src))
+                if not _script_source_allowed(script_url, page_url, scope_controller):
+                    origin_filtered += 1
+                    continue
+
+                add_observed(observed_js_script_urls, script_url, "script_file", page_url)
+
+                if fetch_count >= fetch_budget or script_url in fetched_urls:
+                    continue
+
+                try:
+                    js_response, js_fetch_reason = _fetch_page(
+                        script_url,
+                        request_engine=request_engine,
+                        session=session,
+                        timeout=shared_timeout,
+                        max_rate_limit_retries=0
+                    )
+                    fetched_urls.add(script_url)
+                    fetch_count += 1
+                except Exception:
+                    fetch_failures += 1
+                    continue
+
+                if js_fetch_reason and not js_response.get("body"):
+                    fetch_failures += 1
+                    continue
+
+                js_content = str(js_response.get("body", "") or "")
+                for js_url in _extract_safe_js_urls(js_content, page_url, scope_controller):
+                    add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+
+        return added_count, fetch_count
+
+    refresh_observed_buckets()
+    high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
+    all_observed_urls = current_all_observed_urls()
+
+    degraded_expansion_reasons = degraded_expansion_reasons_for(all_observed_urls)
+    if degraded_expansion_reasons:
+        degraded_expansion_triggered = True
+        before_expansion_count = len(all_observed_urls)
+        log_info(
+            "[CRAWLER] Degraded discovery expansion triggered: "
+            f"reasons={','.join(degraded_expansion_reasons)} "
+            f"max_fetches={DEGRADED_EXPANSION_MAX_FETCHES} "
+            f"max_new_urls={DEGRADED_EXPANSION_MAX_NEW_URLS}"
+        )
+        degraded_expansion_urls_added, degraded_expansion_fetches = run_degraded_expansion(
+            degraded_expansion_reasons,
+            all_observed_urls
+        )
+        refresh_observed_buckets()
+        high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
+        all_observed_urls = current_all_observed_urls()
+        log_info(
+            "[CRAWLER] Degraded discovery expansion added "
+            f"{len(all_observed_urls) - before_expansion_count} URLs "
+            f"(accepted={degraded_expansion_urls_added}, fetches={degraded_expansion_fetches})"
+        )
 
     log_info(f"[Crawler] Filtered actionable URLs: {len(all_observed_urls)}/{len(_dedupe_urls(discovered))}")
     log_info(
@@ -1121,8 +1570,21 @@ def run_crawler(
     if urlparse(explicit_target_url).query:
         log_info(f"[Crawler] Reserved parameterized target slots: {reserved_param_count}")
 
+    if (
+        seed_fetch_failure_reason
+        and len(discovered) == 1
+        and _canonical_crawl_url(discovered[0]) == seed_url
+    ):
+        seed_only_fallback = True
+        if seed_fetch_failure_reason == "rate_limited":
+            log_info("[CRAWLER] DISCOVERY DEGRADED: seed fetch was rate limited; final selection is seed-only")
+
     if len(discovered) == 0:
-        log_info("[Crawler] No URLs discovered, using seed as fallback")
+        seed_only_fallback = True
+        if seed_fetch_failure_reason == "rate_limited":
+            log_info("[CRAWLER] DISCOVERY DEGRADED: seed fetch was rate limited; using seed-only fallback")
+        else:
+            log_info("[Crawler] No URLs discovered, using seed as fallback")
         discovered = [seed_url]
 
     stats = {
@@ -1134,7 +1596,17 @@ def run_crawler(
         "script_file_candidates": script_file_candidates,
         "non_html_responses": non_html_responses,
         "fetch_failures": fetch_failures,
-        "parameterized_url_candidates": parameterized_url_candidates
+        "parameterized_url_candidates": parameterized_url_candidates,
+        "seed_fetch_failed": bool(seed_fetch_failure_reason),
+        "seed_fetch_failure_reason": seed_fetch_failure_reason,
+        "seed_rate_limited": seed_fetch_failure_reason == "rate_limited",
+        "seed_only_fallback": seed_only_fallback,
+        "duplicate_collapses": duplicate_collapses + script_skip_totals["duplicate"],
+        "origin_filtered": origin_filtered + script_skip_totals["third_party"] + script_skip_totals["out_of_scope"],
+        "degraded_expansion_triggered": degraded_expansion_triggered,
+        "degraded_expansion_reasons": list(degraded_expansion_reasons),
+        "degraded_expansion_urls_added": degraded_expansion_urls_added,
+        "degraded_expansion_fetches": degraded_expansion_fetches
     }
 
     log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")
@@ -1146,20 +1618,38 @@ def run_crawler(
         f"fetch_failures={stats['fetch_failures']}"
     )
     log_info(f"[Crawler] Parameterized URLs discovered: {stats['parameterized_url_candidates']}")
+    if stats["degraded_expansion_triggered"]:
+        log_info(
+            "[Crawler] Degraded expansion summary: "
+            f"added={stats['degraded_expansion_urls_added']} "
+            f"fetches={stats['degraded_expansion_fetches']} "
+            f"reasons={','.join(stats['degraded_expansion_reasons'])}"
+        )
 
-    discovery_limit = min(int(max_urls or 10), 20)
     degraded_reasons = set()
     seed_5xx_detected = seed_initial_status_code is not None and 500 <= int(seed_initial_status_code) <= 599
     if seed_5xx_detected:
         degraded_reasons.add("seed_5xx")
     if seed_retry_failed:
         degraded_reasons.add("retry_failed")
+    if seed_fetch_failure_reason:
+        degraded_reasons.add("seed_fetch_failed")
+    if seed_fetch_failure_reason == "rate_limited":
+        degraded_reasons.add("seed_rate_limited")
+    if seed_only_fallback:
+        degraded_reasons.add("seed_only_fallback")
     if seed_non_200_html_parsed:
         degraded_reasons.add("non_200_seed_html")
     if seed_no_js_extraction and (seed_5xx_detected or seed_non_200_html_parsed or seed_retry_failed):
         degraded_reasons.add("no_js_extraction")
     if weak_seed_detected:
         degraded_reasons.add("fallback_only")
+    if degraded_expansion_triggered:
+        degraded_reasons.add("degraded_expansion")
+    if degraded_reasons and stats["origin_filtered"]:
+        degraded_reasons.add("origin_filtering")
+    if degraded_reasons and stats["duplicate_collapses"]:
+        degraded_reasons.add("duplicate_collapse")
     if stats["parameterized_url_candidates"] == 0 and degraded_reasons:
         degraded_reasons.add("no_parameter_urls")
     if len(discovered) < discovery_limit and degraded_reasons:

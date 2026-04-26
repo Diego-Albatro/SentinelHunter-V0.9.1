@@ -338,6 +338,27 @@ def _build_findings_summary(findings):
     ]
 
 
+def _is_auth_delivery_context(execution_context):
+    context = _safe_dict(execution_context)
+    if bool(context.get("bounty_mode")):
+        return True
+    if context.get("auth_diff_contexts") or context.get("auth_diff_compared_endpoints"):
+        return True
+    text = json.dumps(context, sort_keys=True).lower() if context else ""
+    return any(token in text for token in ("auth_diff", "bola", "idor"))
+
+
+def _resolve_delivery_ready(summary, execution_context=None):
+    summary = _safe_dict(summary)
+    validated_findings = int(summary.get("validated_findings") or 0)
+    validated_auth_findings = int(summary.get("validated_auth_findings") or 0)
+    if validated_findings <= 0:
+        return False
+    if _is_auth_delivery_context(execution_context) and validated_auth_findings <= 0:
+        return False
+    return bool(summary.get("delivery_ready"))
+
+
 def _engagement_info(engagement_manifest, target, preset, review_state, pricing_tier, service_tags):
     manifest = _safe_dict(engagement_manifest)
     return {
@@ -555,6 +576,12 @@ def create_delivery_bundle(
     _write_json(evidence_dir / "auth_diff_evidence.json", auth_evidence)
     _write_json(summaries_dir / "findings_summary.json", findings_summary)
 
+    execution_context = _redact_sensitive(
+        _safe_dict(execution_context) or _safe_dict(sanitized_payload.get("execution_context"))
+    )
+    summary = dict(summary)
+    summary["delivery_ready"] = _resolve_delivery_ready(summary, execution_context)
+
     metadata = {
         "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
         "created_at": _utc_now(),
@@ -566,7 +593,7 @@ def create_delivery_bundle(
         "safe_mode": bool(safe_mode),
         "crawl_enabled": bool(crawl_enabled),
         "review_state": resolved_review_state,
-        "client_approved": resolved_review_state == "approved_for_client",
+        "client_approved": resolved_review_state == "approved_for_client" and bool(summary.get("delivery_ready")),
         "validated_findings": int(summary.get("validated_findings") or 0),
         "validated_auth_findings": int(summary.get("validated_auth_findings") or 0),
         "suppressed_findings": int(suppressed_count or 0),
@@ -594,17 +621,16 @@ def create_delivery_bundle(
             "primary_artifact_marker": "handoff/PRIMARY_ARTIFACT.txt",
             "deliverable_manifest": "run_metadata/deliverable_manifest.json",
         },
-        "handoff_ready": bool(bundled_reports.get("json")) and bool(summary),
+        "handoff_ready": bool(bundled_reports.get("json")) and bool(summary.get("delivery_ready")),
     }
-    execution_context = _redact_sensitive(
-        _safe_dict(execution_context) or _safe_dict(sanitized_payload.get("execution_context"))
-    )
     if execution_context:
         metadata["execution_context"] = execution_context
         metadata["bounty_mode"] = bool(execution_context.get("bounty_mode"))
 
     metadata["delivery_ready"] = bool(metadata["delivery_ready"]) and resolved_review_state != "on_hold"
-    metadata["handoff_ready"] = bool(metadata["handoff_ready"]) and resolved_review_state != "on_hold"
+    metadata["client_approved"] = bool(metadata["client_approved"]) and metadata["delivery_ready"]
+    metadata["handoff_ready"] = bool(metadata["handoff_ready"]) and metadata["delivery_ready"]
+    metadata["summary"]["delivery_ready"] = metadata["delivery_ready"]
 
     _write_json(metadata_dir / "metadata.json", metadata)
     _write_json(metadata_dir / "service_metadata.json", {

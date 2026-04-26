@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section-head">
+  <div>
+    <p class="eyebrow">Dashboard</p>
+    <h1>Scan activity</h1>
+  </div>
+  <a href="/dashboard/scans/new" class="button primary">New scan</a>
+</section>
+
+<section class="metrics-grid" aria-label="Scan summary">
+  <div class="metric"><span>Total scans</span><strong>{{ scans|length }}</strong></div>
+  <div class="metric"><span>Queued</span><strong>{{ status_counts.queued }}</strong></div>
+  <div class="metric"><span>Running</span><strong>{{ status_counts.running }}</strong></div>
+  <div class="metric"><span>Completed</span><strong>{{ status_counts.completed }}</strong></div>
+  <div class="metric"><span>Failed</span><strong>{{ status_counts.failed }}</strong></div>
+</section>
+
+<section class="panel plan-panel">
+  <div>
+    <p class="eyebrow">Plan</p>
+    <h2>{{ user.plan_type }} plan</h2>
+    <p class="muted">{{ user.scans_used }} of {{ user.scans_limit }} scans used</p>
+    <div class="usage-bar" aria-label="Scan usage">
+      <span style="width: {{ (100 if user.scans_limit and user.scans_used > user.scans_limit else ((user.scans_used * 100) // user.scans_limit if user.scans_limit else 0)) }}%"></span>
+    </div>
+  </div>
+  {% if user.plan_type != 'pro' %}
+  <form method="post" action="/dashboard/billing/upgrade">
+    <button type="submit" class="button primary">Upgrade to pro</button>
+  </form>
+  {% else %}
+  <span class="badge completed">pro active</span>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Recent scans</h2>
+    <a href="/dashboard/scans">View all</a>
+  </div>
+  {% if recent_scans %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Scan ID</th>
+          <th>Target</th>
+          <th>Mode</th>
+          <th>Status</th>
+          <th>Created</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for scan in recent_scans %}
+        <tr>
+          <td><code>{{ scan.scan_id|short_id }}</code></td>
+          <td class="target-cell">{{ scan.target }}</td>
+          <td>{{ scan.requested_mode }}</td>
+          <td><span class="badge {{ scan.status }}">{{ scan.status }}</span></td>
+          <td>{{ scan.created_at|friendly_time }}</td>
+          <td><a href="/dashboard/scans/{{ scan.scan_id }}">Open</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state">
+    <h2>No scans yet</h2>
+    <p>Create the first scan to start building report history.</p>
+    <a href="/dashboard/scans/new" class="button primary">New scan</a>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}
