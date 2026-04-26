@@ -19,7 +19,6 @@ from core.features.idor_detector import (
 
 
 AUTH_DIFF_STORE_PATH = Path.home() / ".sentinelhunter" / "auth_diff_store.json"
-AUTH_BOLA_STRONG_SIMILARITY_MAX = 0.70
 NOISE_PARAMS = {
     "utm_source",
     "utm_medium",
@@ -709,12 +708,7 @@ def _classify_access_control_finding(
 
     left_health = _sanity_label_for_context(left_context, sanity)
     right_health = _sanity_label_for_context(right_context, sanity)
-    users_distinct = bool(dict(sanity or {}).get("user_a_vs_user_b_distinct"))
-    if (
-        left_health != "VALID_AUTH_CONTEXT"
-        or right_health != "VALID_AUTH_CONTEXT"
-        or not users_distinct
-    ):
+    if any(health in {"UNSTABLE_AUTH_CONTEXT", "INVALID_AUTH_CONTEXT"} for health in (left_health, right_health)):
         return None
 
     if not identifier_context.get("has_identifier_signal"):
@@ -723,9 +717,8 @@ def _classify_access_control_finding(
     if _looks_like_public_catalog_path(url) and not identifier_context.get("strong_ownership_signal"):
         return None
 
-    if (
-        identifier_context.get("strong_ownership_signal")
-        and similarity <= AUTH_BOLA_STRONG_SIMILARITY_MAX
+    if identifier_context.get("strong_ownership_signal") and (
+        similarity <= 0.90 or length_delta >= 0.10
     ):
         finding = _build_titled_finding(
             "confirmed_bola_candidate",

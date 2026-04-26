@@ -412,6 +412,28 @@ def resolve_auth_cookies(raw_values):
     return cookies
 
 
+def build_cli_auth_context_profiles(user_a_cookie=None, user_b_cookie=None):
+    user_a_cookie = str(user_a_cookie or "").strip()
+    user_b_cookie = str(user_b_cookie or "").strip()
+
+    if not user_a_cookie and not user_b_cookie:
+        return None
+
+    if not user_a_cookie or not user_b_cookie:
+        raise ValueError("--user-a-cookie and --user-b-cookie must be provided together.")
+
+    return {
+        "user_a": {
+            "label": "Authenticated (User A)",
+            "cookies": resolve_auth_cookies([user_a_cookie]),
+        },
+        "user_b": {
+            "label": "Authenticated (User B)",
+            "cookies": resolve_auth_cookies([user_b_cookie]),
+        },
+    }
+
+
 def _coerce_config_bool(value):
     if isinstance(value, bool):
         return value
@@ -585,6 +607,8 @@ def apply_scan_config(args, scan_config, config_path):
     cli_auth_material_supplied = bool(
         getattr(args, "auth_header", None)
         or getattr(args, "auth_cookie", None)
+        or getattr(args, "user_a_cookie", None)
+        or getattr(args, "user_b_cookie", None)
     )
 
     if not getattr(args, "url", None):
@@ -1166,8 +1190,7 @@ def run_scan(
         bounty_context=bounty_context,
         custom_url_limit=custom_url_limit,
         effective_mode=effective_mode,
-        request_rate_limit=request_rate_limit,
-        custom_profile=custom_profile
+        request_rate_limit=request_rate_limit
     )
     scan_id, results = controller.run()
     workflow_context = {
@@ -1175,7 +1198,7 @@ def run_scan(
         "selected_urls": list(getattr(controller, "selected_urls", []) or []),
         "crawl_stats": dict(getattr(controller, "crawl_stats", {}) or {}),
         "scan_context_label": scan_context_label,
-        "authenticated": bool(auth_headers or auth_cookies),
+        "authenticated": bool(auth_headers or auth_cookies or auth_context_profiles),
         "auth_diff_contexts": list(getattr(controller, "auth_diff_contexts", []) or []),
         "auth_diff_message": str(getattr(controller, "auth_diff_message", "") or ""),
         "auth_diff_compared_endpoints": int(
@@ -3676,6 +3699,16 @@ def main():
     )
 
     scan_parser.add_argument(
+        "--user-a-cookie",
+        help="Apply authenticated cookies for auth-diff User A, e.g. 'session=abc123; csrf=xyz'"
+    )
+
+    scan_parser.add_argument(
+        "--user-b-cookie",
+        help="Apply authenticated cookies for auth-diff User B, e.g. 'session=def456; csrf=uvw'"
+    )
+
+    scan_parser.add_argument(
         "--auth-label",
         help="Optional scan-context label for manual comparison, e.g. 'User A'"
     )
@@ -3970,6 +4003,14 @@ def main():
             report_formats.insert(0, "json")
         auth_headers = resolve_auth_headers(getattr(args, "auth_header", None))
         auth_cookies = resolve_auth_cookies(getattr(args, "auth_cookie", None))
+        cli_auth_context_profiles = build_cli_auth_context_profiles(
+            getattr(args, "user_a_cookie", None),
+            getattr(args, "user_b_cookie", None)
+        )
+        if cli_auth_context_profiles:
+            auth_context_profiles = dict(getattr(args, "auth_context_profiles", None) or {})
+            auth_context_profiles.update(cli_auth_context_profiles)
+            args.auth_context_profiles = auth_context_profiles
         bounty_headers = resolve_auth_headers(getattr(args, "bounty_header", None))
     except ValueError as exc:
         parser.error(str(exc))
@@ -3994,6 +4035,11 @@ def main():
         auth_cookies=auth_cookies,
         auth_label=getattr(args, "auth_label", None)
     )
+    if getattr(args, "auth_context_profiles", None) and all(
+        (getattr(args, "auth_context_profiles", {}) or {}).get(context_name)
+        for context_name in ("user_a", "user_b")
+    ):
+        scan_context_label = "Authenticated (User A vs User B)"
 
     selected_url_limit = (
         getattr(args, "max_urls", None)
@@ -4015,6 +4061,8 @@ def main():
     log_info(f"[CLI] Feature groups: {format_group_list(selected_feature_groups)}")
     log_info(f"[CLI] Report formats: {','.join(report_formats) if report_formats else 'none'}")
     log_info(f"[CLI] Scan context: {scan_context_label}")
+    if scan_context_label == "Authenticated (User A vs User B)":
+        log_info("[AUTH] Multi-context mode enabled (user_a vs user_b)")
     if args.mode == "custom":
         log_info("[CLI] Mode: custom")
         log_info(f"[CLI] Behavior: {args.effective_mode}")

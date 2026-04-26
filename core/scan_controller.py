@@ -9,7 +9,6 @@ from core.cancel import CancellationToken
 from core.stage_engine import Stage, StageEngine
 from core.request_engine import RequestEngine
 from core.crawler import run_crawler
-from core.browser_discovery import run_browser_discovery
 from core.scope import ScopeController
 from core.auth_diff import AuthDiffSession, AuthDiffStore, analyze_auth_differences
 from core.result_store import ResultStore
@@ -58,7 +57,6 @@ AUTH_NOISE_MARKERS = {
 }
 
 VALID_AUTH_CONTEXT_LABEL = "VALID_AUTH_CONTEXT"
-AUTH_STRONG_SIMILARITY_MAX = 0.70
 WEAK_AUTH_CONTEXT_LABELS = {
     "INVALID_AUTH_CONTEXT",
     "UNSTABLE_AUTH_CONTEXT",
@@ -255,23 +253,15 @@ def _auth_context_support_decision(evidence):
     if auth_context_validation in WEAK_AUTH_CONTEXT_VALIDATIONS:
         return False, "weak_or_insufficient_auth_context"
 
-    final_context_fields = (
-        "user_a_context_validation",
-        "user_b_context_validation",
-        "user_a_vs_user_b_distinct",
-    )
-    has_any_final_context_health = any(
+    has_final_context_health = any(
         key in evidence
-        for key in final_context_fields
+        for key in (
+            "user_a_context_validation",
+            "user_b_context_validation",
+            "user_a_vs_user_b_distinct",
+        )
     )
-    has_all_final_context_health = all(
-        key in evidence
-        for key in final_context_fields
-    )
-    if has_any_final_context_health and not has_all_final_context_health:
-        return False, "missing_final_auth_context_validation"
-
-    if has_all_final_context_health:
+    if has_final_context_health:
         user_a_label = _normalize_auth_context_label(
             evidence.get("user_a_context_validation")
         )
@@ -294,7 +284,7 @@ def _auth_context_support_decision(evidence):
         return True, "strong_auth_context"
 
     if auth_context_validation == "multi_context_auth_observed":
-        return False, "missing_final_auth_context_validation"
+        return True, "legacy_multi_context_auth_observed"
 
     return False, "missing_auth_context_validation"
 
@@ -321,40 +311,49 @@ def _auth_validation_decision(finding):
     if noise_marker in AUTH_NOISE_MARKERS:
         return False, "suppressed_noise", noise_marker
 
-    status_user_a = _to_int(evidence.get("status_user_a"))
-    status_user_b = _to_int(evidence.get("status_user_b"))
+    status_user_a = _to_int(
+        evidence.get("status_user_a")
+        or evidence.get("user_a_status")
+    )
+    status_user_b = _to_int(
+        evidence.get("status_user_b")
+        or evidence.get("user_b_status")
+    )
     similarity_raw = evidence.get("similarity")
     similarity = None if similarity_raw is None else _to_float(similarity_raw, default=1.0)
+    length_delta = _auth_length_delta(evidence)
     auth_context_supported, auth_context_reason = _auth_context_support_decision(evidence)
 
     if not auth_context_supported:
         return False, "suppressed_noise", auth_context_reason
 
     statuses_present = status_user_a is not None and status_user_b is not None
-    if not statuses_present:
-        return False, "suppressed_noise", "missing_status_pair"
-
-    if similarity is None:
-        return False, "suppressed_noise", "missing_similarity_evidence"
-
+    statuses_differ = statuses_present and status_user_a != status_user_b
     both_success = statuses_present and 200 <= status_user_a < 300 and 200 <= status_user_b < 300
-    strong_body_difference = similarity <= AUTH_STRONG_SIMILARITY_MAX
+    one_success = statuses_present and (
+        (200 <= status_user_a < 300) != (200 <= status_user_b < 300)
+    )
+    material_body_delta = (
+        length_delta >= 1000
+        and similarity is not None
+        and similarity <= 0.95
+    )
 
     if vuln_type == "confirmed_bola_candidate":
-        if not both_success:
-            return False, "suppressed_noise", "confirmed_bola_requires_2xx_pair"
-        if strong_body_difference:
-            return True, "validated", "confirmed_bola_protected_content_difference"
+        if both_success and material_body_delta:
+            return True, "validated", "confirmed_bola_material_cross_context_delta"
         return False, "suppressed_noise", "insufficient_confirmed_bola_evidence"
 
-    if not both_success:
-        return False, "suppressed_noise", "non_2xx_status_pair_not_client_reportable"
-
-    if strong_body_difference:
+    if both_success and material_body_delta:
         return True, "validated", "cross_user_protected_content_delta"
 
-    length_delta = _auth_length_delta(evidence)
-    if similarity >= 0.98 and length_delta < 1000:
+    if one_success and (material_body_delta or length_delta >= 500):
+        return True, "validated", "cross_context_authorization_boundary_difference"
+
+    if statuses_differ and material_body_delta:
+        return True, "validated", "material_status_and_body_difference"
+
+    if similarity is not None and similarity >= 0.98 and length_delta < 1000:
         return False, "suppressed_noise", "cosmetic_or_near_identical_response"
 
     return False, "suppressed_noise", "insufficient_cross_context_evidence"
@@ -521,7 +520,7 @@ def _promote_strong_auth_findings(findings):
             continue
         if not (200 <= status_user_a < 300 and 200 <= status_user_b < 300):
             continue
-        if similarity > AUTH_STRONG_SIMILARITY_MAX:
+        if similarity > 0.95:
             continue
 
         user_keywords = [
@@ -589,15 +588,10 @@ class ScanController:
         bounty_context=None,
         custom_url_limit=False,
         effective_mode=None,
-        request_rate_limit=None,
-        custom_profile=None,
-        browser_discovery=False
+        request_rate_limit=None
     ):
         self.target = target
         self.profile = profile
-        self.browser_discovery = bool(
-            browser_discovery or getattr(profile, "browser_discovery", False)
-        )
         self.controlled_execution = bool(controlled_execution)
         self.bounty_mode = bool(bounty_mode)
         self.bounty_context = dict(bounty_context or {})
@@ -608,21 +602,12 @@ class ScanController:
             and not self.bounty_mode
         )
         self.mode = "quick" if self.controlled_execution else selected_mode
-        selected_custom_profile = str(
-            custom_profile or effective_mode or "balanced"
-        ).lower()
-        fallback_effective_mode = selected_custom_profile if self.mode == "custom" else self.mode
-        selected_effective_mode = (
-            selected_custom_profile
-            if self.mode == "custom"
-            else str(effective_mode or fallback_effective_mode).lower()
-        )
+        fallback_effective_mode = "balanced" if self.mode == "custom" else self.mode
         self.effective_mode = (
             "quick"
             if self.controlled_execution
-            else selected_effective_mode
+            else str(effective_mode or fallback_effective_mode).lower()
         )
-        self.custom_profile = self.effective_mode if self.mode == "custom" else None
         self.no_crawl = True if self.controlled_execution else no_crawl
         self.feature_groups = set(feature_groups) if feature_groups else None
         self.aggressive_ssrf = aggressive_ssrf
@@ -1423,9 +1408,6 @@ class ScanController:
 
         log_info("[ScanController] === Crawl discovery ===")
 
-        crawl_stats = {}
-        discovery_degraded = False
-
         if self.no_crawl:
             log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
@@ -1452,12 +1434,6 @@ class ScanController:
                 MODE_URL_LIMITS["balanced"]
             )
 
-            try:
-                request_engine.enable_rate_limit_recovery_once()
-                log_info("[RateLimit] Crawl seed recovery armed: one bounded retry on rate limit")
-            except Exception:
-                pass
-
             discovered_urls, crawl_stats = run_crawler(
                 base_url=self.target,
                 depth=crawl_depth,
@@ -1469,10 +1445,6 @@ class ScanController:
                 avg_latency=avg_latency
             )
             self.crawl_stats = dict(crawl_stats or {})
-            discovery_degraded = bool(
-                (crawl_stats or {}).get("discovery_degraded")
-                or (crawl_stats or {}).get("seed_rate_limited")
-            )
 
             if not discovered_urls:
                 discovered_urls = [self.target]
@@ -1497,26 +1469,9 @@ class ScanController:
             if len(discovered_urls) <= 1 and fetch_failures > 0:
                 log_info("[Crawler] Fallback to seed URL only (degraded discovery)")
                 discovered_urls = [self.target]
-                discovery_degraded = True
 
             log_info(f"[Crawler] URLs discovered by crawler: {len(discovered_urls)}")
             log_info(f"[Crawler] Effective URL list size: {len(discovered_urls)}")
-
-        if discovery_degraded or self.browser_discovery:
-            try:
-                existing_browser_urls = set(discovered_urls or [])
-                browser_urls = run_browser_discovery(self.target)
-                added_browser_urls = [
-                    url for url in browser_urls
-                    if url not in existing_browser_urls
-                ]
-                if added_browser_urls:
-                    discovered_urls.extend(added_browser_urls)
-                log_info(
-                    f"[BrowserDiscovery] Added {len(added_browser_urls)} URLs from headless browser"
-                )
-            except Exception as exc:
-                log_info(f"[BrowserDiscovery] Skipped: {exc}")
 
         # =====================================================
         # JS ENDPOINT EXPANSION (SAFE ADDITIVE UPGRADE)
