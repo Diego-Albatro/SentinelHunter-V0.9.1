@@ -1148,6 +1148,97 @@ class ActiveStage:
         baseline_status = baseline_response.get("status_code")
         target_kind = self.classify_active_target(target, baseline_headers)
 
+        ssrf_keywords = {
+            "url",
+            "uri",
+            "path",
+            "dest",
+            "destination",
+            "redirect",
+            "redirect_uri",
+            "redirect_url",
+            "next",
+            "return",
+            "return_to",
+            "return_url",
+            "callback",
+            "continue",
+            "feed",
+            "link",
+            "image",
+            "file"
+        }
+
+        rce_keywords = {
+            "cmd",
+            "exec",
+            "command",
+            "run",
+            "shell",
+            "process",
+            "daemon",
+            "host",
+            "ip",
+            "ping"
+        }
+
+        def is_ssrf_candidate_param(param_name, values=None):
+            lower_name = str(param_name or "").lower()
+
+            if lower_name in ssrf_keywords or any(keyword in lower_name for keyword in ssrf_keywords):
+                return True
+
+            for value in values or []:
+                lower_value = str(value or "").strip().lower()
+
+                if lower_value.startswith((
+                    "http://",
+                    "https://",
+                    "//",
+                    "file://",
+                    "gopher://",
+                    "ftp://"
+                )):
+                    return True
+
+            return False
+
+        real_query_params = {p.lower() for p in base_params.keys()}
+
+        ssrf_query_candidates = [
+            param for param, values in base_params.items()
+            if is_ssrf_candidate_param(param, values)
+        ]
+
+        get_form_ssrf_targets = []
+
+        for form in baseline_forms:
+            candidate_form_params = [
+                form_param for form_param in (form.get("params") or [])
+                if is_ssrf_candidate_param(form_param)
+            ]
+
+            if not candidate_form_params or (form.get("method") or "").lower() != "get":
+                continue
+
+            for form_param in candidate_form_params:
+                parsed_form_action = urlparse(form.get("action") or "")
+                form_query = parse_qs(parsed_form_action.query, keep_blank_values=True)
+                form_query[form_param] = ["https://example.com"]
+
+                ssrf_form_url = urlunparse(parsed_form_action._replace(
+                    query=urlencode(form_query, doseq=True)
+                ))
+
+                get_form_ssrf_targets.append((form_param, ssrf_form_url))
+
+        should_run_ssrf = bool(ssrf_query_candidates or get_form_ssrf_targets)
+
+        should_run_rce = any(
+            param in rce_keywords or any(keyword in param for keyword in rce_keywords)
+            for param in real_query_params
+        )
+
         if self.mode == "balanced" and target_kind == "api":
             active_request_engine.timeout = min(
                 getattr(active_request_engine, "timeout", 10),
@@ -1959,76 +2050,22 @@ class ActiveStage:
         # SSRF & RCE Professional Modules
         # ==========================================
 
-        if self.mode != "quick" and not time_budget_reached():
-
-            ssrf_keywords = {
-                "url",
-                "uri",
-                "path",
-                "dest",
-                "destination",
-                "redirect",
-                "redirect_uri",
-                "redirect_url",
-                "next",
-                "return",
-                "return_to",
-                "return_url",
-                "callback",
-                "continue",
-                "feed",
-                "link",
-                "image",
-                "file"
-            }
-
-            rce_keywords = {
-                "cmd",
-                "exec",
-                "command",
-                "run",
-                "shell",
-                "process",
-                "daemon",
-                "host",
-                "ip",
-                "ping"
-            }
-
-            def is_ssrf_candidate_param(param_name, values=None):
-                lower_name = str(param_name or "").lower()
-
-                if lower_name in ssrf_keywords or any(keyword in lower_name for keyword in ssrf_keywords):
-                    return True
-
-                for value in values or []:
-                    lower_value = str(value or "").strip().lower()
-
-                    if lower_value.startswith((
-                        "http://",
-                        "https://",
-                        "//",
-                        "file://",
-                        "gopher://",
-                        "ftp://"
-                    )):
-                        return True
-
-                return False
-
-            real_query_params = {p.lower() for p in base_params.keys()}
-
-            ssrf_query_candidates = [
-                param for param, values in base_params.items()
-                if is_ssrf_candidate_param(param, values)
-            ]
-
+        if self.mode == "quick":
+            if should_run_ssrf:
+                log_info("[SSRF] Skipped: quick mode")
+            if should_run_rce:
+                log_info("[RCE] Skipped: quick mode")
+        elif time_budget_reached():
+            if should_run_ssrf:
+                log_info("[SSRF] Skipped: active time budget reached before SSRF validation")
+            if should_run_rce:
+                log_info("[RCE] Skipped: active time budget reached before RCE validation")
+        else:
             ssrf_surface_signals = []
-            get_form_ssrf_targets = []
 
             for form in forms:
                 candidate_form_params = [
-                    form_param for form_param in form["params"]
+                    form_param for form_param in (form.get("params") or [])
                     if is_ssrf_candidate_param(form_param)
                 ]
 
@@ -2037,22 +2074,10 @@ class ActiveStage:
 
                 ssrf_surface_signals.append({
                     "source": "form",
-                    "method": form["method"],
-                    "url": form["action"],
+                    "method": form.get("method") or "",
+                    "url": form.get("action") or "",
                     "params": candidate_form_params
                 })
-
-                if form["method"] == "get":
-                    for form_param in candidate_form_params:
-                        parsed_form_action = urlparse(form["action"])
-                        form_query = parse_qs(parsed_form_action.query, keep_blank_values=True)
-                        form_query[form_param] = ["https://example.com"]
-
-                        ssrf_form_url = urlunparse(parsed_form_action._replace(
-                            query=urlencode(form_query, doseq=True)
-                        ))
-
-                        get_form_ssrf_targets.append((form_param, ssrf_form_url))
 
             if json_mutation_targets:
                 json_ssrf_candidates = []
@@ -2085,13 +2110,6 @@ class ActiveStage:
                     profile.ssrf_surface_signals.extend(ssrf_surface_signals)
                 except Exception:
                     pass
-
-            should_run_ssrf = bool(ssrf_query_candidates or get_form_ssrf_targets)
-
-            should_run_rce = any(
-                param in rce_keywords or any(keyword in param for keyword in rce_keywords)
-                for param in real_query_params
-            )
 
             def run_ssrf_detection(ssrf_target, candidate_params):
                 ssrf_detector = SSRFDetector(
