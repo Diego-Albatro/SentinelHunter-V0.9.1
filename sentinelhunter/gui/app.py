@@ -65,6 +65,7 @@ from sentinelhunter.gui.adapter import (
     ScanOptions,
     SentinelCliAdapter,
     WORKFLOW_DEFAULTS,
+    redact_command_for_display,
 )
 
 
@@ -200,6 +201,9 @@ class CommandWorker(QThread):
                 bufsize=1,
             )
         except Exception as exc:
+            self.output.emit(
+                "SentinelHunter CLI backend was not found. Rebuild the GUI package or place sentinelhunter.exe beside sentinelhunter-gui.exe."
+            )
             self.output.emit(f"[launch failed] {exc}")
             self.finished.emit(1)
             return
@@ -335,7 +339,7 @@ class SentinelHunterWindow(QMainWindow):
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
 
-        self.header_context = QLabel("Backend: existing SentinelHunter CLI")
+        self.header_context = QLabel(f"Backend: {subprocess.list2cmdline(self.adapter.cli_command)}")
         self.header_context.setObjectName("HeaderContext")
         self.header_context.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.header_context.setMinimumWidth(260)
@@ -659,6 +663,16 @@ class SentinelHunterWindow(QMainWindow):
         self.auth_cookie_edit = QLineEdit()
         self.auth_cookie_edit.setPlaceholderText("session cookie")
         form.addRow("Auth cookie", self.auth_cookie_edit)
+
+        self.user_a_cookie_edit = QLineEdit()
+        self.user_a_cookie_edit.setEchoMode(QLineEdit.Password)
+        self.user_a_cookie_edit.setPlaceholderText("Cookie: session=USER_A; csrf=...")
+        form.addRow("User A Cookie", self.user_a_cookie_edit)
+
+        self.user_b_cookie_edit = QLineEdit()
+        self.user_b_cookie_edit.setEchoMode(QLineEdit.Password)
+        self.user_b_cookie_edit.setPlaceholderText("Cookie: session=USER_B; csrf=...")
+        form.addRow("User B Cookie", self.user_b_cookie_edit)
 
         self.auth_label_edit = QLineEdit()
         self.auth_label_edit.setPlaceholderText("User A")
@@ -1024,6 +1038,8 @@ class SentinelHunterWindow(QMainWindow):
             self.service_tags_edit,
             self.auth_header_edit,
             self.auth_cookie_edit,
+            self.user_a_cookie_edit,
+            self.user_b_cookie_edit,
             self.auth_label_edit,
             self.bounty_header_edit,
             self.bounty_scope_edit,
@@ -1063,6 +1079,9 @@ class SentinelHunterWindow(QMainWindow):
         if workflow == "client-delivery":
             self.out_dir_edit.setText("reports/client_handoff")
             self.bundle_dir_edit.setText("delivery_bundles/client_handoff")
+        elif workflow == "bola-idor":
+            self.out_dir_edit.setText("reports/bola_idor")
+            self.bundle_dir_edit.setText("delivery_bundles/bola_idor")
         elif workflow == "bounty":
             self.out_dir_edit.setText("reports/bounty_mode")
             self.bundle_dir_edit.setText("delivery_bundles/bounty_mode")
@@ -1104,6 +1123,8 @@ class SentinelHunterWindow(QMainWindow):
             export_zip=self.export_zip_check.isChecked(),
             auth_header=self.auth_header_edit.text().strip(),
             auth_cookie=self.auth_cookie_edit.text().strip(),
+            user_a_cookie=self.user_a_cookie_edit.text().strip(),
+            user_b_cookie=self.user_b_cookie_edit.text().strip(),
             auth_label=self.auth_label_edit.text().strip(),
             print_findings=self.print_findings_check.isChecked(),
             verbose=self.verbose_check.isChecked(),
@@ -1125,7 +1146,7 @@ class SentinelHunterWindow(QMainWindow):
             f"Validation: {target_state}",
             "",
             "Command:",
-            subprocess.list2cmdline(command),
+            redact_command_for_display(command),
         ]
         self.scan_preview.setText("\n".join(lines))
 
@@ -1147,6 +1168,12 @@ class SentinelHunterWindow(QMainWindow):
         validation = self._target_validation_message(options)
         if validation.startswith("invalid") or validation.startswith("blocked") or validation == "target URL required":
             QMessageBox.warning(self, "Scan Validation", validation)
+            return
+        if bool(options.user_a_cookie) ^ bool(options.user_b_cookie):
+            QMessageBox.warning(self, "Scan Validation", "User A and User B cookies must be supplied together.")
+            return
+        if options.workflow == "bola-idor" and (not options.user_a_cookie or not options.user_b_cookie):
+            QMessageBox.warning(self, "Scan Validation", "BOLA / IDOR Audit requires both User A and User B cookies.")
             return
         self._run_command(
             self.adapter.build_scan_command(options),
@@ -1358,7 +1385,7 @@ class SentinelHunterWindow(QMainWindow):
         target_widget = output_widget or self.log_output
         if output_widget:
             output_widget.clear()
-        rendered = subprocess.list2cmdline(command)
+        rendered = redact_command_for_display(command)
         self.log_output.append(f"$ {rendered}")
         if output_widget and output_widget is not self.log_output:
             output_widget.append(f"$ {rendered}")

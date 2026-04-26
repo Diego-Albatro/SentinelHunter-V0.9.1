@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sentinelhunter.gui.adapter import LicenseIssueOptions, ScanOptions, SentinelCliAdapter
+from sentinelhunter.gui.adapter import LicenseIssueOptions, ScanOptions, SentinelCliAdapter, redact_command_for_display
 
 
 class GuiAdapterTests(unittest.TestCase):
@@ -40,6 +40,58 @@ class GuiAdapterTests(unittest.TestCase):
         self.assertEqual(command.count("--bounty-scope"), 2)
         self.assertIn("--bounty-max-rps", command)
         self.assertIn("3.0", command)
+
+    def test_bola_workflow_uses_balanced_bundle_defaults(self):
+        options = ScanOptions.for_workflow("bola-idor")
+
+        self.assertEqual(options.mode, "balanced")
+        self.assertEqual(options.max_urls, 8)
+        self.assertFalse(options.no_crawl)
+        self.assertTrue(options.report)
+        self.assertTrue(options.delivery_bundle)
+        self.assertEqual(options.engagement_preset, "auth-validation")
+
+    def test_multi_context_cookies_emit_existing_cli_flags(self):
+        adapter = SentinelCliAdapter(cli_command=["sentinelhunter"], cwd=".")
+        options = ScanOptions.for_workflow("bola-idor")
+        options.target = "https://target.example/account"
+        options.auth_cookie = "Cookie: legacy=single"
+        options.auth_header = "Authorization: Bearer legacy"
+        options.user_a_cookie = "Cookie: session=A123; csrf=A"
+        options.user_b_cookie = "Cookie: session=B456; csrf=B"
+
+        command = adapter.build_scan_command(options)
+
+        self.assertIn("--auth-cookie", command)
+        self.assertIn("Cookie: legacy=single", command)
+        self.assertIn("--user-a-cookie", command)
+        self.assertIn("Cookie: session=A123; csrf=A", command)
+        self.assertIn("--user-b-cookie", command)
+        self.assertIn("Cookie: session=B456; csrf=B", command)
+
+    def test_redacted_display_hides_auth_values_without_mutating_command(self):
+        adapter = SentinelCliAdapter(cli_command=["sentinelhunter"], cwd=".")
+        options = ScanOptions.for_workflow("bola-idor")
+        options.target = "https://target.example/account"
+        options.auth_cookie = "Cookie: legacy=single"
+        options.auth_header = "Authorization: Bearer legacy"
+        options.user_a_cookie = "Cookie: session=A123; csrf=A"
+        options.user_b_cookie = "Cookie: session=B456; csrf=B"
+
+        command = adapter.build_scan_command(options)
+        rendered = redact_command_for_display(command)
+
+        self.assertIn("Cookie: session=A123; csrf=A", command)
+        self.assertIn("Cookie: session=B456; csrf=B", command)
+        self.assertIn("--auth-cookie <REDACTED>", rendered)
+        self.assertIn("--auth-header <REDACTED>", rendered)
+        self.assertIn("--user-a-cookie <REDACTED>", rendered)
+        self.assertIn("--user-b-cookie <REDACTED>", rendered)
+        self.assertNotIn("legacy=single", rendered)
+        self.assertNotIn("Bearer legacy", rendered)
+        self.assertNotIn("session=A123", rendered)
+        self.assertNotIn("session=B456", rendered)
+        self.assertIn("https://target.example/account", rendered)
 
     def test_license_issue_commands_cover_tester_dev_and_paid(self):
         adapter = SentinelCliAdapter(cli_command=["sentinelhunter"], cwd=".")

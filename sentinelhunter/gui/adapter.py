@@ -53,6 +53,20 @@ WORKFLOW_DEFAULTS = {
         "review_state": "internal_review",
         "features": "default",
     },
+    "bola-idor": {
+        "label": "BOLA / IDOR Audit",
+        "mode": "balanced",
+        "max_urls": 8,
+        "no_crawl": False,
+        "real_target_safe": False,
+        "report": True,
+        "report_formats": "json,html",
+        "delivery_bundle": True,
+        "engagement_preset": "auth-validation",
+        "review_state": "internal_review",
+        "features": "default",
+        "service_tags": "bola,idor,auth-diff",
+    },
     "manifest": {
         "label": "Manifest-Based Engagement",
         "mode": "quick",
@@ -132,6 +146,8 @@ class ScanOptions:
     export_zip: bool = False
     auth_header: str = ""
     auth_cookie: str = ""
+    user_a_cookie: str = ""
+    user_b_cookie: str = ""
     auth_label: str = ""
     print_findings: bool = False
     verbose: bool = False
@@ -236,6 +252,10 @@ class SentinelCliAdapter:
             args += ["--auth-header", options.auth_header]
         if options.auth_cookie:
             args += ["--auth-cookie", options.auth_cookie]
+        if options.user_a_cookie:
+            args += ["--user-a-cookie", options.user_a_cookie]
+        if options.user_b_cookie:
+            args += ["--user-b-cookie", options.user_b_cookie]
         if options.auth_label:
             args += ["--auth-label", options.auth_label]
         if options.print_findings:
@@ -395,3 +415,31 @@ class SentinelCliAdapter:
 
 def _split_csv(value: str) -> List[str]:
     return [item.strip() for item in str(value or "").split(",") if item.strip()]
+
+
+SECRET_COMMAND_FLAGS = {"--auth-cookie", "--auth-header", "--user-a-cookie", "--user-b-cookie"}
+
+
+def redact_command_for_display(command: Iterable[str]) -> str:
+    redacted = []
+    redact_next = False
+    for part in command:
+        text = str(part)
+        if redact_next:
+            redacted.append("<REDACTED>")
+            redact_next = False
+            continue
+        if text in SECRET_COMMAND_FLAGS:
+            redacted.append(text)
+            redact_next = True
+            continue
+        replaced = False
+        for flag in SECRET_COMMAND_FLAGS:
+            prefix = f"{flag}="
+            if text.startswith(prefix):
+                redacted.append(f"{flag}=<REDACTED>")
+                replaced = True
+                break
+        if not replaced:
+            redacted.append(text)
+    return subprocess.list2cmdline(redacted)
