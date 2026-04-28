@@ -9,7 +9,7 @@
 import os
 import json
 import html
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -1520,6 +1520,20 @@ def _group_findings_by_severity(findings_dicts):
     ]
 
 
+def _generated_time_metadata():
+    generated_utc = datetime.now(timezone.utc)
+    generated_local = generated_utc.astimezone()
+    generated_at_utc = generated_utc.isoformat().replace("+00:00", "Z")
+    timezone_label = generated_local.tzname() or str(generated_local.tzinfo or "")
+
+    return {
+        "generated_at": generated_at_utc,
+        "generated_at_utc": generated_at_utc,
+        "generated_at_local": generated_local.isoformat(),
+        "timezone": timezone_label,
+    }
+
+
 def write_json_report(out_dir, scan_id, target, mode, findings, execution_context=None):
 
     os.makedirs(out_dir, exist_ok=True)
@@ -1563,16 +1577,23 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
     summary = build_summary(findings_dicts)
     summary = _apply_delivery_ready_context(summary, execution_context)
     finding_groups = build_group_indexes(findings_dicts)
+    generated_time = _generated_time_metadata()
 
     payload = {
         "scan_id": scan_id,
         "target": target,
         "mode": mode,
-        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "generated_at": generated_time["generated_at"],
+        "generated_at_utc": generated_time["generated_at_utc"],
+        "generated_at_local": generated_time["generated_at_local"],
+        "timezone": generated_time["timezone"],
         "summary": summary,
         "finding_groups": finding_groups,
         "findings": findings_dicts,
     }
+    duration_seconds = execution_context.get("scan_duration_seconds", execution_context.get("duration_seconds"))
+    if duration_seconds is not None:
+        payload["scan_duration_seconds"] = duration_seconds
     if execution_context:
         payload["execution_context"] = execution_context
 
@@ -1627,7 +1648,10 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
     summary = build_summary(findings_dicts)
     summary = _apply_delivery_ready_context(summary, execution_context)
     grouped_findings = _group_findings_by_severity(findings_dicts)
-    generated_at = datetime.utcnow().isoformat() + "Z"
+    generated_time = _generated_time_metadata()
+    generated_at_utc = generated_time["generated_at_utc"]
+    generated_at_local = generated_time["generated_at_local"]
+    generated_timezone = generated_time["timezone"]
 
     def esc(x):
         return html.escape("" if x is None else str(x))
@@ -1673,6 +1697,11 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
                 f"<li><b>Discovery reasons</b>: {esc(discovery_reasons or '-')}</li>",
                 f"<li><b>Seed-only fallback</b>: {esc(execution_context.get('discovery_seed_only_fallback'))}</li>",
             ])
+        duration_seconds = execution_context.get("scan_duration_seconds", execution_context.get("duration_seconds"))
+        if duration_seconds is not None:
+            execution_items.append(
+                f"<li><b>Scan duration</b>: {esc(duration_seconds)}s</li>"
+            )
         execution_lines = "".join(execution_items)
 
     finding_sections = []
@@ -2047,7 +2076,8 @@ font-family: Consolas, "Courier New", monospace;
 <div><b>Scan ID:</b> {esc(scan_id)}</div>
 <div><b>Target:</b> {esc(target)}</div>
 <div><b>Mode:</b> {esc(mode)}</div>
-<div><b>Generated:</b> {esc(generated_at)}</div>
+<div><b>Generated UTC:</b> {esc(generated_at_utc)}</div>
+<div><b>Generated Local:</b> {esc(generated_at_local)} {esc(generated_timezone)}</div>
 </div>
 
 <div class="box">

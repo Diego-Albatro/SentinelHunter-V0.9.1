@@ -187,6 +187,38 @@ class ReportUrlPreservationTests(unittest.TestCase):
         self.assertEqual(reported["affected_url"], affected_url)
         self.assertEqual(reported["evidence_summary"]["affected_endpoint"], affected_url)
 
+    def test_report_json_keeps_generated_at_and_adds_clear_time_fields(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path = write_json_report(
+                out_dir=temp_dir,
+                scan_id="time-metadata-json",
+                target="https://shop.example.com/",
+                mode="deep",
+                findings=[],
+            )
+            payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+
+        self.assertIn("generated_at", payload)
+        self.assertIn("generated_at_utc", payload)
+        self.assertIn("generated_at_local", payload)
+        self.assertIn("timezone", payload)
+        self.assertEqual(payload["generated_at"], payload["generated_at_utc"])
+        self.assertTrue(payload["generated_at_utc"].endswith("Z"))
+
+    def test_report_html_labels_generated_utc_and_local_times(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            html_path = write_html_report(
+                out_dir=temp_dir,
+                scan_id="time-metadata-html",
+                target="https://shop.example.com/",
+                mode="deep",
+                findings=[],
+            )
+            html_text = Path(html_path).read_text(encoding="utf-8")
+
+        self.assertIn("Generated UTC:", html_text)
+        self.assertIn("Generated Local:", html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

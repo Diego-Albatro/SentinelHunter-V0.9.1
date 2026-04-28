@@ -64,6 +64,12 @@ DEGRADED_EXPANSION_LOW_UNIQUE_THRESHOLD = 8
 DEGRADED_EXPANSION_MAX_FETCHES = 4
 DEGRADED_EXPANSION_QUEUE_CAP = 12
 DEGRADED_EXPANSION_MAX_NEW_URLS = 12
+CRAWLER_REQUEST_TIMEOUT_SECONDS = 8
+CRAWLER_TIME_CAP_SECONDS = {
+    "quick": 30.0,
+    "balanced": 60.0,
+    "deep": 120.0,
+}
 
 
 def _extract_html_links(html):
@@ -568,6 +574,31 @@ def _should_retry_seed_response(status_code):
         return False
 
 
+def _crawl_time_cap_for_depth(depth):
+    try:
+        normalized_depth = int(depth)
+    except Exception:
+        normalized_depth = 1
+
+    if normalized_depth <= 1:
+        return CRAWLER_TIME_CAP_SECONDS["quick"]
+    if normalized_depth <= 2:
+        return CRAWLER_TIME_CAP_SECONDS["balanced"]
+    return CRAWLER_TIME_CAP_SECONDS["deep"]
+
+
+def _crawler_effective_timeout(timeout):
+    try:
+        configured_timeout = float(timeout)
+    except Exception:
+        configured_timeout = CRAWLER_REQUEST_TIMEOUT_SECONDS
+
+    if configured_timeout <= 0:
+        configured_timeout = CRAWLER_REQUEST_TIMEOUT_SECONDS
+
+    return min(configured_timeout, CRAWLER_REQUEST_TIMEOUT_SECONDS)
+
+
 def _classify_fetch_failure(error_message):
     message = str(error_message or "").lower()
 
@@ -646,26 +677,48 @@ def _fetch_page(
     shared_client=False,
     max_rate_limit_retries=1
 ):
+    effective_timeout = _crawler_effective_timeout(timeout)
+
     def _perform_request_once():
         started_at = time.perf_counter()
 
         try:
             if request_engine is not None:
+                original_timeout = getattr(request_engine, "timeout", None)
+                timeout_changed = False
+
                 try:
-                    response = request_engine.get(
-                        url,
-                        headers=dict(CRAWLER_HEADERS),
-                        use_cache=False
-                    )
-                except TypeError:
-                    response = request_engine.get(
-                        url,
-                        headers=dict(CRAWLER_HEADERS)
-                    )
+                    try:
+                        current_timeout = float(original_timeout)
+                    except Exception:
+                        current_timeout = None
+
+                    if hasattr(request_engine, "timeout") and (
+                        current_timeout is None
+                        or current_timeout <= 0
+                        or current_timeout > effective_timeout
+                    ):
+                        request_engine.timeout = effective_timeout
+                        timeout_changed = True
+
+                    try:
+                        response = request_engine.get(
+                            url,
+                            headers=dict(CRAWLER_HEADERS),
+                            use_cache=False
+                        )
+                    except TypeError:
+                        response = request_engine.get(
+                            url,
+                            headers=dict(CRAWLER_HEADERS)
+                        )
+                finally:
+                    if timeout_changed:
+                        request_engine.timeout = original_timeout
             elif session is not None:
                 response = session.get(
                     url,
-                    timeout=timeout,
+                    timeout=effective_timeout,
                     headers=dict(CRAWLER_HEADERS)
                 )
             else:
@@ -674,7 +727,10 @@ def _fetch_page(
             normalized = _normalize_fetch_response(None, url)
             normalized["error"] = str(exc)
             time.sleep(0.5)
-            return normalized, _classify_fetch_failure(exc)
+            fetch_reason = _classify_fetch_failure(exc)
+            if fetch_reason in {"connect_timeout", "tls_timeout", "read_timeout", "timeout"}:
+                log_info(f"[Crawler] Fetch timed out: {url}")
+            return normalized, fetch_reason
 
         normalized = _normalize_fetch_response(response, url)
         if normalized.get("elapsed") is None:
@@ -685,7 +741,10 @@ def _fetch_page(
         body = normalized.get("body", "")
 
         if error_text and not body and normalized.get("status_code") is None:
-            return normalized, _classify_fetch_failure(error_text)
+            fetch_reason = _classify_fetch_failure(error_text)
+            if fetch_reason in {"connect_timeout", "tls_timeout", "read_timeout", "timeout"}:
+                log_info(f"[Crawler] Fetch timed out: {url}")
+            return normalized, fetch_reason
 
         return normalized, None
 
@@ -744,6 +803,16 @@ def run_crawler(
     avg_latency=None
 ):
 
+    try:
+        crawl_url_cap = max(1, int(max_urls or 10))
+    except Exception:
+        crawl_url_cap = 10
+
+    crawl_started_at = time.monotonic()
+    crawl_time_cap_seconds = _crawl_time_cap_for_depth(depth)
+    url_cap_reached = False
+    crawl_time_cap_reached = False
+
     visited = set()
     explicit_target_url = _canonical_crawl_url(base_url)
     seed_url = explicit_target_url
@@ -786,6 +855,44 @@ def run_crawler(
     inline_script_sources = []
     js_script_sources = []
 
+    def crawl_elapsed_seconds():
+        return max(0.0, time.monotonic() - crawl_started_at)
+
+    def log_url_cap_once():
+        nonlocal url_cap_reached
+
+        if not url_cap_reached:
+            url_cap_reached = True
+            log_info(f"[Crawler] URL cap reached: {crawl_url_cap}")
+        queue.clear()
+
+    def log_time_cap_once():
+        nonlocal crawl_time_cap_reached
+
+        if not crawl_time_cap_reached:
+            crawl_time_cap_reached = True
+            log_info(f"[Crawler] Crawl time cap reached: {round(crawl_elapsed_seconds(), 1)}s")
+
+    def crawl_time_budget_exhausted():
+        if crawl_time_cap_seconds <= 0:
+            return False
+
+        return crawl_elapsed_seconds() >= crawl_time_cap_seconds
+
+    def crawl_budget_count(include_queue=False):
+        if not include_queue:
+            return len(discovered)
+
+        queued_urls = {
+            candidate_url
+            for candidate_url, _queued_depth in queue
+            if candidate_url not in visited and candidate_url not in discovered
+        }
+        return len(discovered) + len(queued_urls)
+
+    def crawl_url_budget_exhausted(include_queue=False):
+        return url_cap_reached or crawl_budget_count(include_queue=include_queue) >= crawl_url_cap
+
     def record_observed_url(bucket, candidate_url):
         normalized_url = _canonical_crawl_url(candidate_url)
         if not normalized_url:
@@ -805,6 +912,14 @@ def run_crawler(
         nonlocal parameterized_url_candidates
         nonlocal duplicate_collapses
         nonlocal origin_filtered
+
+        if crawl_time_budget_exhausted():
+            log_time_cap_once()
+            return False
+
+        if crawl_url_budget_exhausted(include_queue=True):
+            log_url_cap_once()
+            return False
 
         try:
             new_url = urljoin(reference_url or url, candidate_url)
@@ -829,6 +944,10 @@ def run_crawler(
             duplicate_collapses += 1
             return False
 
+        if crawl_url_budget_exhausted(include_queue=True):
+            log_url_cap_once()
+            return False
+
         if source == "html":
             html_link_candidates += 1
         elif source == "js_url":
@@ -847,6 +966,9 @@ def run_crawler(
         return new_url
 
     while queue:
+        if crawl_time_budget_exhausted():
+            log_time_cap_once()
+            break
 
         url, current_depth = queue.pop(0)
         url = _canonical_crawl_url(url)
@@ -864,6 +986,10 @@ def run_crawler(
 
         if url not in discovered:
             discovered.append(url)
+
+        if crawl_url_budget_exhausted() and not is_seed_page:
+            log_url_cap_once()
+            break
 
         if current_depth >= depth:
             continue
@@ -888,6 +1014,10 @@ def run_crawler(
             max_rate_limit_retries=SEED_RATE_LIMIT_MAX_RETRIES if is_seed_page else 1
         )
         fetched_urls.add(url)
+
+        if crawl_time_budget_exhausted():
+            log_time_cap_once()
+            break
 
         if is_seed_page and not fetch_reason:
             initial_status_code = response.get("status_code")
@@ -977,6 +1107,12 @@ def run_crawler(
                 log_info(f"[Crawler] Raw HTML links extracted: {len(links)}")
 
         for href in links:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                break
             queued_url = enqueue_candidate(href, current_depth, "html")
             if queued_url:
                 record_observed_url(observed_html_urls, queued_url)
@@ -990,6 +1126,12 @@ def run_crawler(
             ]
 
         for action in form_actions:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                break
             queued_url = enqueue_candidate(action, current_depth, "html")
             if queued_url:
                 record_observed_url(observed_form_urls, queued_url)
@@ -1010,6 +1152,12 @@ def run_crawler(
                     form_inputs.append(input_name)
 
                 for input_name in form_inputs:
+                    if crawl_time_budget_exhausted():
+                        log_time_cap_once()
+                        break
+                    if crawl_url_budget_exhausted(include_queue=True):
+                        log_url_cap_once()
+                        break
                     if not _is_realistic_param_name(input_name):
                         continue
 
@@ -1072,6 +1220,12 @@ def run_crawler(
                 inline_js_endpoint_total += len(endpoints)
 
             for endpoint in endpoints:
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                    break
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    break
                 queued_url = enqueue_candidate(endpoint, current_depth, "js_endpoint")
                 if queued_url:
                     record_observed_url(observed_js_endpoints, queued_url)
@@ -1095,6 +1249,12 @@ def run_crawler(
         }
 
         for script in script_tags:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                break
 
             src = str(script.get("src") or "").strip()
             if not src:
@@ -1131,12 +1291,19 @@ def run_crawler(
             script_file_candidates += 1
             record_observed_url(observed_js_script_urls, js_file_url)
             if js_file_url not in visited and not any(q[0] == js_file_url for q in queue):
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    continue
                 if parsed_js_file.query:
                     parameterized_url_candidates += 1
                     queue.insert(0, (js_file_url, current_depth + 1))
                 else:
                     queue.append((js_file_url, current_depth + 1))
             js_file_fetches_ran = True
+
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                continue
 
             # ----------------------------------
             # Extract hidden endpoints from JS file
@@ -1171,6 +1338,12 @@ def run_crawler(
                 js_file_endpoint_total += len(js_endpoints)
 
             for endpoint in js_endpoints:
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                    break
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    break
                 queued_url = enqueue_candidate(urljoin(js_file_url, endpoint), current_depth, "js_endpoint")
                 if queued_url:
                     record_observed_url(observed_js_endpoints, queued_url)
@@ -1184,6 +1357,12 @@ def run_crawler(
                 if js_params:
                     log_info(f"[Crawler] JS parameters discovered: {len(js_params)}")
                     for param in js_params:
+                        if crawl_time_budget_exhausted():
+                            log_time_cap_once()
+                            break
+                        if crawl_url_budget_exhausted(include_queue=True):
+                            log_url_cap_once()
+                            break
                         if not _is_realistic_param_name(param):
                             continue
 
@@ -1239,6 +1418,12 @@ def run_crawler(
                 log_info(f"[Crawler] Weak seed fallback candidates: {len(weak_seed_fallback_candidates)}")
 
                 for fallback_url in weak_seed_fallback_candidates:
+                    if crawl_time_budget_exhausted():
+                        log_time_cap_once()
+                        break
+                    if crawl_url_budget_exhausted(include_queue=True):
+                        log_url_cap_once()
+                        break
                     enqueue_candidate(fallback_url, current_depth, "fallback")
 
     discovery_limit = max(1, int(max_urls or 10))
@@ -1344,6 +1529,10 @@ def run_crawler(
             nonlocal duplicate_collapses
             nonlocal origin_filtered
 
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                return False
+
             if added_count >= remaining_new_urls:
                 return False
 
@@ -1386,6 +1575,10 @@ def run_crawler(
             return True
 
         def add_expansion_queue_item(queue_items, candidate_url):
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                return
+
             if len(queue_items) >= DEGRADED_EXPANSION_QUEUE_CAP:
                 return
 
@@ -1421,6 +1614,10 @@ def run_crawler(
             add_expansion_queue_item(expansion_queue, candidate_url)
 
         for expansion_url in expansion_queue:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+
             if added_count >= remaining_new_urls or fetch_count >= fetch_budget:
                 break
 
@@ -1515,7 +1712,11 @@ def run_crawler(
     high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
     all_observed_urls = current_all_observed_urls()
 
-    degraded_expansion_reasons = degraded_expansion_reasons_for(all_observed_urls)
+    degraded_expansion_reasons = (
+        []
+        if crawl_time_cap_reached
+        else degraded_expansion_reasons_for(all_observed_urls)
+    )
     if degraded_expansion_reasons:
         degraded_expansion_triggered = True
         before_expansion_count = len(all_observed_urls)
@@ -1606,7 +1807,11 @@ def run_crawler(
         "degraded_expansion_triggered": degraded_expansion_triggered,
         "degraded_expansion_reasons": list(degraded_expansion_reasons),
         "degraded_expansion_urls_added": degraded_expansion_urls_added,
-        "degraded_expansion_fetches": degraded_expansion_fetches
+        "degraded_expansion_fetches": degraded_expansion_fetches,
+        "url_cap_reached": bool(url_cap_reached),
+        "crawl_url_cap": crawl_url_cap,
+        "crawl_time_cap_reached": bool(crawl_time_cap_reached),
+        "crawl_time_cap_seconds": crawl_time_cap_seconds,
     }
 
     log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")
@@ -1646,6 +1851,8 @@ def run_crawler(
         degraded_reasons.add("fallback_only")
     if degraded_expansion_triggered:
         degraded_reasons.add("degraded_expansion")
+    if crawl_time_cap_reached:
+        degraded_reasons.add("crawl_time_cap")
     if degraded_reasons and stats["origin_filtered"]:
         degraded_reasons.add("origin_filtering")
     if degraded_reasons and stats["duplicate_collapses"]:
@@ -1666,6 +1873,8 @@ def run_crawler(
 
     if len(discovered) <= 1:
         log_info("[Crawler] Discovery yielded only the seed URL")
+
+    log_info(f"[Crawler] Returning {len(discovered)} URLs to scanner")
 
     if return_stats:
         return discovered, stats

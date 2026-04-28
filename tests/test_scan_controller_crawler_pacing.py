@@ -1,7 +1,10 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from core.scan_controller import (
+    DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS,
+    ScanController,
     FAST_BASELINE_CRAWLER_COOLDOWN_SECONDS,
     RATE_LIMITED_BASELINE_CRAWLER_COOLDOWN_SECONDS,
     _baseline_to_crawler_cooldown,
@@ -76,6 +79,42 @@ class ScanControllerCrawlerPacingTests(unittest.TestCase):
         _share_baseline_pacing_state(baseline_engine, crawler_engine)
 
         self.assertEqual(crawler_engine.rate_limiter.last_request_time, 123.456)
+
+    def test_deep_custom_small_url_scan_gets_runtime_budget(self):
+        controller = ScanController(
+            target="https://example.com/",
+            mode="deep",
+            effective_mode="deep",
+            max_urls_override=10,
+        )
+
+        self.assertEqual(
+            controller._resolve_scan_time_budget_seconds(),
+            DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS,
+        )
+
+    def test_balanced_scan_does_not_get_deep_runtime_budget(self):
+        controller = ScanController(
+            target="https://example.com/",
+            mode="balanced",
+            effective_mode="balanced",
+            max_urls_override=10,
+        )
+
+        self.assertIsNone(controller._resolve_scan_time_budget_seconds())
+
+    def test_scan_time_budget_reaches_graceful_stop_state(self):
+        controller = ScanController(
+            target="https://example.com/",
+            mode="deep",
+            effective_mode="deep",
+            max_urls_override=10,
+        )
+        controller._scan_start = 100.0
+        controller._scan_time_budget_seconds = DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS
+
+        with patch("core.scan_controller.time.time", return_value=100.0 + DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS + 1):
+            self.assertTrue(controller._scan_time_budget_reached())
 
 
 if __name__ == "__main__":

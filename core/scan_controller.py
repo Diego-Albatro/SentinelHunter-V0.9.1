@@ -31,6 +31,11 @@ AUTH_DIFF_REPLAY_LIMITS = {
     "balanced": 10,
     "deep": 20,
 }
+DEEP_CUSTOM_SMALL_URL_LIMIT = 10
+DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS = 600
+DEEP_CUSTOM_PASSIVE_TIMEOUT_SECONDS = 20
+DEEP_CUSTOM_ACTIVE_TIMEOUT_SECONDS = 60
+DEEP_CUSTOM_ENRICHMENT_TIMEOUT_SECONDS = 20
 
 AUTH_VALIDATION_FINDING_TYPES = {
     "auth_diff",
@@ -668,6 +673,9 @@ class ScanController:
 
         self._adaptive_passive_timeout = 30
         self._adaptive_active_timeout = 180
+        self._adaptive_enrichment_timeout = 30
+        self._scan_time_budget_seconds = None
+        self._scan_budget_reached = False
 
         # Scan timer
         self._scan_start = None
@@ -1230,11 +1238,51 @@ class ScanController:
         return self.results
 
     # ---------------------------------------------------------
-    
+
+    def _resolve_scan_time_budget_seconds(self):
+        if self.controlled_execution or self.bounty_mode:
+            return None
+
+        if self.effective_mode != "deep":
+            return None
+
+        try:
+            url_cap = int(self.max_urls_override or 0)
+        except Exception:
+            url_cap = 0
+
+        if 0 < url_cap <= DEEP_CUSTOM_SMALL_URL_LIMIT:
+            return DEEP_CUSTOM_SCAN_TIME_BUDGET_SECONDS
+
+        return None
+
+    def _scan_elapsed_seconds(self):
+        if self._scan_start is None:
+            return 0.0
+
+        return max(0.0, time.time() - self._scan_start)
+
+    def _scan_time_budget_reached(self):
+        if not self._scan_time_budget_seconds:
+            return False
+
+        return self._scan_elapsed_seconds() >= self._scan_time_budget_seconds
+
+    def _log_scan_time_budget_reached(self):
+        if self._scan_budget_reached:
+            return
+
+        self._scan_budget_reached = True
+        log_info("[ScanController] Scan time budget reached")
+        log_info("[ScanController] Scan budget reached; report contains completed results")
+
+    # ---------------------------------------------------------
+     
 
     def run(self):
 
         self._scan_start = time.time()
+        self._scan_time_budget_seconds = self._resolve_scan_time_budget_seconds()
 
         with self._lock:
             self.status = "running"
@@ -1245,6 +1293,11 @@ class ScanController:
         log_info(f"[ScanController] Mode: {self.mode}")
         if self.mode != self.effective_mode:
             log_info(f"[ScanController] Behavior: {self.effective_mode}")
+        if self._scan_time_budget_seconds:
+            log_info(
+                "[ScanController] Scan runtime budget: "
+                f"{self._scan_time_budget_seconds}s"
+            )
         log_info(f"[ScanController] Scan context: {self.scan_context_label}")
         if self.controlled_execution:
             log_info(
@@ -1393,8 +1446,30 @@ class ScanController:
             self._adaptive_passive_timeout = 90
             self._adaptive_active_timeout = 360
 
+        if self._scan_time_budget_seconds:
+            self._adaptive_passive_timeout = min(
+                self._adaptive_passive_timeout,
+                DEEP_CUSTOM_PASSIVE_TIMEOUT_SECONDS
+            )
+            self._adaptive_active_timeout = min(
+                self._adaptive_active_timeout,
+                DEEP_CUSTOM_ACTIVE_TIMEOUT_SECONDS
+            )
+            self._adaptive_enrichment_timeout = min(
+                self._adaptive_enrichment_timeout,
+                DEEP_CUSTOM_ENRICHMENT_TIMEOUT_SECONDS
+            )
+            log_info(
+                "[ScanController] Bounded deep stage budgets -> "
+                f"passive:{self._adaptive_passive_timeout}s "
+                f"active:{self._adaptive_active_timeout}s "
+                f"enrichment:{self._adaptive_enrichment_timeout}s"
+            )
+
         log_info(
-            f"[ScanController] Stage timeouts -> passive:{self._adaptive_passive_timeout}s active:{self._adaptive_active_timeout}s"
+            f"[ScanController] Stage timeouts -> passive:{self._adaptive_passive_timeout}s "
+            f"active:{self._adaptive_active_timeout}s "
+            f"enrichment:{self._adaptive_enrichment_timeout}s"
         )
 
         # -----------------------------------------------------
@@ -1568,6 +1643,14 @@ class ScanController:
             total_urls = len(discovered_urls)
 
             for index, url in enumerate(discovered_urls, start=1):
+                if self._scan_time_budget_reached():
+                    self._log_scan_time_budget_reached()
+                    log_info(
+                        "[ScanController] Stopping remaining URLs after "
+                        f"{index - 1}/{total_urls} due to scan budget"
+                    )
+                    break
+
                 log_info(f"[ScanController] Scanning URL {index}/{total_urls}: {url}")
 
                 findings = engine.run(
@@ -1579,69 +1662,82 @@ class ScanController:
                 )
 
                 all_findings.extend(findings)
+
+                if self._scan_time_budget_reached() and index < total_urls:
+                    self._log_scan_time_budget_reached()
+                    log_info("[ScanController] Stage budget reached")
+                    log_info(
+                        "[ScanController] Stopping remaining URLs after "
+                        f"{index}/{total_urls} due to scan budget"
+                    )
+                    break
             log_info("[AUTH_DIFF_TIMING] Main scan loop finished")
 
         except Exception as e:
             log_info(f"[ScanController] Scan error: {e}")
 
         try:
-            log_info("[AUTH_DIFF_TIMING] Preparing final replay targets")
-            seen_urls = set()
-            ordered_urls = []
-            for url in list(discovered_urls or []):
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                ordered_urls.append(url)
+            if self._scan_time_budget_reached():
+                self._log_scan_time_budget_reached()
+                log_info("[AUTH_DIFF] Final replay skipped: scan time budget reached")
+            else:
+                log_info("[AUTH_DIFF_TIMING] Preparing final replay targets")
+                seen_urls = set()
+                ordered_urls = []
+                for url in list(discovered_urls or []):
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    ordered_urls.append(url)
 
-            prioritized_tokens = (
-                "/api/",
-                "/user",
-                "/account",
-                "/profile",
-                "/address",
-                "/card",
-                "/basket",
-                "/order",
-                "/complaint",
-            )
-            prioritized_urls = []
-            remaining_urls = []
-            for url in ordered_urls:
-                lowered = str(url).lower()
-                if any(token in lowered for token in prioritized_tokens):
-                    prioritized_urls.append(url)
-                else:
-                    remaining_urls.append(url)
+                prioritized_tokens = (
+                    "/api/",
+                    "/user",
+                    "/account",
+                    "/profile",
+                    "/address",
+                    "/card",
+                    "/basket",
+                    "/order",
+                    "/complaint",
+                )
+                prioritized_urls = []
+                remaining_urls = []
+                for url in ordered_urls:
+                    lowered = str(url).lower()
+                    if any(token in lowered for token in prioritized_tokens):
+                        prioritized_urls.append(url)
+                    else:
+                        remaining_urls.append(url)
 
-            prioritized_urls = sorted(prioritized_urls, key=lambda value: str(value).lower())
-            remaining_urls = sorted(remaining_urls, key=lambda value: str(value).lower())
-            auth_diff_replay_limit = AUTH_DIFF_REPLAY_LIMITS.get(
-                self.effective_mode,
-                AUTH_DIFF_REPLAY_LIMITS["balanced"]
-            )
-            auth_diff_target_urls = (prioritized_urls + remaining_urls)[:auth_diff_replay_limit]
-            log_info(
-                f"[AUTH_DIFF] Replay target selection: mode={self.mode} "
-                f"behavior={self.effective_mode} "
-                f"limit={auth_diff_replay_limit} prioritized={len(prioritized_urls)} "
-                f"remaining={len(remaining_urls)} selected={len(auth_diff_target_urls)}"
-            )
-            log_info("[AUTH_DIFF_TIMING] Starting final auth diff replay")
-            auth_diff_replay_started = time.time()
-            auth_diff_findings = self._run_auth_differential_analysis(
-                auth_diff_target_urls,
-                request_engine=request_engine
-            )
-            auth_diff_findings, promoted_auth_count = _promote_strong_auth_findings(auth_diff_findings)
-            auth_diff_findings, suppressed_auth_count = _filter_reportable_findings(auth_diff_findings)
-            all_findings.extend(auth_diff_findings)
-            auth_diff_replay_duration = round(time.time() - auth_diff_replay_started, 2)
-            log_info(
-                f"[AUTH_DIFF] Final replay completed in {auth_diff_replay_duration}s | "
-                f"findings={len(auth_diff_findings)} | promotions={promoted_auth_count} | "
-                f"suppressed={suppressed_auth_count} | compared_endpoints={self.auth_diff_compared_endpoints}"
-            )
+                prioritized_urls = sorted(prioritized_urls, key=lambda value: str(value).lower())
+                remaining_urls = sorted(remaining_urls, key=lambda value: str(value).lower())
+                auth_diff_replay_limit = AUTH_DIFF_REPLAY_LIMITS.get(
+                    self.effective_mode,
+                    AUTH_DIFF_REPLAY_LIMITS["balanced"]
+                )
+                auth_diff_target_urls = (prioritized_urls + remaining_urls)[:auth_diff_replay_limit]
+                log_info(
+                    f"[AUTH_DIFF] Replay target selection: mode={self.mode} "
+                    f"behavior={self.effective_mode} "
+                    f"limit={auth_diff_replay_limit} prioritized={len(prioritized_urls)} "
+                    f"remaining={len(remaining_urls)} selected={len(auth_diff_target_urls)}"
+                )
+                log_info("[AUTH_DIFF_TIMING] Starting final auth diff replay")
+                auth_diff_replay_started = time.time()
+                auth_diff_findings = self._run_auth_differential_analysis(
+                    auth_diff_target_urls,
+                    request_engine=request_engine
+                )
+                auth_diff_findings, promoted_auth_count = _promote_strong_auth_findings(auth_diff_findings)
+                auth_diff_findings, suppressed_auth_count = _filter_reportable_findings(auth_diff_findings)
+                all_findings.extend(auth_diff_findings)
+                auth_diff_replay_duration = round(time.time() - auth_diff_replay_started, 2)
+                log_info(
+                    f"[AUTH_DIFF] Final replay completed in {auth_diff_replay_duration}s | "
+                    f"findings={len(auth_diff_findings)} | promotions={promoted_auth_count} | "
+                    f"suppressed={suppressed_auth_count} | compared_endpoints={self.auth_diff_compared_endpoints}"
+                )
         except Exception as e:
             log_info(f"[Auth Diff] Analysis skipped: {e}")
 
@@ -1741,7 +1837,8 @@ class ScanController:
             Stage(
                 "Enrichment",
                 20,
-                enrichment.execute
+                enrichment.execute,
+                timeout=self._adaptive_enrichment_timeout
             )
         ]
 
