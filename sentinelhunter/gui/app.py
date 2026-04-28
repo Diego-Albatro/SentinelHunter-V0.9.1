@@ -242,10 +242,10 @@ class SentinelHunterWindow(QMainWindow):
 
         root_layout.addWidget(self._header())
 
-        vertical_splitter = QSplitter(Qt.Vertical)
-        vertical_splitter.setObjectName("MainVerticalSplitter")
-        vertical_splitter.setChildrenCollapsible(False)
-        vertical_splitter.setHandleWidth(8)
+        self.main_vertical_splitter = QSplitter(Qt.Vertical)
+        self.main_vertical_splitter.setObjectName("MainVerticalSplitter")
+        self.main_vertical_splitter.setChildrenCollapsible(False)
+        self.main_vertical_splitter.setHandleWidth(8)
         horizontal_splitter = QSplitter(Qt.Horizontal)
         horizontal_splitter.setObjectName("MainHorizontalSplitter")
         horizontal_splitter.setChildrenCollapsible(False)
@@ -293,19 +293,24 @@ class SentinelHunterWindow(QMainWindow):
         self.log_output.setPlaceholderText("Runtime output will appear here when a scan or operation starts.")
         self.log_output.setMinimumHeight(118)
         self.log_output.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        log_panel = QGroupBox("Runtime Log")
-        log_panel.setMinimumHeight(150)
-        log_layout = QVBoxLayout(log_panel)
+        self.runtime_log_panel = QGroupBox("Runtime Log")
+        self.runtime_log_panel.setMinimumHeight(170)
+        self.runtime_log_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
+        log_layout = QVBoxLayout(self.runtime_log_panel)
         self._space_layout(log_layout, margins=(14, 18, 14, 14), spacing=8)
         log_layout.addWidget(self.log_output)
 
-        vertical_splitter.addWidget(horizontal_splitter)
-        vertical_splitter.addWidget(log_panel)
-        vertical_splitter.setStretchFactor(0, 4)
-        vertical_splitter.setStretchFactor(1, 1)
-        vertical_splitter.setSizes([700, 150])
+        self.main_vertical_splitter.addWidget(horizontal_splitter)
+        self.main_vertical_splitter.addWidget(self.runtime_log_panel)
+        self.main_vertical_splitter.setChildrenCollapsible(False)
+        self.main_vertical_splitter.setCollapsible(0, False)
+        self.main_vertical_splitter.setCollapsible(1, False)
+        self.main_vertical_splitter.setStretchFactor(0, 4)
+        self.main_vertical_splitter.setStretchFactor(1, 1)
+        self.main_vertical_splitter.setSizes([700, 190])
+        self.main_vertical_splitter.splitterMoved.connect(self._ensure_runtime_log_visible)
 
-        root_layout.addWidget(vertical_splitter, 1)
+        root_layout.addWidget(self.main_vertical_splitter, 1)
 
         self.status_label = QLabel("Ready")
         self.progress = QProgressBar()
@@ -321,6 +326,7 @@ class SentinelHunterWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.nav.setCurrentRow(0)
+        self._ensure_runtime_log_visible()
 
     def _header(self):
         frame = QFrame()
@@ -563,6 +569,36 @@ class SentinelHunterWindow(QMainWindow):
 
     def _set_page(self, index):
         self.stack.setCurrentIndex(index)
+        self._ensure_runtime_log_visible()
+
+    def _ensure_runtime_log_visible(self, *_args):
+        splitter = getattr(self, "main_vertical_splitter", None)
+        panel = getattr(self, "runtime_log_panel", None)
+        log_output = getattr(self, "log_output", None)
+        if splitter is None or panel is None or log_output is None:
+            return
+
+        min_runtime_height = 170
+        target_runtime_height = 190
+        panel.setMinimumHeight(min_runtime_height)
+        log_output.setMinimumHeight(100)
+        panel.setVisible(True)
+        log_output.setVisible(True)
+
+        sizes = splitter.sizes()
+        if len(sizes) < 2 or sizes[1] >= min_runtime_height:
+            return
+
+        total_height = sum(sizes) or splitter.height()
+        if total_height <= min_runtime_height:
+            total_height = min_runtime_height + 520
+        runtime_height = min(target_runtime_height, max(min_runtime_height, total_height // 3))
+        main_height = max(min_runtime_height, total_height - runtime_height)
+        was_blocked = splitter.blockSignals(True)
+        try:
+            splitter.setSizes([main_height, runtime_height])
+        finally:
+            splitter.blockSignals(was_blocked)
 
     def _new_scan_page(self):
         page = self._page("New Scan", "Workflow-first launcher over the existing scan command.")
