@@ -2,7 +2,9 @@
 
 ## Roadmap status
 
-The core engineering roadmap is complete through Phase 11. Ongoing work now splits into post-engineering execution tracks, including service delivery, first-money operations, and the separate [Key & Access Roadmap](docs/key_access_roadmap.md) for tester keys, licensing UX, and future paid access.
+The core engineering roadmap is complete through Phase 11. Current focus is now Post-Phase-11 Accuracy, Discovery & Business Logic Hardening before wider tester/customer rollout. Service delivery remains the business objective, but report trust, discovery quality, auth quality, and workflow-rule validation come first.
+
+Ongoing access and distribution work remains tracked separately in the [Key & Access Roadmap](docs/key_access_roadmap.md) for tester keys, licensing UX, and future paid access.
 
 ## 1. Current proven capabilities
 
@@ -15,7 +17,12 @@ The core engineering roadmap is complete through Phase 11. Ongoing work now spli
 - Auth findings now map to real endpoint URLs and use supported broken-access-control finding types
 - Auth report severity is split between moderate evidence (`High`) and confirmed/strong BOLA evidence (`Critical`)
 - Auth findings include richer evidence fields such as per-user status, response lengths, length delta, similarity, and auth-context validation
-- JSON and HTML report generation produce client-ready BOLA/IDOR output
+- JSON and HTML report generation produce client-ready auth/BOLA/IDOR output only when strong auth context and ownership/protected-content proof exist
+- Deep crawl/runtime budgets are bounded and no longer allowed to hang indefinitely
+- Weak auth-diff/BOLA signals are now gated to prevent client-ready false positives
+- Reports now distinguish validated auth findings from internal-review/weak evidence
+- Discovery degradation is logged when rate limits or seed-only fallback reduce coverage
+- Business logic bug scanning is not yet complete and requires workflow modeling before client-ready claims
 - Latest self-test result: 18 passed, 0 failed
 
 ## 2. Immediate business objective
@@ -154,6 +161,8 @@ These are not the immediate priority.
 - We will not chase random scanner features first
 - We will not optimize for “enterprise” cosmetics before client-deliverable value
 - We will not delay selling until the product feels perfect
+- We will not treat business logic testing as generic payload fuzzing; it requires workflow rules and safe state validation
+- We will not automate payment, coupon, refund, or account-state abuse without explicit authorization and controlled test inputs
 
 ## 7. Production readiness checklist
 
@@ -196,6 +205,10 @@ These are not the immediate priority.
 - Added Phase 9 monetization/service operations: engagement manifests, conservative review states, client handoff package discipline, executive/technical summaries, service runbooks, commercial metadata, zip export, checksums, and bundle inspection.
 - Added Phase 10 productization foundation: persistent run registry, run list/detail/filter/export/import commands, product profiles, local run index generation, conservative registry cleanup, and an internal product registry service layer for future UI/API work.
 - Added Phase 11 portable workspaces: selected/full workspace zip export, bundle-inclusive archive structure, checksum validation, safe extraction, path rehydration into new registries, workspace inspection, and tamper detection.
+- Added bounded deep crawl/runtime behavior so deep scans cannot run indefinitely.
+- Added report timestamp clarity with UTC and local generated times.
+- Added conservative auth-diff false-positive gating so weak 200/404 status deltas without ownership/protected-content proof are downgraded to manual review.
+- Added access-bypass validator foundation for conservative 401/403/404 classification and future external-tool extension.
 - Validated the pipeline with `python tools\self_test.py --target http://localhost:3000 --user-a-cookies user_a.json --user-b-cookies user_b.json`.
 - Latest validation result: `18 passed, 0 failed`.
 
@@ -210,7 +223,212 @@ SentinelHunter reaches the first-money milestone when:
 
 ## 10. Next immediate task
 
-The next task is to use the Phase 9 service-operations workflow with one real or pilot prospect: collect an authorized engagement manifest, run a safe preset-driven endpoint scan, generate a reviewed handoff package, inspect/export the bundle, deliver the primary artifact, and capture feedback for the first-money milestone.
+The next immediate task is to complete Post-Phase-11 Accuracy, Discovery & Business Logic Hardening Step 1: Discovery Recovery & Coverage Quality. After discovery quality, auth context preflight, access-bypass validation, business-logic workflow modeling, and report confidence gates are stable, the roadmap returns to the Phase 9 service-operations workflow for a real or pilot prospect.
+
+## 10A. Post-Phase-11 Accuracy, Discovery & Business Logic Hardening Roadmap
+
+### Why this track exists
+
+The core product roadmap is complete through Phase 11, but real-target validation showed that wider tester/customer rollout needs stronger discovery recovery, evidence gating, auth-context quality checks, business-logic workflow modeling, and report confidence scoring.
+
+This track does not replace the revenue roadmap. It protects it by making SentinelHunter more accurate, more honest, and more powerful before broader use.
+
+### Current observed gaps
+
+- Deep crawl can be bounded, but discovery may degrade to seed-only when the seed is rate-limited.
+- A URL cap is a maximum, not a guarantee; reports must clearly explain when coverage is limited.
+- Auth-diff/BOLA findings require strong User A/User B context validation before being client-ready.
+- 401/403/404 and 200/404 status differences can be normal authorization behavior unless protected-content or ownership proof exists.
+- API/JS endpoint discovery needs to improve so active scanning has better inputs.
+- Business logic vulnerabilities require workflow rules, state tracking, and before/after validation; they cannot be safely detected from status code changes alone.
+- Reports need a clear scan quality/confidence score.
+
+### Step 1 — Discovery Recovery & Coverage Quality
+
+Goal:
+- recover useful crawl inputs when root/seed discovery is rate-limited or degraded.
+
+Deliverables:
+- [ ] sitemap.xml discovery fallback
+- [ ] robots.txt path discovery fallback
+- [ ] www/non-www canonical variant probe
+- [ ] optional operator-provided seed list support
+- [ ] known safe public-path fallback list
+- [ ] discovery_quality field: strong / normal / degraded / seed_only
+- [ ] report metadata explaining why URL count is below cap
+- [ ] lead generation disabled when discovery is seed-only
+
+Definition of done:
+- [ ] rate-limited seed scans no longer silently look like broad coverage
+- [ ] reports clearly say when coverage is incomplete
+- [ ] at least one degraded target produces useful alternative seeds or honest seed-only output
+
+### Step 2 — Auth Context Preflight
+
+Goal:
+- prevent BOLA/auth-diff scans from running or reporting as strong unless User A and User B contexts are valid and distinct.
+
+Deliverables:
+- [ ] User A session validity check
+- [ ] User B session validity check
+- [ ] User A vs User B distinctness check
+- [ ] authenticated-page proof check
+- [ ] user-specific content marker comparison
+- [ ] auth_quality field: none / weak / partial / strong
+- [ ] BOLA workflow blocked or downgraded when auth_quality is weak
+
+Definition of done:
+- [ ] BOLA/IDOR audit cannot produce client-ready auth findings with weak or identical contexts
+- [ ] reports explain exactly why auth validation was skipped, degraded, or trusted
+
+### Step 3 — 401/403/404 Access Bypass Validator
+
+Goal:
+- build a controlled internal validator for access-control bypass candidates without blindly trusting status-code changes.
+
+Deliverables:
+- [ ] classify 401, 403, 404, 2xx/3xx, 5xx responses
+- [ ] soft-404/default-denial suppression
+- [ ] safe header/path mutation set for authorized testing only
+- [ ] verdicts: normal_auth_behavior, soft_404_or_default_error, interesting_variation, likely_access_bypass, confirmed_access_bypass
+- [ ] confirmed access bypass requires protected content or ownership proof
+- [ ] optional future extension point for external tools such as nomore403, disabled by default
+
+Definition of done:
+- [ ] 401/403/404 changes are not reported as vulnerabilities without strong proof
+- [ ] confirmed bypass findings include replayable evidence and clear suppression of false positives
+
+### Step 4 — API / JS / Parameter Discovery Upgrade
+
+Goal:
+- improve useful scan inputs before active testing.
+
+Deliverables:
+- [ ] parse inline JavaScript endpoints more reliably
+- [ ] parse hydration JSON / Next.js / React-style data blobs where present
+- [ ] extract form actions and hidden fields
+- [ ] detect API-looking paths and query templates
+- [ ] detect OpenAPI/Swagger/GraphQL hints
+- [ ] rank discovered endpoints by actionability
+- [ ] avoid aggressive crawling or scope expansion
+
+Definition of done:
+- [ ] scans produce more actionable API/parameter candidates without increasing false positives
+- [ ] active scanning spends less time on low-value pages and more time on useful surfaces
+
+### Step 5 — Business Logic Bugs Scan
+
+Goal:
+- add controlled workflow-aware testing for application rules that can be abused even when traditional technical controls appear normal.
+
+Definition:
+- A business logic bug happens when an application behaves in a way that breaks its own intended rule.
+- Example: a site allows one coupon per user, but the same user can apply it multiple times. This is discount abuse and should be treated as a business logic vulnerability only when safely proven with controlled evidence.
+
+Deliverables:
+- [ ] business_logic workflow profile
+- [ ] operator-provided rule manifest support
+- [ ] safe workflow replay engine for authorized test accounts
+- [ ] before/after state capture for workflow actions
+- [ ] idempotency/replay detection for one-time actions
+- [ ] coupon/discount reuse validation in test-safe mode
+- [ ] quantity/price tampering validation in test-safe mode
+- [ ] workflow step-order validation
+- [ ] approval/state transition validation
+- [ ] trial/plan/limit abuse validation
+- [ ] finding verdicts: expected_behavior, interesting_variation, likely_business_logic_bug, confirmed_business_logic_bug
+- [ ] client-reportable business logic findings require rule definition, controlled reproduction, and state-change proof
+- [ ] default behavior must be passive/manual-review unless a test manifest explicitly authorizes replay
+
+Definition of done:
+- [ ] SentinelHunter can model at least one simple business rule from a manifest
+- [ ] a controlled test proves or rejects one-time coupon reuse without unsafe real-world abuse
+- [ ] confirmed business logic findings include intended rule, observed violation, reproduction steps, before/after evidence, impact, and safe remediation guidance
+- [ ] weak workflow anomalies are marked internal_review, not client_reportable
+
+Safety rules:
+- [ ] no real payment abuse
+- [ ] no destructive account changes without explicit authorization
+- [ ] no production purchases or refunds unless the engagement explicitly allows test transactions
+- [ ] no brute forcing coupons, discounts, gift cards, or reward balances
+- [ ] test only with authorized accounts, staging systems, test coupons, or approved bug bounty scope
+- [ ] default mode must not perform business-logic replay automatically
+
+Example future manifest:
+
+```json
+{
+  "workflow": "coupon_reuse_check",
+  "rule": "one_coupon_use_per_user",
+  "target": "https://example.com/cart/apply-coupon",
+  "method": "POST",
+  "test_accounts": ["user_a"],
+  "safe_test_coupon": "TEST10",
+  "expected_behavior": "second_use_rejected",
+  "evidence_required": [
+    "first_use_success",
+    "second_use_rejected_or_no_discount_change",
+    "cart_total_before",
+    "cart_total_after"
+  ]
+}
+```
+
+### Step 6 — Report Quality / Confidence Scoring
+
+Goal:
+- make every report honest about coverage and confidence.
+
+Deliverables:
+- [ ] discovery_quality in JSON/HTML
+- [ ] auth_quality in JSON/HTML
+- [ ] input_quality in JSON/HTML
+- [ ] business_logic_quality in JSON/HTML
+- [ ] report_confidence: low / medium / high
+- [ ] client_ready_reason or client_ready_blockers
+- [ ] clear warning when scan is seed-only, unauthenticated, low-input, or missing business-rule manifests
+
+Definition of done:
+- [ ] clients/operators can immediately understand whether a report is strong evidence or limited reconnaissance
+- [ ] delivery_ready=false always includes clear reasons
+
+### Step 7 — Release Baseline / EXE Packaging
+
+Goal:
+- freeze a tester-safe release after accuracy hardening is validated.
+
+Deliverables:
+- [ ] stable scanner tag after Steps 1–6
+- [ ] GUI image/runtime-log fixes separated from scanner logic
+- [ ] EXE rebuild from validated source
+- [ ] smoke test for CLI EXE
+- [ ] smoke test for GUI EXE
+- [ ] sample report and delivery bundle generated from the frozen build
+
+Definition of done:
+- [ ] one tester-ready build exists
+- [ ] scanner accuracy gates are validated
+- [ ] GUI/EXE packaging does not affect core scanner behavior
+
+### What we will not do during this track
+
+- We will not add random vulnerability classes before discovery/auth/report trust are stable.
+- We will not treat 401/403/404 status changes as vulnerabilities by themselves.
+- We will not mark weak auth-diff findings as client-ready BOLA.
+- We will not claim business logic bugs without an intended-rule definition and before/after proof.
+- We will not automate coupon, checkout, refund, payment, reward, or account-state abuse without explicit authorization and safe test controls.
+- We will not mix GUI polish with scanner accuracy patches.
+- We will not ship wider tester/customer builds from an unvalidated scanner baseline.
+
+### Execution order
+
+1. Discovery Recovery & Coverage Quality
+2. Auth Context Preflight
+3. 401/403/404 Access Bypass Validator
+4. API / JS / Parameter Discovery Upgrade
+5. Business Logic Bugs Scan
+6. Report Quality / Confidence Scoring
+7. Release Baseline / EXE Packaging
 
 ## 11. Separate access roadmap
 
