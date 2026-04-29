@@ -11,6 +11,7 @@ from core.request_engine import RequestEngine
 from core.crawler import run_crawler
 from core.scope import ScopeController
 from core.auth_diff import AuthDiffSession, AuthDiffStore, analyze_auth_differences
+from core.access_bypass_validator import apply_auth_diff_false_positive_gate
 from core.result_store import ResultStore
 from core.logger import log_info
 
@@ -332,6 +333,10 @@ def _auth_validation_decision(finding):
     if not auth_context_supported:
         return False, "suppressed_noise", auth_context_reason
 
+    gated = apply_auth_diff_false_positive_gate(finding)
+    if gated.get("downgraded"):
+        return False, "needs_manual_review", "status_delta_without_ownership_proof"
+
     statuses_present = status_user_a is not None and status_user_b is not None
     statuses_differ = statuses_present and status_user_a != status_user_b
     both_success = statuses_present and 200 <= status_user_a < 300 and 200 <= status_user_b < 300
@@ -372,9 +377,12 @@ def _annotate_auth_validation(finding, status, reason):
     evidence = dict(evidence or {})
     evidence["validation_status"] = status
     evidence["validation_reason"] = reason
-    evidence["reportability"] = (
-        "client_reportable" if status == "validated" else "suppressed"
-    )
+    if status == "validated":
+        evidence["reportability"] = "client_reportable"
+    elif status == "needs_manual_review":
+        evidence["reportability"] = "internal_review"
+    else:
+        evidence["reportability"] = "suppressed"
     _write_finding_field(finding, "evidence", evidence)
 
 
@@ -485,6 +493,10 @@ def _promote_strong_auth_findings(findings):
         evidence = read_field("evidence") or {}
         if not isinstance(evidence, dict):
             evidence = {}
+
+        gated = apply_auth_diff_false_positive_gate(finding)
+        if gated.get("downgraded"):
+            continue
 
         keep, validation_status, validation_reason = _auth_validation_decision(finding)
         if (
