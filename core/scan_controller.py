@@ -1498,6 +1498,23 @@ class ScanController:
         if self.no_crawl:
             log_info("[Crawler] Disabled by user")
             discovered_urls = [self.target]
+            no_crawl_url_cap = self.max_urls_override or MODE_URL_LIMITS.get(
+                self.effective_mode,
+                MODE_URL_LIMITS["balanced"]
+            )
+            self.crawl_stats = {
+                "discovery_quality": "seed_only",
+                "discovery_degraded": True,
+                "discovery_degraded_reasons": ["crawl_disabled"],
+                "degraded_reasons": ["crawl_disabled"],
+                "discovered_url_count": 1,
+                "selected_url_count": 1,
+                "requested_url_cap": no_crawl_url_cap,
+                "seed_only": True,
+                "recovery_sources_attempted": [],
+                "recovery_urls_added": 0,
+                "coverage_warning": "crawl disabled; coverage is limited to the target URL",
+            }
             log_info("[Crawler] URLs discovered by crawler: 0")
             log_info("[Crawler] Effective URL list size: 1")
 
@@ -1641,6 +1658,48 @@ class ScanController:
         else:
             log_info(f"[ScanController] URL limit for mode '{self.mode}': {url_limit}")
         log_info(f"[ScanController] URLs selected for scan: {len(discovered_urls)}")
+
+        self.crawl_stats = dict(self.crawl_stats or {})
+        degraded_reasons = list(
+            self.crawl_stats.get("discovery_degraded_reasons")
+            or self.crawl_stats.get("degraded_reasons")
+            or []
+        )
+        seed_only = len(discovered_urls) <= 1
+        if seed_only and "seed_only" not in degraded_reasons:
+            degraded_reasons.append("seed_only")
+        if len(discovered_urls) < url_limit and degraded_reasons and "limited_url_discovery" not in degraded_reasons:
+            degraded_reasons.append("limited_url_discovery")
+
+        discovery_quality = str(self.crawl_stats.get("discovery_quality") or "").strip()
+        if seed_only:
+            discovery_quality = "seed_only"
+        elif degraded_reasons or self.crawl_stats.get("discovery_degraded"):
+            discovery_quality = "degraded"
+        elif not discovery_quality:
+            discovery_quality = "normal"
+
+        coverage_warning = str(self.crawl_stats.get("coverage_warning") or "").strip()
+        if not coverage_warning:
+            if discovery_quality == "seed_only":
+                coverage_warning = "only 1 URL discovered; coverage is seed-only"
+            elif discovery_quality == "degraded":
+                coverage_warning = "discovery degraded; URL coverage is incomplete"
+
+        self.crawl_stats.update({
+            "discovery_quality": discovery_quality,
+            "discovery_degraded": bool(degraded_reasons) or discovery_quality in ("seed_only", "degraded"),
+            "discovery_degraded_reasons": list(dict.fromkeys(degraded_reasons)),
+            "degraded_reasons": list(dict.fromkeys(degraded_reasons)),
+            "discovered_url_count": total_discovered_before_trim,
+            "selected_url_count": len(discovered_urls),
+            "requested_url_cap": url_limit,
+            "seed_only": bool(seed_only),
+            "coverage_warning": coverage_warning,
+        })
+        log_info(f"[ScanController] Discovery quality: {discovery_quality}")
+        if coverage_warning:
+            log_info(f"[ScanController] Coverage warning: {coverage_warning}")
 
         # -----------------------------------------------------
 

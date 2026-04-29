@@ -70,6 +70,20 @@ CRAWLER_TIME_CAP_SECONDS = {
     "balanced": 60.0,
     "deep": 120.0,
 }
+DISCOVERY_RECOVERY_MAX_PROBES = 6
+KNOWN_SAFE_RECOVERY_PATHS = (
+    "/",
+    "/sitemap.xml",
+    "/robots.txt",
+    "/search",
+    "/login",
+    "/account",
+    "/cart",
+    "/api",
+    "/graphql",
+    "/swagger.json",
+    "/openapi.json",
+)
 
 
 def _extract_html_links(html):
@@ -514,6 +528,110 @@ def _build_seed_fallback_urls(original_target):
 
     fallback_urls.append(_canonical_crawl_url(base))
     return _dedupe_urls(fallback_urls)
+
+
+def _origin_base_url(url):
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _same_origin_url(base_url, path):
+    base = _origin_base_url(base_url)
+    if not base:
+        return None
+    return _canonical_crawl_url(urljoin(f"{base}/", str(path or "").lstrip("/")))
+
+
+def _canonical_host_variant_url(base_url):
+    parsed = urlparse(str(base_url or ""))
+    host = str(parsed.hostname or "").lower()
+    if not host:
+        return None
+
+    if host.startswith("www."):
+        variant_host = host[4:]
+    else:
+        variant_host = f"www.{host}"
+
+    netloc = variant_host
+    if parsed.port:
+        netloc = f"{variant_host}:{parsed.port}"
+
+    return _canonical_crawl_url(urlunparse((
+        parsed.scheme or "https",
+        netloc,
+        "",
+        "",
+        "",
+        ""
+    )))
+
+
+def _extract_sitemap_urls(body, base_url, scope_controller=None):
+    urls = []
+    for match in re.finditer(r"<loc>\s*([^<\s]+)\s*</loc>", str(body or ""), re.IGNORECASE):
+        candidate_url = _canonical_crawl_url(urljoin(base_url, match.group(1).strip()))
+        if candidate_url and _scope_allows_url(candidate_url, scope_controller, base_url):
+            urls.append(candidate_url)
+    return _dedupe_urls(urls)
+
+
+def _extract_robots_urls(body, base_url, scope_controller=None):
+    urls = []
+    for raw_line in str(body or "").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+
+        key, value = line.split(":", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if not value:
+            continue
+
+        if key == "sitemap":
+            candidate_url = _canonical_crawl_url(urljoin(base_url, value))
+        elif key == "allow" and value.startswith("/"):
+            candidate_url = _canonical_crawl_url(urljoin(base_url, value))
+        else:
+            continue
+
+        if candidate_url and _scope_allows_url(candidate_url, scope_controller, base_url):
+            urls.append(candidate_url)
+
+    return _dedupe_urls(urls)
+
+
+def _classify_discovery_quality(selected_count, requested_cap, degraded_reasons, stats):
+    selected_count = max(0, int(selected_count or 0))
+    requested_cap = max(1, int(requested_cap or 1))
+    degraded_reasons = list(degraded_reasons or [])
+    stats = dict(stats or {})
+
+    if selected_count <= 1:
+        return "seed_only"
+
+    if degraded_reasons or selected_count < min(requested_cap, 3):
+        return "degraded"
+
+    useful_inputs = (
+        int(stats.get("parameterized_url_candidates", 0) or 0)
+        + int(stats.get("js_endpoint_candidates", 0) or 0)
+        + int(stats.get("script_file_candidates", 0) or 0)
+    )
+    if selected_count >= min(requested_cap, 5) and useful_inputs >= 2:
+        return "strong"
+
+    return "normal"
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except Exception:
+        return None
 
 
 def _header_value(headers, name):
@@ -1431,6 +1549,9 @@ def run_crawler(
     degraded_expansion_reasons = []
     degraded_expansion_urls_added = 0
     degraded_expansion_fetches = 0
+    recovery_sources_attempted = []
+    recovery_urls_added = 0
+    recovery_fetches = 0
 
     def refresh_observed_buckets():
         nonlocal observed_html_urls
@@ -1712,6 +1833,160 @@ def run_crawler(
     high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
     all_observed_urls = current_all_observed_urls()
 
+    def should_attempt_discovery_recovery(observed_urls):
+        if crawl_time_cap_reached:
+            return False
+        if len(observed_urls or []) >= discovery_limit:
+            return False
+        return bool(
+            seed_fetch_failure_reason
+            or fetch_failures > 0
+            or weak_seed_detected
+            or html_link_candidates == 0
+            or len(observed_urls or []) <= 1
+        )
+
+    def run_discovery_recovery(known_urls):
+        nonlocal fetch_failures
+        nonlocal recovery_urls_added
+        nonlocal recovery_fetches
+
+        known = set(known_urls or [])
+        before_count = len(known)
+
+        if len(known) >= discovery_limit:
+            return 0
+
+        log_info("[Crawler] Discovery recovery started")
+
+        def mark_source(source_name):
+            if source_name not in recovery_sources_attempted:
+                recovery_sources_attempted.append(source_name)
+                log_info(f"[Crawler] Recovery source attempted: {source_name}")
+
+        def recovery_budget_available():
+            return (
+                len(known) < discovery_limit
+                and recovery_fetches < DISCOVERY_RECOVERY_MAX_PROBES
+                and not crawl_time_budget_exhausted()
+            )
+
+        def add_recovery_url(candidate_url):
+            nonlocal recovery_urls_added
+
+            if len(known) >= discovery_limit:
+                return False
+
+            normalized_url = _canonical_crawl_url(candidate_url)
+            if not normalized_url or normalized_url in known:
+                return False
+
+            if not _scope_allows_url(normalized_url, scope_controller, explicit_target_url):
+                return False
+
+            if not is_actionable_url(normalized_url):
+                return False
+
+            path = str(urlparse(normalized_url).path or "").lower()
+            if any(token in path for token in ("/api", "/graphql", "swagger", "openapi")):
+                record_observed_url(observed_js_endpoints, normalized_url)
+            else:
+                record_observed_url(observed_html_urls, normalized_url)
+
+            known.add(normalized_url)
+            recovery_urls_added += 1
+            return True
+
+        def fetch_recovery(source_name, recovery_url):
+            nonlocal fetch_failures
+            nonlocal recovery_fetches
+
+            mark_source(source_name)
+            if not recovery_budget_available():
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                return None
+
+            try:
+                response, fetch_reason = _fetch_page(
+                    recovery_url,
+                    request_engine=request_engine,
+                    session=session,
+                    timeout=shared_timeout,
+                    max_rate_limit_retries=0
+                )
+                fetched_urls.add(recovery_url)
+                recovery_fetches += 1
+            except Exception:
+                fetch_failures += 1
+                return None
+
+            if fetch_reason and not response.get("body"):
+                fetch_failures += 1
+                return None
+
+            return response
+
+        sitemap_url = _same_origin_url(explicit_target_url, "/sitemap.xml")
+        if sitemap_url:
+            sitemap_response = fetch_recovery("sitemap.xml", sitemap_url)
+            if sitemap_response:
+                for sitemap_candidate in _extract_sitemap_urls(
+                    sitemap_response.get("body", ""),
+                    sitemap_url,
+                    scope_controller
+                ):
+                    add_recovery_url(sitemap_candidate)
+
+        robots_url = _same_origin_url(explicit_target_url, "/robots.txt")
+        if robots_url and recovery_budget_available():
+            robots_response = fetch_recovery("robots.txt", robots_url)
+            if robots_response:
+                for robots_candidate in _extract_robots_urls(
+                    robots_response.get("body", ""),
+                    robots_url,
+                    scope_controller
+                ):
+                    add_recovery_url(robots_candidate)
+
+        canonical_variant_url = _canonical_host_variant_url(explicit_target_url)
+        if canonical_variant_url and recovery_budget_available():
+            canonical_response = fetch_recovery("canonical_host_variant", canonical_variant_url)
+            if canonical_response:
+                status_code = _to_int(canonical_response.get("status_code"))
+                if status_code is not None and 200 <= status_code < 500 and status_code != 404:
+                    add_recovery_url(canonical_variant_url)
+
+        if recovery_budget_available():
+            mark_source("known_safe_paths")
+        for safe_path in KNOWN_SAFE_RECOVERY_PATHS:
+            if not recovery_budget_available():
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                break
+
+            recovery_url = _same_origin_url(explicit_target_url, safe_path)
+            if not recovery_url or recovery_url in fetched_urls:
+                continue
+
+            response = fetch_recovery("known_safe_paths", recovery_url)
+            if not response:
+                continue
+
+            status_code = _to_int(response.get("status_code"))
+            if status_code is not None and 200 <= status_code < 500 and status_code != 404:
+                add_recovery_url(recovery_url)
+
+        added = len(known) - before_count
+        log_info(f"[Crawler] Discovery recovery added {added} URLs")
+        return added
+
+    if should_attempt_discovery_recovery(all_observed_urls):
+        run_discovery_recovery(all_observed_urls)
+        refresh_observed_buckets()
+        high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
+        all_observed_urls = current_all_observed_urls()
+
     degraded_expansion_reasons = (
         []
         if crawl_time_cap_reached
@@ -1808,6 +2083,9 @@ def run_crawler(
         "degraded_expansion_reasons": list(degraded_expansion_reasons),
         "degraded_expansion_urls_added": degraded_expansion_urls_added,
         "degraded_expansion_fetches": degraded_expansion_fetches,
+        "recovery_sources_attempted": list(recovery_sources_attempted),
+        "recovery_urls_added": int(recovery_urls_added or 0),
+        "recovery_fetches": int(recovery_fetches or 0),
         "url_cap_reached": bool(url_cap_reached),
         "crawl_url_cap": crawl_url_cap,
         "crawl_time_cap_reached": bool(crawl_time_cap_reached),
@@ -1862,8 +2140,31 @@ def run_crawler(
     if len(discovered) < discovery_limit and degraded_reasons:
         degraded_reasons.add("limited_url_discovery")
 
+    seed_only = len(discovered) <= 1
+    if seed_only:
+        degraded_reasons.add("seed_only")
+
+    stats["discovered_url_count"] = len(all_observed_urls)
+    stats["selected_url_count"] = len(discovered)
+    stats["requested_url_cap"] = discovery_limit
+    stats["seed_only"] = bool(seed_only)
     stats["discovery_degraded"] = bool(degraded_reasons)
     stats["degraded_reasons"] = sorted(degraded_reasons)
+    stats["discovery_degraded_reasons"] = list(stats["degraded_reasons"])
+    stats["discovery_quality"] = _classify_discovery_quality(
+        len(discovered),
+        discovery_limit,
+        stats["degraded_reasons"],
+        stats
+    )
+    if stats["discovery_quality"] in ("seed_only", "degraded"):
+        stats["coverage_warning"] = (
+            "only 1 URL discovered; coverage is seed-only"
+            if stats["discovery_quality"] == "seed_only"
+            else "discovery degraded; URL coverage is incomplete"
+        )
+    else:
+        stats["coverage_warning"] = ""
 
     if degraded_reasons:
         log_info("[CRAWLER] DISCOVERY DEGRADED: seed unhealthy or fallback-only crawl limited URL discovery")
@@ -1874,6 +2175,10 @@ def run_crawler(
     if len(discovered) <= 1:
         log_info("[Crawler] Discovery yielded only the seed URL")
 
+    log_info(
+        f"[Crawler] Discovery quality: {stats['discovery_quality']} "
+        f"reasons={','.join(stats['degraded_reasons']) if stats['degraded_reasons'] else '-'}"
+    )
     log_info(f"[Crawler] Returning {len(discovered)} URLs to scanner")
 
     if return_stats:

@@ -940,7 +940,78 @@ def _is_auth_delivery_context(execution_context):
 def _apply_delivery_ready_context(summary, execution_context):
     if _is_auth_delivery_context(execution_context) and int(summary.get("validated_auth_findings") or 0) <= 0:
         summary["delivery_ready"] = False
+    discovery_context = _discovery_coverage_context(execution_context)
+    if discovery_context.get("discovery_quality") in ("seed_only", "degraded"):
+        summary["delivery_ready"] = False
+        summary["delivery_ready_reason"] = discovery_context.get("coverage_warning") or "limited discovery coverage"
     return summary
+
+
+def _discovery_coverage_context(execution_context):
+    context = _safe_dict(execution_context)
+    if not context:
+        return {}
+
+    reasons = context.get("discovery_degraded_reasons") or context.get("degraded_reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reason.strip() for reason in reasons.split(",") if reason.strip()]
+    elif isinstance(reasons, (list, tuple, set)):
+        reasons = [str(reason) for reason in reasons if str(reason or "").strip()]
+    else:
+        reasons = []
+
+    quality = str(context.get("discovery_quality") or "").strip().lower()
+    seed_only = bool(
+        context.get("seed_only")
+        or context.get("discovery_seed_only_fallback")
+        or quality == "seed_only"
+    )
+    degraded = bool(context.get("discovery_degraded") or reasons or quality in ("seed_only", "degraded"))
+
+    if not quality:
+        if seed_only:
+            quality = "seed_only"
+        elif degraded:
+            quality = "degraded"
+
+    selected_url_count = _first_present(context.get("selected_url_count"), context.get("urls_selected"))
+    discovered_url_count = _first_present(context.get("discovered_url_count"), context.get("urls_discovered"))
+    requested_url_cap = _first_present(context.get("requested_url_cap"), context.get("crawl_url_cap"))
+    if seed_only:
+        selected_url_count = _first_present(selected_url_count, 1)
+        discovered_url_count = _first_present(discovered_url_count, 1)
+    recovery_sources = context.get("recovery_sources_attempted") or []
+    recovery_urls_added = context.get("recovery_urls_added")
+    coverage_warning = str(context.get("coverage_warning") or "").strip()
+
+    if not any([
+        quality,
+        degraded,
+        selected_url_count is not None,
+        discovered_url_count is not None,
+        requested_url_cap is not None,
+        coverage_warning,
+    ]):
+        return {}
+
+    if not coverage_warning:
+        if quality == "seed_only":
+            coverage_warning = "only 1 URL discovered; coverage is seed-only"
+        elif quality == "degraded":
+            coverage_warning = "discovery degraded; URL coverage is incomplete"
+
+    return {
+        "discovery_quality": quality or "normal",
+        "discovery_degraded": bool(degraded),
+        "discovery_degraded_reasons": reasons,
+        "discovered_url_count": discovered_url_count,
+        "selected_url_count": selected_url_count,
+        "requested_url_cap": requested_url_cap,
+        "seed_only": bool(seed_only),
+        "recovery_sources_attempted": list(recovery_sources) if isinstance(recovery_sources, (list, tuple, set)) else recovery_sources,
+        "recovery_urls_added": recovery_urls_added,
+        "coverage_warning": coverage_warning,
+    }
 
 
 def _first_present(*values):
@@ -1578,6 +1649,7 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
     summary = _apply_delivery_ready_context(summary, execution_context)
     finding_groups = build_group_indexes(findings_dicts)
     generated_time = _generated_time_metadata()
+    discovery_context = _discovery_coverage_context(execution_context)
 
     payload = {
         "scan_id": scan_id,
@@ -1594,6 +1666,8 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
     duration_seconds = execution_context.get("scan_duration_seconds", execution_context.get("duration_seconds"))
     if duration_seconds is not None:
         payload["scan_duration_seconds"] = duration_seconds
+    if discovery_context:
+        payload.update(discovery_context)
     if execution_context:
         payload["execution_context"] = execution_context
 
@@ -1671,6 +1745,26 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
         f"<li><b>Validated auth findings</b>: {esc(summary.get('validated_auth_findings'))}</li>",
         f"<li><b>Delivery ready</b>: {esc(summary.get('delivery_ready'))}</li>",
     ])
+    discovery_context = _discovery_coverage_context(execution_context)
+    discovery_reasons = discovery_context.get("discovery_degraded_reasons") or []
+    if isinstance(discovery_reasons, (list, tuple)):
+        discovery_reasons = ", ".join(str(reason) for reason in discovery_reasons)
+    discovery_sources = discovery_context.get("recovery_sources_attempted") or []
+    if isinstance(discovery_sources, (list, tuple)):
+        discovery_sources = ", ".join(str(source) for source in discovery_sources)
+    discovery_lines = ""
+    if discovery_context:
+        discovery_lines = "".join([
+            f"<li><b>Quality</b>: {esc(discovery_context.get('discovery_quality'))}</li>",
+            f"<li><b>URLs selected</b>: {esc(discovery_context.get('selected_url_count'))}</li>",
+            f"<li><b>URL cap</b>: {esc(discovery_context.get('requested_url_cap'))}</li>",
+            f"<li><b>Discovered URLs</b>: {esc(discovery_context.get('discovered_url_count'))}</li>",
+            f"<li><b>Seed only</b>: {esc(discovery_context.get('seed_only'))}</li>",
+            f"<li><b>Recovery sources</b>: {esc(discovery_sources or '-')}</li>",
+            f"<li><b>Recovery URLs added</b>: {esc(discovery_context.get('recovery_urls_added'))}</li>",
+            f"<li><b>Warning</b>: {esc(discovery_context.get('coverage_warning') or '-')}</li>",
+            f"<li><b>Reasons</b>: {esc(discovery_reasons or '-')}</li>",
+        ])
     execution_lines = ""
     if execution_context:
         execution_items = []
@@ -1687,15 +1781,6 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
                 f"<li><b>Targeting</b>: {esc(execution_context.get('targeting'))}</li>",
                 f"<li><b>Researcher header</b>: {esc('configured' if execution_context.get('researcher_header_configured') else 'not configured')}</li>",
                 f"<li><b>Request rate ceiling</b>: {esc(execution_context.get('request_rate_limit_rps'))} rps</li>",
-            ])
-        if execution_context.get("discovery_degraded"):
-            discovery_reasons = execution_context.get("discovery_degraded_reasons") or []
-            if isinstance(discovery_reasons, (list, tuple)):
-                discovery_reasons = ", ".join(str(reason) for reason in discovery_reasons)
-            execution_items.extend([
-                f"<li><b>Discovery degraded</b>: {esc(execution_context.get('discovery_degraded'))}</li>",
-                f"<li><b>Discovery reasons</b>: {esc(discovery_reasons or '-')}</li>",
-                f"<li><b>Seed-only fallback</b>: {esc(execution_context.get('discovery_seed_only_fallback'))}</li>",
             ])
         duration_seconds = execution_context.get("scan_duration_seconds", execution_context.get("duration_seconds"))
         if duration_seconds is not None:
@@ -2102,6 +2187,8 @@ font-family: Consolas, "Courier New", monospace;
 <h3>Delivery readiness</h3>
 <ul class="summary-list">{delivery_lines}</ul>
 </div>
+
+{f'<div><h3>Discovery / Coverage</h3><ul class="summary-list">{discovery_lines}</ul></div>' if discovery_lines else ''}
 
 {f'<div><h3>Execution context</h3><ul class="summary-list">{execution_lines}</ul></div>' if execution_lines else ''}
 
