@@ -12,6 +12,7 @@ import html
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from core.reporting.finding_detail_templates import apply_finding_detail_template
 from core.report_quality import build_report_quality_context
 
 
@@ -192,31 +193,35 @@ def _mark_non_reportable_weak_auth_anomaly(finding):
 def _preferred_finding_url(finding):
     candidates = []
 
-    def add_candidate(value, priority):
+    def add_candidate(value):
         text = str(value or "").strip()
         if text:
-            candidates.append((_url_specificity_score(text), priority, text))
+            candidates.append((_url_specificity_score(text), text))
 
     evidence = _dict_field(finding, "evidence")
     evidence_summary = _dict_field(finding, "evidence_summary")
     evidence_structured = _dict_field(finding, "evidence_structured")
 
-    add_candidate(_field_value(finding, "affected_url"), 80)
-    add_candidate(_field_value(finding, "endpoint"), 70)
-    add_candidate(evidence_summary.get("affected_endpoint"), 65)
-    add_candidate(evidence_summary.get("endpoint"), 64)
-    add_candidate(evidence_structured.get("affected_endpoint"), 63)
-    add_candidate(evidence_structured.get("endpoint"), 62)
-    add_candidate(evidence.get("affected_url"), 61)
-    add_candidate(evidence.get("affected_endpoint"), 60)
-    add_candidate(evidence.get("endpoint"), 59)
-    add_candidate(evidence.get("url"), 58)
-    add_candidate(_field_value(finding, "url"), 50)
+    add_candidate(_field_value(finding, "affected_url"))
+    add_candidate(_field_value(finding, "url"))
+    add_candidate(_field_value(finding, "endpoint"))
+    add_candidate(evidence_structured.get("affected_endpoint"))
+    add_candidate(evidence_structured.get("endpoint"))
+    add_candidate(evidence_summary.get("affected_endpoint"))
+    add_candidate(evidence_summary.get("endpoint"))
+    add_candidate(evidence.get("affected_url"))
+    add_candidate(evidence.get("affected_endpoint"))
+    add_candidate(evidence.get("endpoint"))
+    add_candidate(evidence.get("url"))
 
     if not candidates:
         return ""
 
-    return max(candidates, key=lambda item: (item[0], item[1]))[2]
+    for specificity, text in candidates:
+        if specificity[0] > 0 or specificity[2] > 0:
+            return text
+
+    return candidates[0][1]
 
 
 def _finding_to_dict(f):
@@ -1276,6 +1281,9 @@ def _apply_delivery_evidence_context(finding):
         if value not in (None, "")
     }
 
+    if endpoint:
+        finding["url"] = endpoint
+        finding["affected_url"] = endpoint
     finding["evidence_summary"] = _redact_sensitive(evidence_summary, "evidence_summary")
     if evidence_structured:
         finding["evidence_structured"] = _redact_sensitive(evidence_structured, "evidence_structured")
@@ -1451,7 +1459,7 @@ def _tested_value_for_finding(finding):
 
 
 def _canonical_endpoint_for_delivery_key(finding):
-    endpoint = str(finding.get("affected_url") or finding.get("url") or finding.get("endpoint") or "").strip()
+    endpoint = str(_preferred_finding_url(finding) or "").strip()
     if not endpoint:
         return ""
 
@@ -1545,6 +1553,11 @@ def _merge_duplicate_delivery_finding(existing, candidate):
         evidence_summary["consolidated_affected_endpoints"] = sorted(urls)
 
     winner["evidence_summary"] = evidence_summary
+    preferred_url = _preferred_finding_url(winner)
+    if preferred_url:
+        winner["url"] = preferred_url
+        winner["affected_url"] = preferred_url
+        evidence_summary["affected_endpoint"] = preferred_url
     return winner
 
 
@@ -1563,6 +1576,7 @@ def _prepare_delivery_findings(findings_dicts, bounty_mode=False):
     prepared = []
     for finding in findings_dicts:
         _apply_delivery_evidence_context(finding)
+        finding = apply_finding_detail_template(finding)
         _apply_delivery_remediation(finding)
         if bounty_mode:
             _apply_bounty_poc_context(finding)
