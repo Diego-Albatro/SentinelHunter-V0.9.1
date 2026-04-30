@@ -1000,16 +1000,46 @@ def _scan_execution_context(args, license_context=None):
 
 def _crawl_execution_context(workflow_context):
     crawl_stats = dict((workflow_context or {}).get("crawl_stats") or {})
-    if not crawl_stats.get("discovery_degraded"):
+    if not crawl_stats:
         return None
 
-    return {
-        "discovery_degraded": True,
-        "discovery_degraded_reasons": list(crawl_stats.get("degraded_reasons") or []),
-        "discovery_failure_reason": crawl_stats.get("seed_fetch_failure_reason"),
-        "discovery_seed_only_fallback": bool(crawl_stats.get("seed_only_fallback")),
-        "discovery_seed_rate_limited": bool(crawl_stats.get("seed_rate_limited")),
-    }
+    context = {}
+    for key in (
+        "discovery_quality",
+        "discovered_url_count",
+        "selected_url_count",
+        "requested_url_cap",
+        "seed_only",
+        "recovery_sources_attempted",
+        "recovery_urls_added",
+        "coverage_warning",
+    ):
+        if crawl_stats.get(key) is not None:
+            context[key] = crawl_stats.get(key)
+
+    if crawl_stats.get("discovery_degraded"):
+        context.update({
+            "discovery_degraded": True,
+            "discovery_degraded_reasons": list(crawl_stats.get("degraded_reasons") or []),
+            "discovery_failure_reason": crawl_stats.get("seed_fetch_failure_reason"),
+            "discovery_seed_only_fallback": bool(crawl_stats.get("seed_only_fallback")),
+            "discovery_seed_rate_limited": bool(crawl_stats.get("seed_rate_limited")),
+        })
+
+    return context or None
+
+
+def _auth_preflight_execution_context(workflow_context):
+    preflight_result = (workflow_context or {}).get("auth_preflight_result")
+    if not isinstance(preflight_result, dict) or not preflight_result:
+        return None
+
+    try:
+        from core.auth_context_preflight import auth_preflight_fields
+    except Exception:
+        return None
+
+    return auth_preflight_fields(preflight_result)
 
 
 def build_scan_context_label(auth_headers=None, auth_cookies=None, auth_label=None):
@@ -1204,6 +1234,7 @@ def run_scan(
         "auth_diff_compared_endpoints": int(
             getattr(controller, "auth_diff_compared_endpoints", 0) or 0
         ),
+        "auth_preflight_result": dict(getattr(controller, "auth_preflight_result", {}) or {}),
         "controlled_execution": bool(getattr(controller, "controlled_execution", False)),
         "bounty_mode": bool(getattr(controller, "bounty_mode", False)),
         "bounty_context": dict(getattr(controller, "bounty_context", {}) or {}),
@@ -4253,6 +4284,10 @@ def main():
             if crawl_execution_context:
                 execution_context = dict(execution_context or {})
                 execution_context.update(crawl_execution_context)
+            auth_preflight_execution_context = _auth_preflight_execution_context(workflow_context)
+            if auth_preflight_execution_context:
+                execution_context = dict(execution_context or {})
+                execution_context.update(auth_preflight_execution_context)
             if "json" in report_formats:
                 json_path = write_json_report(
                     out_dir=args.out_dir,

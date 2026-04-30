@@ -12,8 +12,20 @@ import re
 import random
 import time
 
+from core.api_js_discovery import (
+    candidate_actionability_metadata as api_candidate_actionability_metadata,
+    coerce_response_text,
+    extract_api_hint_urls,
+    extract_endpoints_from_hydration,
+    extract_endpoints_from_js,
+    extract_form_discovery,
+    extract_script_srcs,
+    is_static_asset_url,
+    merge_actionability_metadata,
+    rank_discovery_candidates,
+    select_script_sources_for_endpoint_discovery,
+)
 from core.logger import log_info
-from core.js_endpoint_extractor import JSEndpointExtractor
 from core.js_param_miner import JSParamMiner
 from core.request_engine import DEFAULT_BROWSER_HEADERS
 
@@ -27,7 +39,8 @@ STATIC_PATH_EXTENSIONS = (
     ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp",
     ".ico", ".woff", ".woff2", ".ttf", ".eot",
     ".mp4", ".mp3", ".avi", ".mov", ".webm",
-    ".pdf", ".zip", ".rar", ".7z"
+    ".pdf", ".zip", ".rar", ".7z", ".css", ".map",
+    ".bmp", ".avif", ".wasm"
 )
 CRAWLER_HEADERS = dict(DEFAULT_BROWSER_HEADERS)
 SEED_JITTER_MIN_SECONDS = 0.2
@@ -42,7 +55,12 @@ IMPORTANT_DISCOVERY_KEYWORDS = (
     "/account",
     "/cart",
     "/admin",
-    "/user"
+    "/user",
+    "/users",
+    "/rest",
+    "/graphql",
+    "swagger",
+    "openapi",
 )
 GARBAGE_PARAM_HINTS = (
     "innerhtml", "outerhtml", "style", "class",
@@ -56,10 +74,7 @@ IMPORTANT_PARAMS = (
     "search", "q", "query", "email",
     "file", "path", "page", "lang"
 )
-JS_QUOTED_URL_RE = re.compile(
-    r"""["']((?:https?://|/)[^"'<>{}\s\\]{2,500})["']""",
-    re.IGNORECASE
-)
+EXTERNAL_JS_FETCH_MAX_PER_PAGE = 3
 DEGRADED_EXPANSION_LOW_UNIQUE_THRESHOLD = 8
 DEGRADED_EXPANSION_MAX_FETCHES = 4
 DEGRADED_EXPANSION_QUEUE_CAP = 12
@@ -83,6 +98,8 @@ KNOWN_SAFE_RECOVERY_PATHS = (
     "/graphql",
     "/swagger.json",
     "/openapi.json",
+    "/api-docs",
+    "/swagger-ui",
 )
 
 
@@ -326,40 +343,32 @@ def _script_source_allowed(script_url, page_url, scope_controller):
     )
 
 
+def _is_low_value_static_url(url):
+    return is_static_asset_url(url) or str(urlparse(str(url or "")).path or "").lower().endswith(".js")
+
+
 def _extract_safe_js_urls(js_content, base_url, scope_controller=None):
-    candidates = []
+    return extract_endpoints_from_js(js_content, base_url)
 
-    try:
-        candidates.extend(JSEndpointExtractor.extract(js_content, base_url))
-    except Exception:
-        pass
 
-    for match in JS_QUOTED_URL_RE.finditer(str(js_content or "")):
-        candidates.append(match.group(1))
+def _extract_hydration_endpoint_urls(html, base_url, scope_controller=None):
+    return extract_endpoints_from_hydration(html, base_url)
 
-    safe_urls = []
-    seen_urls = set()
 
-    for candidate_url in candidates:
-        normalized_url = _canonical_crawl_url(urljoin(base_url, str(candidate_url or "").strip()))
-        parsed = urlparse(str(normalized_url or ""))
+def _extract_api_hint_urls(text, base_url, scope_controller=None):
+    return extract_api_hint_urls(text, base_url)
 
-        if parsed.scheme not in ("http", "https"):
-            continue
 
-        if not is_actionable_url(normalized_url):
-            continue
+def _candidate_actionability_metadata(url, source=None, extra_metadata=None):
+    return api_candidate_actionability_metadata(url, source=source, extra_metadata=extra_metadata)
 
-        if not _scope_allows_url(normalized_url, scope_controller, base_url):
-            continue
 
-        if normalized_url in seen_urls:
-            continue
+def _merge_actionability_metadata(existing, incoming):
+    return merge_actionability_metadata(existing, incoming)
 
-        seen_urls.add(normalized_url)
-        safe_urls.append(normalized_url)
 
-    return safe_urls
+def _rank_actionable_candidates(urls, metadata_by_url=None):
+    return rank_discovery_candidates(urls, metadata_by_url)
 
 
 def _filter_actionable_bucket(urls):
@@ -460,20 +469,25 @@ def _build_final_selection(
     observed_js_endpoints,
     observed_js_script_urls,
     weak_seed_fallback_urls,
-    max_urls
+    max_urls,
+    actionability_metadata_by_url=None
 ):
     max_final_urls = max(1, int(max_urls or 20))
     target_has_query = bool(urlparse(str(explicit_target_url or "")).query)
     high_signal_param_urls, neutral_param_urls, low_signal_param_urls = _bucket_parameter_urls(observed_param_urls)
+    ranked_candidates, _rank_counts = _rank_actionable_candidates(
+        list(observed_form_urls or [])
+        + list(high_signal_param_urls or [])
+        + list(observed_js_endpoints or [])
+        + list(neutral_param_urls or [])
+        + list(observed_html_urls or [])
+        + list(observed_js_script_urls or [])
+        + list(low_signal_param_urls or []),
+        actionability_metadata_by_url,
+    )
 
     prioritized_urls = [explicit_target_url]
-    prioritized_urls += list(observed_form_urls or [])
-    prioritized_urls += list(high_signal_param_urls or [])
-    prioritized_urls += list(observed_html_urls or [])
-    prioritized_urls += list(observed_js_endpoints or [])
-    prioritized_urls += list(observed_js_script_urls or [])
-    prioritized_urls += list(neutral_param_urls or [])
-    prioritized_urls += list(low_signal_param_urls or [])
+    prioritized_urls += ranked_candidates
     prioritized_urls += list(weak_seed_fallback_urls or [])
 
     final_urls = []
@@ -771,16 +785,26 @@ def _normalize_fetch_response(response, fallback_url):
         return {
             "status_code": getattr(response, "status_code", None),
             "headers": dict(getattr(response, "headers", {}) or {}),
-            "body": str(getattr(response, "text", "") or ""),
+            "body": coerce_response_text(response),
             "url": str(getattr(response, "url", fallback_url) or fallback_url),
             "error": None,
             "elapsed": getattr(response, "elapsed", None)
         }
 
+    if isinstance(response, (str, bytes, tuple, list)):
+        return {
+            "status_code": 200,
+            "headers": {},
+            "body": coerce_response_text(response),
+            "url": fallback_url,
+            "error": None,
+            "elapsed": None
+        }
+
     return {
         "status_code": response.get("status_code"),
         "headers": dict(response.get("headers", {}) or {}),
-        "body": str(response.get("body", "") or ""),
+        "body": coerce_response_text(response),
         "url": str(response.get("url", fallback_url) or fallback_url),
         "error": response.get("error"),
         "elapsed": response.get("elapsed")
@@ -972,6 +996,18 @@ def run_crawler(
     }
     inline_script_sources = []
     js_script_sources = []
+    actionability_metadata_by_url = {}
+    inline_endpoint_candidates_seen = set()
+    hydration_endpoint_candidates_seen = set()
+    external_script_files_found_seen = set()
+    external_script_files_queued_seen = set()
+    external_script_endpoint_candidates_seen = set()
+    form_action_candidates_seen = set()
+    hidden_field_candidates_seen = set()
+    external_script_fetch_attempted = 0
+    external_script_fetch_succeeded = 0
+    external_script_bytes_analyzed = 0
+    external_script_files_skipped = 0
 
     def crawl_elapsed_seconds():
         return max(0.0, time.monotonic() - crawl_started_at)
@@ -1011,7 +1047,7 @@ def run_crawler(
     def crawl_url_budget_exhausted(include_queue=False):
         return url_cap_reached or crawl_budget_count(include_queue=include_queue) >= crawl_url_cap
 
-    def record_observed_url(bucket, candidate_url):
+    def record_observed_url(bucket, candidate_url, source=None, extra_metadata=None):
         normalized_url = _canonical_crawl_url(candidate_url)
         if not normalized_url:
             return
@@ -1021,6 +1057,16 @@ def run_crawler(
 
         if urlparse(normalized_url).query and normalized_url not in observed_param_urls:
             observed_param_urls.append(normalized_url)
+
+        metadata = _candidate_actionability_metadata(
+            normalized_url,
+            source=source,
+            extra_metadata=extra_metadata,
+        )
+        actionability_metadata_by_url[normalized_url] = _merge_actionability_metadata(
+            actionability_metadata_by_url.get(normalized_url),
+            metadata,
+        )
 
     def enqueue_candidate(candidate_url, current_depth, source, reference_url=None):
         nonlocal html_link_candidates
@@ -1233,71 +1279,108 @@ def run_crawler(
                 break
             queued_url = enqueue_candidate(href, current_depth, "html")
             if queued_url:
-                record_observed_url(observed_html_urls, queued_url)
+                record_observed_url(observed_html_urls, queued_url, source="html")
 
-        form_actions = []
+        parsed_forms = []
         if soup is not None:
-            form_actions = [
-                str(form.get("action") or "").strip()
-                for form in soup.find_all("form")
-                if str(form.get("action") or "").strip()
-            ]
+            try:
+                parsed_forms = extract_form_discovery(html, page_url)
+            except Exception:
+                parsed_forms = []
 
-        for action in form_actions:
+        for form in parsed_forms:
             if crawl_time_budget_exhausted():
                 log_time_cap_once()
                 break
             if crawl_url_budget_exhausted(include_queue=True):
                 log_url_cap_once()
                 break
-            queued_url = enqueue_candidate(action, current_depth, "html")
+            action_url = _canonical_crawl_url(form.get("action") or page_url)
+            queued_url = enqueue_candidate(action_url, current_depth, "html")
             if queued_url:
-                record_observed_url(observed_form_urls, queued_url)
+                form_action_candidates_seen.add(queued_url)
+                for hidden in list(form.get("hidden_fields") or []):
+                    hidden_name = str(hidden.get("name") or "").strip()
+                    if hidden_name:
+                        hidden_field_candidates_seen.add((queued_url, hidden_name))
 
-        if soup is not None:
-            for form in soup.find_all("form"):
-                action = str(form.get("action") or "").strip() or url
-                action_url = _canonical_crawl_url(urljoin(url, action))
-                form_inputs = []
-                seen_form_inputs = set()
+                record_observed_url(
+                    observed_form_urls,
+                    queued_url,
+                    source="form_action",
+                    extra_metadata=form,
+                )
 
-                for field in form.find_all(["input", "textarea", "select"]):
-                    input_name = str(field.get("name") or "").strip()
-                    if not input_name or input_name in seen_form_inputs:
-                        continue
+        for form in parsed_forms:
+            action_url = _canonical_crawl_url(form.get("action") or page_url)
+            form_inputs = []
+            seen_form_inputs = set()
 
-                    seen_form_inputs.add(input_name)
-                    form_inputs.append(input_name)
+            for input_name in list(form.get("params") or []) + list(form.get("action_params") or []):
+                input_name = str(input_name or "").strip()
+                if not input_name or input_name in seen_form_inputs:
+                    continue
+                seen_form_inputs.add(input_name)
+                form_inputs.append(input_name)
 
-                for input_name in form_inputs:
-                    if crawl_time_budget_exhausted():
-                        log_time_cap_once()
-                        break
-                    if crawl_url_budget_exhausted(include_queue=True):
-                        log_url_cap_once()
-                        break
-                    if not _is_realistic_param_name(input_name):
-                        continue
+            for input_name in form_inputs:
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                    break
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    break
+                if not _is_realistic_param_name(input_name):
+                    continue
 
-                    generated_url = _build_param_url(action_url, input_name)
-                    if not generated_url or generated_url in observed_param_urls:
-                        continue
+                generated_url = _build_param_url(action_url, input_name)
+                if not generated_url or generated_url in observed_param_urls:
+                    continue
 
-                    record_observed_url(observed_param_urls, generated_url)
-                    enqueue_candidate(generated_url, current_depth, "html")
+                queued_url = enqueue_candidate(generated_url, current_depth, "html")
+                if queued_url:
+                    record_observed_url(
+                        observed_param_urls,
+                        queued_url,
+                        source="form_action",
+                        extra_metadata=form,
+                    )
 
         # ----------------------------------
         # JavaScript endpoint discovery from inline HTML
         # ----------------------------------
-        js_urls = re.findall(
-            r'["\'](\/[a-zA-Z0-9_\-\/\.]+\?(?:[a-zA-Z0-9_\-]+=)?)',
-            html
-        )
+        js_urls = _extract_safe_js_urls(html, page_url, scope_controller)
 
         for js_url in js_urls:
             queued_url = enqueue_candidate(js_url, current_depth, "js_url")
             if queued_url:
-                record_observed_url(observed_js_endpoints, queued_url)
+                inline_endpoint_candidates_seen.add(queued_url)
+                record_observed_url(observed_js_endpoints, queued_url, source="js_endpoint")
+
+        hydration_urls = _extract_hydration_endpoint_urls(html, page_url, scope_controller)
+        for hydration_url in hydration_urls:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                break
+            queued_url = enqueue_candidate(hydration_url, current_depth, "js_endpoint")
+            if queued_url:
+                hydration_endpoint_candidates_seen.add(queued_url)
+                record_observed_url(observed_js_endpoints, queued_url, source="js_endpoint")
+
+        api_hint_urls = _extract_api_hint_urls(html, page_url, scope_controller)
+        for api_hint_url in api_hint_urls:
+            if crawl_time_budget_exhausted():
+                log_time_cap_once()
+                break
+            if crawl_url_budget_exhausted(include_queue=True):
+                log_url_cap_once()
+                break
+            queued_url = enqueue_candidate(api_hint_url, current_depth, "js_endpoint")
+            if queued_url:
+                record_observed_url(observed_js_endpoints, queued_url, source="api_hint")
 
         # ----------------------------------
         # Inline <script> endpoint extraction
@@ -1328,10 +1411,7 @@ def run_crawler(
             inline_js_extraction_ran = True
             inline_script_sources.append((page_url, script_content))
 
-            try:
-                endpoints = JSEndpointExtractor.extract(script_content, page_url)
-            except Exception:
-                continue
+            endpoints = _extract_safe_js_urls(script_content, page_url, scope_controller)
 
             if endpoints:
                 log_info(f"[Crawler] JS endpoints discovered: {len(endpoints)}")
@@ -1346,7 +1426,19 @@ def run_crawler(
                     break
                 queued_url = enqueue_candidate(endpoint, current_depth, "js_endpoint")
                 if queued_url:
-                    record_observed_url(observed_js_endpoints, queued_url)
+                    inline_endpoint_candidates_seen.add(queued_url)
+                    record_observed_url(observed_js_endpoints, queued_url, source="js_endpoint")
+
+            for api_hint_url in _extract_api_hint_urls(script_content, page_url, scope_controller):
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                    break
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    break
+                queued_url = enqueue_candidate(api_hint_url, current_depth, "js_endpoint")
+                if queued_url:
+                    record_observed_url(observed_js_endpoints, queued_url, source="api_hint")
 
         if inline_js_extraction_ran and inline_js_endpoint_total == 0:
             log_info("[Crawler] Inline JS extraction ran but produced 0 endpoints")
@@ -1355,6 +1447,12 @@ def run_crawler(
         # JavaScript file discovery
         # ----------------------------------
         script_tags = external_script_tags
+        discovered_external_script_urls = extract_script_srcs(html, page_url)
+        external_script_files_found_seen.update(discovered_external_script_urls)
+        external_script_urls = select_script_sources_for_endpoint_discovery(
+            discovered_external_script_urls,
+            EXTERNAL_JS_FETCH_MAX_PER_PAGE,
+        )
         js_file_fetches_ran = False
         js_file_endpoint_total = 0
         same_origin_script_queue_count = 0
@@ -1366,7 +1464,7 @@ def run_crawler(
             "invalid_scheme": 0,
         }
 
-        for script in script_tags:
+        for js_file_url in external_script_urls:
             if crawl_time_budget_exhausted():
                 log_time_cap_once()
                 break
@@ -1374,43 +1472,27 @@ def run_crawler(
                 log_url_cap_once()
                 break
 
-            src = str(script.get("src") or "").strip()
-            if not src:
-                skipped_script_reasons["missing_src"] += 1
-                continue
-
-            base_url = page_url
-            script_url = urljoin(base_url, src.strip())
-            parsed_script = urlparse(script_url)
-
-            if parsed_script.scheme and parsed_script.scheme not in ["http", "https"]:
-                skipped_script_reasons["invalid_scheme"] += 1
-                continue
-
-            same_site = _script_source_allowed(script_url, base_url, scope_controller)
-
-            if not same_site:
-                skipped_script_reasons["third_party"] += 1
-                continue
-
-            js_file_url = _canonical_crawl_url(script_url)
             parsed_js_file = urlparse(js_file_url)
 
-            if not _script_source_allowed(js_file_url, base_url, scope_controller):
-                skipped_script_reasons["out_of_scope"] += 1
+            if not _scope_allows_url(js_file_url, scope_controller, page_url):
+                origin_filtered += 1
+                external_script_files_skipped += 1
                 continue
 
             if js_file_url in processed_script_files:
                 skipped_script_reasons["duplicate"] += 1
+                external_script_files_skipped += 1
                 continue
 
             processed_script_files.add(js_file_url)
             same_origin_script_queue_count += 1
+            external_script_files_queued_seen.add(js_file_url)
             script_file_candidates += 1
-            record_observed_url(observed_js_script_urls, js_file_url)
+            record_observed_url(observed_js_script_urls, js_file_url, source="script_file")
             if js_file_url not in visited and not any(q[0] == js_file_url for q in queue):
                 if crawl_url_budget_exhausted(include_queue=True):
                     log_url_cap_once()
+                    external_script_files_skipped += 1
                     continue
                 if parsed_js_file.query:
                     parameterized_url_candidates += 1
@@ -1419,14 +1501,11 @@ def run_crawler(
                     queue.append((js_file_url, current_depth + 1))
             js_file_fetches_ran = True
 
-            if crawl_url_budget_exhausted(include_queue=True):
-                log_url_cap_once()
-                continue
-
             # ----------------------------------
             # Extract hidden endpoints from JS file
             # ----------------------------------
             try:
+                external_script_fetch_attempted += 1
                 js_response, js_fetch_reason = _fetch_page(
                     js_file_url,
                     request_engine=request_engine,
@@ -1435,21 +1514,23 @@ def run_crawler(
                 )
                 fetched_urls.add(js_file_url)
             except Exception:
+                external_script_files_skipped += 1
                 continue
 
-            if js_fetch_reason and not js_response.get("body"):
+            js_content = coerce_response_text(js_response)
+            if js_fetch_reason and not js_content:
+                external_script_files_skipped += 1
                 continue
 
-            try:
-                js_content = js_response.get("body", "")
-            except Exception:
+            if not js_content:
+                external_script_files_skipped += 1
                 continue
+
+            external_script_fetch_succeeded += 1
+            external_script_bytes_analyzed += len(js_content.encode("utf-8", errors="ignore"))
             js_script_sources.append((page_url, js_file_url, js_content))
 
-            try:
-                js_endpoints = JSEndpointExtractor.extract(js_content, js_file_url)
-            except Exception:
-                js_endpoints = []
+            js_endpoints = _extract_safe_js_urls(js_content, page_url, scope_controller)
 
             if js_endpoints:
                 log_info(f"[Crawler] JS endpoints discovered: {len(js_endpoints)}")
@@ -1462,9 +1543,21 @@ def run_crawler(
                 if crawl_url_budget_exhausted(include_queue=True):
                     log_url_cap_once()
                     break
-                queued_url = enqueue_candidate(urljoin(js_file_url, endpoint), current_depth, "js_endpoint")
+                queued_url = enqueue_candidate(endpoint, current_depth, "js_endpoint")
                 if queued_url:
-                    record_observed_url(observed_js_endpoints, queued_url)
+                    external_script_endpoint_candidates_seen.add(queued_url)
+                    record_observed_url(observed_js_endpoints, queued_url, source="js_endpoint")
+
+            for api_hint_url in _extract_api_hint_urls(js_content, page_url, scope_controller):
+                if crawl_time_budget_exhausted():
+                    log_time_cap_once()
+                    break
+                if crawl_url_budget_exhausted(include_queue=True):
+                    log_url_cap_once()
+                    break
+                queued_url = enqueue_candidate(api_hint_url, current_depth, "js_endpoint")
+                if queued_url:
+                    record_observed_url(observed_js_endpoints, queued_url, source="api_hint")
 
             # ----------------------------------
             # JS Parameter Mining
@@ -1484,21 +1577,20 @@ def run_crawler(
                         if not _is_realistic_param_name(param):
                             continue
 
-                        generated_url = _build_param_url(base_url, param)
+                        generated_url = _build_param_url(page_url, param)
                         if not generated_url or generated_url in observed_param_urls:
                             continue
 
-                        record_observed_url(observed_param_urls, generated_url)
-                        enqueue_candidate(generated_url, current_depth, "js_url")
+                        queued_url = enqueue_candidate(generated_url, current_depth, "js_url")
+                        if queued_url:
+                            record_observed_url(observed_param_urls, queued_url, source="js_url")
             except Exception:
                 pass
 
         for skip_reason, skip_count in skipped_script_reasons.items():
             script_skip_totals[skip_reason] += skip_count
 
-        if same_origin_script_queue_count:
-            log_info(f"[Crawler] Queued same-origin script files: {same_origin_script_queue_count}")
-        elif script_tags and not js_file_fetches_ran:
+        if script_tags and not js_file_fetches_ran:
             log_info(
                 "[Crawler] External script tags found but no same-origin script files were queued "
                 f"(third_party={skipped_script_reasons['third_party']} "
@@ -1677,7 +1769,7 @@ def run_crawler(
                 duplicate_collapses += 1
                 return False
 
-            record_observed_url(bucket, normalized_url)
+            record_observed_url(bucket, normalized_url, source=source)
             known.add(normalized_url)
             added_count += 1
 
@@ -1781,25 +1873,29 @@ def run_crawler(
 
             scripts = soup.find_all("script") if soup is not None else []
             inline_scripts = [script for script in scripts if not script.get("src")]
-            external_scripts = [script for script in scripts if script.get("src")]
+            discovered_external_script_urls = extract_script_srcs(html, page_url)
+            external_script_files_found_seen.update(discovered_external_script_urls)
+            external_script_urls = select_script_sources_for_endpoint_discovery(
+                discovered_external_script_urls,
+                EXTERNAL_JS_FETCH_MAX_PER_PAGE,
+            )
 
             for script in inline_scripts:
                 script_content = script.string or script.get_text("\n", strip=True)
                 if not script_content:
                     continue
                 for js_url in _extract_safe_js_urls(script_content, page_url, scope_controller):
-                    add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+                    if add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url):
+                        inline_endpoint_candidates_seen.add(js_url)
+                for api_hint_url in _extract_api_hint_urls(script_content, page_url, scope_controller):
+                    add_observed(observed_js_endpoints, api_hint_url, "api_hint", page_url)
 
-            for script in external_scripts:
-                src = str(script.get("src") or "").strip()
-                if not src:
-                    continue
+            for hydration_url in _extract_hydration_endpoint_urls(html, page_url, scope_controller):
+                if add_observed(observed_js_endpoints, hydration_url, "js_endpoint", page_url):
+                    hydration_endpoint_candidates_seen.add(hydration_url)
 
-                script_url = _canonical_crawl_url(urljoin(page_url, src))
-                if not _script_source_allowed(script_url, page_url, scope_controller):
-                    origin_filtered += 1
-                    continue
-
+            for script_url in external_script_urls:
+                external_script_files_queued_seen.add(script_url)
                 add_observed(observed_js_script_urls, script_url, "script_file", page_url)
 
                 if fetch_count >= fetch_budget or script_url in fetched_urls:
@@ -1819,13 +1915,16 @@ def run_crawler(
                     fetch_failures += 1
                     continue
 
-                if js_fetch_reason and not js_response.get("body"):
+                js_content = coerce_response_text(js_response)
+                if js_fetch_reason and not js_content:
                     fetch_failures += 1
                     continue
 
-                js_content = str(js_response.get("body", "") or "")
                 for js_url in _extract_safe_js_urls(js_content, page_url, scope_controller):
-                    add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url)
+                    if add_observed(observed_js_endpoints, js_url, "js_endpoint", page_url):
+                        external_script_endpoint_candidates_seen.add(js_url)
+                for api_hint_url in _extract_api_hint_urls(js_content, page_url, scope_controller):
+                    add_observed(observed_js_endpoints, api_hint_url, "api_hint", page_url)
 
         return added_count, fetch_count
 
@@ -1889,9 +1988,9 @@ def run_crawler(
 
             path = str(urlparse(normalized_url).path or "").lower()
             if any(token in path for token in ("/api", "/graphql", "swagger", "openapi")):
-                record_observed_url(observed_js_endpoints, normalized_url)
+                record_observed_url(observed_js_endpoints, normalized_url, source="api_hint")
             else:
-                record_observed_url(observed_html_urls, normalized_url)
+                record_observed_url(observed_html_urls, normalized_url, source="html")
 
             known.add(normalized_url)
             recovery_urls_added += 1
@@ -2014,6 +2113,43 @@ def run_crawler(
             f"(accepted={degraded_expansion_urls_added}, fetches={degraded_expansion_fetches})"
         )
 
+    _ranked_actionable_urls, ranked_actionability_counts = _rank_actionable_candidates(
+        all_observed_urls,
+        actionability_metadata_by_url,
+    )
+    api_like_candidate_count = sum(
+        1
+        for candidate_url in all_observed_urls
+        if _candidate_actionability_metadata(
+            candidate_url,
+            extra_metadata=actionability_metadata_by_url.get(candidate_url),
+        ).get("api_like")
+    )
+
+    log_info(f"[JS] Inline endpoint candidates discovered: {len(inline_endpoint_candidates_seen)}")
+    log_info(f"[JS] Hydration endpoints discovered: {len(hydration_endpoint_candidates_seen)}")
+    log_info(f"[JS] External same-origin script files found: {len(external_script_files_found_seen)}")
+    log_info(f"[JS] External same-origin script files queued: {len(external_script_files_queued_seen)}")
+    log_info(f"[JS] External script fetch attempted: {external_script_fetch_attempted}")
+    log_info(f"[JS] External script fetch succeeded: {external_script_fetch_succeeded}")
+    log_info(f"[JS] External script bytes analyzed: {external_script_bytes_analyzed}")
+    log_info(f"[JS] External script files skipped: {external_script_files_skipped}")
+    log_info(
+        "[JS] External script endpoint candidates discovered: "
+        f"{len(external_script_endpoint_candidates_seen)}"
+    )
+    log_info(
+        f"[Forms] Form actions discovered: {len(form_action_candidates_seen)} | "
+        f"hidden fields: {len(hidden_field_candidates_seen)}"
+    )
+    log_info(f"[API Discovery] API-like candidates discovered: {api_like_candidate_count}")
+    log_info(
+        "[API Discovery] Ranked actionable candidates: "
+        f"high={ranked_actionability_counts.get('high', 0)} "
+        f"medium={ranked_actionability_counts.get('medium', 0)} "
+        f"low={ranked_actionability_counts.get('low', 0)}"
+    )
+
     log_info(f"[Crawler] Filtered actionable URLs: {len(all_observed_urls)}/{len(_dedupe_urls(discovered))}")
     log_info(
         f"[Crawler] Observed discovery buckets: html={len(observed_html_urls)} "
@@ -2037,7 +2173,8 @@ def run_crawler(
         observed_js_endpoints,
         observed_js_script_urls,
         weak_seed_fallback_urls if weak_seed_detected else [],
-        max_urls
+        max_urls,
+        actionability_metadata_by_url
     )
 
     if retained_fallback_count:
@@ -2090,6 +2227,19 @@ def run_crawler(
         "crawl_url_cap": crawl_url_cap,
         "crawl_time_cap_reached": bool(crawl_time_cap_reached),
         "crawl_time_cap_seconds": crawl_time_cap_seconds,
+        "inline_endpoint_candidates_discovered": len(inline_endpoint_candidates_seen),
+        "hydration_endpoint_candidates_discovered": len(hydration_endpoint_candidates_seen),
+        "external_same_origin_script_files_found": len(external_script_files_found_seen),
+        "external_same_origin_script_files_queued": len(external_script_files_queued_seen),
+        "external_script_fetch_attempted": external_script_fetch_attempted,
+        "external_script_fetch_succeeded": external_script_fetch_succeeded,
+        "external_script_bytes_analyzed": external_script_bytes_analyzed,
+        "external_script_files_skipped": external_script_files_skipped,
+        "external_script_endpoint_candidates_discovered": len(external_script_endpoint_candidates_seen),
+        "form_actions_discovered": len(form_action_candidates_seen),
+        "hidden_fields_discovered": len(hidden_field_candidates_seen),
+        "api_like_candidates_discovered": api_like_candidate_count,
+        "ranked_actionable_candidates": dict(ranked_actionability_counts),
     }
 
     log_info(f"[Crawler] Crawl finished. URLs collected: {len(discovered)}")

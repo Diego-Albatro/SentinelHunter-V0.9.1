@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.crawler import run_crawler
-from core.reporting.report_writer import write_json_report
+from core.reporting.report_writer import write_html_report, write_json_report
+from core.scanner import _crawl_execution_context
 from core.scope import ScopeController
 
 
@@ -190,6 +191,47 @@ class DiscoveryQualityTests(unittest.TestCase):
         self.assertIn("generated_at_utc", payload)
         self.assertEqual(payload["discovery_quality"], "seed_only")
         self.assertEqual(payload["selected_url_count"], 1)
+
+    def test_discovery_metadata_counts_are_not_null_when_available(self):
+        context = _crawl_execution_context({
+            "crawl_stats": {
+                "discovery_quality": "normal",
+                "discovery_degraded": False,
+                "discovered_url_count": 17,
+                "selected_url_count": 10,
+                "requested_url_cap": 10,
+                "recovery_urls_added": 0,
+            }
+        })
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            json_path = write_json_report(
+                tmp_dir,
+                "scan-counts",
+                "https://example.com",
+                "deep",
+                [],
+                execution_context=context,
+            )
+            html_path = write_html_report(
+                tmp_dir,
+                "scan-counts",
+                "https://example.com",
+                "deep",
+                [],
+                execution_context=context,
+            )
+            payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+            html_text = Path(html_path).read_text(encoding="utf-8")
+
+        self.assertEqual(payload["discovered_url_count"], 17)
+        self.assertEqual(payload["selected_url_count"], 10)
+        self.assertEqual(payload["requested_url_cap"], 10)
+        self.assertEqual(payload["recovery_urls_added"], 0)
+        self.assertIn("<li><b>URLs selected</b>: 10</li>", html_text)
+        self.assertIn("<li><b>URL cap</b>: 10</li>", html_text)
+        self.assertIn("<li><b>Discovered URLs</b>: 17</li>", html_text)
+        self.assertIn("<li><b>Recovery URLs added</b>: 0</li>", html_text)
 
     def test_normal_discovery_is_not_marked_seed_only(self):
         target = "https://example.com/start"

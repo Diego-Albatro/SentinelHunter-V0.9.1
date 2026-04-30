@@ -30,6 +30,18 @@ _DEFAULT_ERROR_MARKERS = (
     "403",
     "401",
 )
+_LOGIN_OR_DENIAL_MARKERS = (
+    "access denied",
+    "forbidden",
+    "login",
+    "log in",
+    "sign in",
+    "signin",
+    "authentication required",
+    "please authenticate",
+    "permission denied",
+    "unauthorized",
+)
 _SENSITIVE_MARKERS = (
     "account_id",
     "api_key",
@@ -76,7 +88,19 @@ def _as_float(value, default=0.0):
 
 
 def _as_dict(value):
-    return value if isinstance(value, dict) else {}
+    if isinstance(value, dict):
+        return value
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return {}
+
+    response = {}
+    for field in ("status", "status_code", "body", "text", "content", "headers", "url"):
+        if hasattr(value, field):
+            try:
+                response[field] = getattr(value, field)
+            except Exception:
+                pass
+    return response
 
 
 def _first_present(*values):
@@ -138,6 +162,22 @@ def _collection_present(value):
     return bool(str(value).strip())
 
 
+def _as_list(value):
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [str(key) for key, present in value.items() if present]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if str(item or "").strip()]
+    text = str(value or "").strip()
+    return [text] if text else []
+
+
+def _markers_present_in_body(response, markers):
+    body = _response_body(response).lower()
+    return [marker for marker in _as_list(markers) if marker.lower() in body]
+
+
 def _combined_evidence_text(evidence):
     evidence = _as_dict(evidence)
     parts = []
@@ -197,6 +237,25 @@ def _has_default_error_marker(body):
     return any(marker in lowered for marker in _DEFAULT_ERROR_MARKERS)
 
 
+def _has_login_or_denial_marker(body):
+    lowered = str(body or "").lower()
+    return any(marker in lowered for marker in _LOGIN_OR_DENIAL_MARKERS)
+
+
+def _evidence_indicators(evidence, fields, body_markers=()):
+    evidence = _as_dict(evidence)
+    indicators = []
+    for field in fields:
+        indicators.extend(_as_list(evidence.get(field)))
+
+    combined = _combined_evidence_text(evidence)
+    for marker in body_markers:
+        if marker in combined:
+            indicators.append(marker)
+
+    return list(dict.fromkeys(indicators))
+
+
 def is_soft_404_or_default_error(candidate_response, known_default_responses=None):
     candidate_response = _as_dict(candidate_response)
     candidate_status = _response_status(candidate_response)
@@ -230,6 +289,23 @@ def is_soft_404_or_default_error(candidate_response, known_default_responses=Non
     return False
 
 
+def is_default_denial_response(candidate_response, known_default_responses=None):
+    candidate_response = _as_dict(candidate_response)
+    candidate_body = _response_body(candidate_response)
+    candidate_length = _response_length(candidate_response)
+
+    if is_soft_404_or_default_error(
+        candidate_response,
+        known_default_responses=known_default_responses,
+    ):
+        return True
+
+    if _has_login_or_denial_marker(candidate_body):
+        return True
+
+    return candidate_length == 0
+
+
 def has_strong_access_proof(evidence):
     evidence = _as_dict(evidence)
     strong_fields = (
@@ -252,6 +328,31 @@ def has_strong_access_proof(evidence):
     return any(marker in combined for marker in _SENSITIVE_MARKERS)
 
 
+def _protected_content_indicators(evidence):
+    return _evidence_indicators(
+        evidence,
+        (
+            "protected_content_indicators",
+            "sensitive_content_indicators",
+            "sensitive_indicators",
+            "sensitive_endpoint_markers",
+        ),
+        body_markers=_SENSITIVE_MARKERS,
+    )
+
+
+def _ownership_indicators(evidence):
+    return _evidence_indicators(
+        evidence,
+        (
+            "ownership_indicators",
+            "identifier_fields",
+            "user_specific_indicators",
+            "user_specific_markers",
+        ),
+    )
+
+
 def _baseline_more_restricted_than_candidate(baseline_status, candidate_status):
     baseline_class = classify_response_status(baseline_status)
     candidate_class = classify_response_status(candidate_status)
@@ -267,37 +368,71 @@ def validate_access_bypass(
     candidate_response=None,
     evidence=None,
     known_default_responses=None,
+    allow_status_only=False,
 ):
     evidence = _as_dict(evidence)
     baseline_status = _response_status(baseline_response)
     candidate_status = _response_status(candidate_response)
+    baseline_class = classify_response_status(baseline_status)
     candidate_class = classify_response_status(candidate_status)
+    protected_indicators = _protected_content_indicators(evidence)
+    ownership_indicators = _ownership_indicators(evidence)
     strong_proof = has_strong_access_proof(evidence)
-    soft_default = is_soft_404_or_default_error(
+    accessible_with_proof = candidate_class == ACCESSIBLE and strong_proof
+    default_denial = is_default_denial_response(
         candidate_response,
         known_default_responses=known_default_responses,
     )
+    baseline_default_denial = is_default_denial_response(
+        baseline_response,
+        known_default_responses=known_default_responses,
+    )
+    baseline_body = _response_body(baseline_response)
+    candidate_body = _response_body(candidate_response)
+    body_similarity = _text_similarity(baseline_body, candidate_body)
+    baseline_length = _response_length(baseline_response)
+    candidate_length = _response_length(candidate_response)
+    length_delta = abs(baseline_length - candidate_length)
 
     result = {
         "url": url,
         "baseline_status": baseline_status,
         "candidate_status": candidate_status,
+        "baseline_classification": baseline_class,
+        "candidate_classification": candidate_class,
         "classification": candidate_class,
         "verdict": INSUFFICIENT_EVIDENCE,
         "confidence": 0.2,
         "reason": "insufficient_access_bypass_evidence",
         "evidence_summary": {
             "strong_access_proof": strong_proof,
-            "soft_404_or_default_error": soft_default,
+            "body_similarity": body_similarity,
+            "length_delta": length_delta,
+            "default_denial_detected": default_denial,
+            "baseline_default_denial_detected": baseline_default_denial,
         },
         "reportability": "internal_review",
+        "protected_content_indicators": protected_indicators,
+        "ownership_indicators": ownership_indicators,
+        "default_denial_detected": default_denial,
+        "baseline_default_denial_detected": baseline_default_denial,
+        "replay_safe": bool(evidence.get("replay_safe", True)),
     }
 
-    if soft_default:
+    if default_denial and not accessible_with_proof:
         result.update(
             verdict=SOFT_404_OR_DEFAULT_ERROR,
             confidence=0.2,
-            reason="candidate_matches_default_denial_page",
+            reason="candidate_matches_default_denial_or_login_page",
+            reportability="suppressed",
+        )
+        return result
+
+    if candidate_class == ACCESSIBLE and candidate_length <= 8 and not strong_proof:
+        result.update(
+            verdict=INSUFFICIENT_EVIDENCE,
+            confidence=0.25,
+            reason="tiny_accessible_response_without_protected_content_proof",
             reportability="suppressed",
         )
         return result
@@ -312,11 +447,29 @@ def validate_access_bypass(
             )
             return result
 
+        if baseline_class == BLOCKED_AUTH_REQUIRED:
+            result.update(
+                verdict=NORMAL_AUTH_BEHAVIOR,
+                confidence=0.65,
+                reason="auth_required_baseline_accessible_candidate_without_bypass_proof",
+                reportability="suppressed",
+            )
+            return result
+
+        if allow_status_only:
+            result.update(
+                verdict=LIKELY_ACCESS_BYPASS,
+                confidence=0.55,
+                reason="status_only_access_bypass_candidate_requires_manual_proof",
+                reportability="internal_review",
+            )
+            return result
+
         result.update(
-            verdict=NORMAL_AUTH_BEHAVIOR,
+            verdict=INTERESTING_VARIATION,
             confidence=0.55,
-            reason="accessible_response_without_protected_content_proof",
-            reportability="suppressed",
+            reason="blocked_status_changed_to_accessible_without_protected_content_proof",
+            reportability="internal_review",
         )
         return result
 
@@ -347,6 +500,40 @@ def validate_access_bypass(
         )
 
     return result
+
+
+def validate_access_bypass_candidate(
+    baseline_response,
+    candidate_response,
+    url,
+    context=None,
+    protected_markers=None,
+    ownership_markers=None,
+    allow_status_only=False,
+):
+    context = _as_dict(context)
+    evidence = dict(_as_dict(context.get("evidence")))
+    if protected_markers:
+        evidence["protected_content_indicators"] = _markers_present_in_body(
+            candidate_response,
+            protected_markers,
+        )
+    if ownership_markers:
+        evidence["ownership_indicators"] = _markers_present_in_body(
+            candidate_response,
+            ownership_markers,
+        )
+    if context.get("replay_safe") is not None:
+        evidence["replay_safe"] = bool(context.get("replay_safe"))
+
+    return validate_access_bypass(
+        url,
+        baseline_response=baseline_response,
+        candidate_response=candidate_response,
+        evidence=evidence,
+        known_default_responses=context.get("known_default_responses"),
+        allow_status_only=allow_status_only,
+    )
 
 
 def _field_from_finding(finding, field):
@@ -415,16 +602,64 @@ def status_delta_without_ownership_proof(finding):
     return True
 
 
+def _auth_diff_response_pair(evidence):
+    status_user_a = _as_int(
+        _first_present(evidence.get("status_user_a"), evidence.get("user_a_status"))
+    )
+    status_user_b = _as_int(
+        _first_present(evidence.get("status_user_b"), evidence.get("user_b_status"))
+    )
+    user_a_response = {
+        "status_code": status_user_a,
+        "body": _first_present(
+            evidence.get("user_a_body"),
+            evidence.get("user_a_response_body"),
+            evidence.get("user_a_body_preview"),
+            "",
+        ),
+        "length": _first_present(evidence.get("user_a_length"), evidence.get("length_user_a")),
+    }
+    user_b_response = {
+        "status_code": status_user_b,
+        "body": _first_present(
+            evidence.get("user_b_body"),
+            evidence.get("user_b_response_body"),
+            evidence.get("user_b_body_preview"),
+            "",
+        ),
+        "length": _first_present(evidence.get("user_b_length"), evidence.get("length_user_b")),
+    }
+
+    if classify_response_status(status_user_a) == ACCESSIBLE:
+        return user_b_response, user_a_response
+    return user_a_response, user_b_response
+
+
 def apply_auth_diff_false_positive_gate(finding):
     if not status_delta_without_ownership_proof(finding):
         return {"downgraded": False}
 
     evidence = dict(_finding_evidence(finding))
+    baseline_response, candidate_response = _auth_diff_response_pair(evidence)
+    validation = validate_access_bypass(
+        str(_field_from_finding(finding, "url") or _field_from_finding(finding, "affected_url") or ""),
+        baseline_response=baseline_response,
+        candidate_response=candidate_response,
+        evidence=evidence,
+    )
     evidence["validation_status"] = "needs_manual_review"
     evidence["reportability"] = "internal_review"
     evidence["validation_reason"] = STATUS_DELTA_WITHOUT_OWNERSHIP_PROOF
-    evidence["access_bypass_verdict"] = INSUFFICIENT_EVIDENCE
-    evidence["access_bypass_reportability"] = "internal_review"
+    evidence["access_bypass_verdict"] = validation.get("verdict") or INSUFFICIENT_EVIDENCE
+    evidence["access_bypass_reason"] = validation.get("reason")
+    evidence["access_bypass_reportability"] = validation.get("reportability") or "internal_review"
+    evidence["access_bypass_default_denial_detected"] = bool(
+        validation.get("default_denial_detected")
+    )
+    evidence["protected_content_indicators"] = list(
+        validation.get("protected_content_indicators") or []
+    )
+    evidence["ownership_indicators"] = list(validation.get("ownership_indicators") or [])
     _write_field_to_finding(finding, "evidence", evidence)
     _write_field_to_finding(finding, "validation_status", "needs_manual_review")
     _write_field_to_finding(finding, "reportability", "internal_review")

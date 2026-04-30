@@ -12,6 +12,11 @@ from core.crawler import run_crawler
 from core.scope import ScopeController
 from core.auth_diff import AuthDiffSession, AuthDiffStore, analyze_auth_differences
 from core.access_bypass_validator import apply_auth_diff_false_positive_gate
+from core.auth_context_preflight import (
+    AUTH_PREFLIGHT_NOT_STRONG,
+    auth_preflight_fields,
+    evaluate_auth_preflight,
+)
 from core.result_store import ResultStore
 from core.logger import log_info
 
@@ -202,6 +207,20 @@ def _auth_length_delta(evidence):
     )
 
 
+def _auth_preflight_blocks_client_reportable(evidence):
+    if not isinstance(evidence, dict):
+        return False
+
+    auth_quality = str(evidence.get("auth_quality") or "").strip().lower()
+    if auth_quality and auth_quality in {"none", "weak", "partial"}:
+        return True
+
+    if "auth_preflight_passed" in evidence and not _truthy_auth_flag(evidence.get("auth_preflight_passed")):
+        return True
+
+    return False
+
+
 def _normalize_auth_context_label(value):
     return str(value or "").strip().upper()
 
@@ -317,6 +336,13 @@ def _auth_validation_decision(finding):
     if noise_marker in AUTH_NOISE_MARKERS:
         return False, "suppressed_noise", noise_marker
 
+    gated = apply_auth_diff_false_positive_gate(finding)
+    if gated.get("downgraded"):
+        return False, "needs_manual_review", "status_delta_without_ownership_proof"
+
+    if _auth_preflight_blocks_client_reportable(evidence):
+        return False, "needs_manual_review", AUTH_PREFLIGHT_NOT_STRONG
+
     status_user_a = _to_int(
         evidence.get("status_user_a")
         or evidence.get("user_a_status")
@@ -332,10 +358,6 @@ def _auth_validation_decision(finding):
 
     if not auth_context_supported:
         return False, "suppressed_noise", auth_context_reason
-
-    gated = apply_auth_diff_false_positive_gate(finding)
-    if gated.get("downgraded"):
-        return False, "needs_manual_review", "status_delta_without_ownership_proof"
 
     statuses_present = status_user_a is not None and status_user_b is not None
     statuses_differ = statuses_present and status_user_a != status_user_b
@@ -677,6 +699,10 @@ class ScanController:
         self.auth_diff_contexts = []
         self.auth_diff_message = "Auth differential analysis requires multiple contexts"
         self.auth_context_sanity_message = ""
+        self.auth_preflight_result = evaluate_auth_preflight(
+            auth_context_profiles=self.auth_context_profiles,
+            available_contexts=[]
+        )
         self.auth_diff_compared_endpoints = 0
         self._auth_diff_session = None
 
@@ -935,6 +961,19 @@ class ScanController:
         auth_context_fields = _auth_context_summary_fields(
             analysis.get("auth_context_sanity")
         )
+        self.auth_preflight_result = evaluate_auth_preflight(
+            auth_context_profiles=self.auth_context_profiles,
+            auth_context_sanity=analysis.get("auth_context_sanity"),
+            available_contexts=self.auth_diff_contexts
+        )
+        auth_preflight_evidence = auth_preflight_fields(self.auth_preflight_result)
+        log_info(f"[AUTH_PREFLIGHT] Quality: {self.auth_preflight_result.get('auth_quality')}")
+        log_info(f"[AUTH_PREFLIGHT] Passed: {self.auth_preflight_result.get('auth_preflight_passed')}")
+        log_info(
+            "[AUTH_PREFLIGHT] Reasons: "
+            f"{','.join(self.auth_preflight_result.get('reasons') or []) or '-'}"
+        )
+        log_info(f"[AUTH_PREFLIGHT] Recommendation: {self.auth_preflight_result.get('recommendation')}")
 
         events = list(analysis.get("events", []) or [])
         for event in events:
@@ -981,6 +1020,7 @@ class ScanController:
                     "similarity": similarity,
                 })
                 evidence.update(auth_context_fields)
+                evidence.update(auth_preflight_evidence)
 
                 finding["evidence"] = evidence
 
@@ -1198,6 +1238,7 @@ class ScanController:
                     }
                 })
                 fallback_findings[-1]["evidence"].update(auth_context_fields)
+                fallback_findings[-1]["evidence"].update(auth_preflight_evidence)
             except Exception:
                 continue
 
@@ -1694,6 +1735,7 @@ class ScanController:
             "discovered_url_count": total_discovered_before_trim,
             "selected_url_count": len(discovered_urls),
             "requested_url_cap": url_limit,
+            "recovery_urls_added": int(self.crawl_stats.get("recovery_urls_added", 0) or 0),
             "seed_only": bool(seed_only),
             "coverage_warning": coverage_warning,
         })

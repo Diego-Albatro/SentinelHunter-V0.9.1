@@ -12,6 +12,8 @@ import html
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from core.report_quality import build_report_quality_context
+
 
 SEVERITY_ORDER = {
     "critical": 0,
@@ -944,7 +946,46 @@ def _apply_delivery_ready_context(summary, execution_context):
     if discovery_context.get("discovery_quality") in ("seed_only", "degraded"):
         summary["delivery_ready"] = False
         summary["delivery_ready_reason"] = discovery_context.get("coverage_warning") or "limited discovery coverage"
+    auth_context = _auth_preflight_context(execution_context)
+    if auth_context.get("auth_quality") in ("none", "weak", "partial"):
+        summary["delivery_ready"] = False
+        summary["delivery_ready_reason"] = auth_context.get("auth_preflight_recommendation") or "auth preflight not strong"
     return summary
+
+
+def _auth_preflight_context(execution_context):
+    context = _safe_dict(execution_context)
+    if not context:
+        return {}
+
+    quality = str(context.get("auth_quality") or "").strip().lower()
+    passed = context.get("auth_preflight_passed")
+    reasons = context.get("auth_preflight_reasons") or context.get("auth_preflight_reason") or []
+    if isinstance(reasons, str):
+        reasons = [reason.strip() for reason in reasons.split(",") if reason.strip()]
+    elif isinstance(reasons, (list, tuple, set)):
+        reasons = [str(reason) for reason in reasons if str(reason or "").strip()]
+    else:
+        reasons = []
+
+    if not any([
+        quality,
+        passed is not None,
+        reasons,
+        context.get("authenticated_surface_count") is not None,
+        context.get("user_specific_marker_count") is not None,
+        context.get("auth_preflight_recommendation"),
+    ]):
+        return {}
+
+    return {
+        "auth_quality": quality or "none",
+        "auth_preflight_passed": bool(passed),
+        "auth_preflight_reasons": reasons,
+        "authenticated_surface_count": context.get("authenticated_surface_count"),
+        "user_specific_marker_count": context.get("user_specific_marker_count"),
+        "auth_preflight_recommendation": context.get("auth_preflight_recommendation") or "-",
+    }
 
 
 def _discovery_coverage_context(execution_context):
@@ -974,14 +1015,16 @@ def _discovery_coverage_context(execution_context):
         elif degraded:
             quality = "degraded"
 
-    selected_url_count = _first_present(context.get("selected_url_count"), context.get("urls_selected"))
-    discovered_url_count = _first_present(context.get("discovered_url_count"), context.get("urls_discovered"))
-    requested_url_cap = _first_present(context.get("requested_url_cap"), context.get("crawl_url_cap"))
+    selected_url_count = _int_or_none(_first_present(context.get("selected_url_count"), context.get("urls_selected")))
+    discovered_url_count = _int_or_none(_first_present(context.get("discovered_url_count"), context.get("urls_discovered")))
+    requested_url_cap = _int_or_none(_first_present(context.get("requested_url_cap"), context.get("crawl_url_cap")))
     if seed_only:
         selected_url_count = _first_present(selected_url_count, 1)
         discovered_url_count = _first_present(discovered_url_count, 1)
     recovery_sources = context.get("recovery_sources_attempted") or []
-    recovery_urls_added = context.get("recovery_urls_added")
+    recovery_urls_added = _int_or_none(context.get("recovery_urls_added"))
+    if recovery_urls_added is None:
+        recovery_urls_added = 0
     coverage_warning = str(context.get("coverage_warning") or "").strip()
 
     if not any([
@@ -995,7 +1038,9 @@ def _discovery_coverage_context(execution_context):
         return {}
 
     if not coverage_warning:
-        if quality == "seed_only":
+        if degraded and seed_only:
+            coverage_warning = "Discovery degraded; only 1 URL discovered; coverage is seed-only"
+        elif quality == "seed_only":
             coverage_warning = "only 1 URL discovered; coverage is seed-only"
         elif quality == "degraded":
             coverage_warning = "discovery degraded; URL coverage is incomplete"
@@ -1019,6 +1064,15 @@ def _first_present(*values):
         if value not in (None, ""):
             return value
     return None
+
+
+def _int_or_none(value):
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except Exception:
+        return None
 
 
 def _has_sensitive_key(key):
@@ -1650,6 +1704,14 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
     finding_groups = build_group_indexes(findings_dicts)
     generated_time = _generated_time_metadata()
     discovery_context = _discovery_coverage_context(execution_context)
+    auth_context = _auth_preflight_context(execution_context)
+    quality_metadata = dict(execution_context or {})
+    quality_metadata.update(summary)
+    if discovery_context:
+        quality_metadata.update(discovery_context)
+    if auth_context:
+        quality_metadata.update(auth_context)
+    quality_context = build_report_quality_context(quality_metadata, findings_dicts)
 
     payload = {
         "scan_id": scan_id,
@@ -1668,6 +1730,10 @@ def write_json_report(out_dir, scan_id, target, mode, findings, execution_contex
         payload["scan_duration_seconds"] = duration_seconds
     if discovery_context:
         payload.update(discovery_context)
+    if auth_context:
+        payload.update(auth_context)
+    if quality_context:
+        payload.update(quality_context)
     if execution_context:
         payload["execution_context"] = execution_context
 
@@ -1746,6 +1812,27 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
         f"<li><b>Delivery ready</b>: {esc(summary.get('delivery_ready'))}</li>",
     ])
     discovery_context = _discovery_coverage_context(execution_context)
+    auth_context = _auth_preflight_context(execution_context)
+    quality_metadata = dict(execution_context or {})
+    quality_metadata.update(summary)
+    if discovery_context:
+        quality_metadata.update(discovery_context)
+    if auth_context:
+        quality_metadata.update(auth_context)
+    quality_context = build_report_quality_context(quality_metadata, findings_dicts)
+    auth_reasons = auth_context.get("auth_preflight_reasons") or []
+    if isinstance(auth_reasons, (list, tuple)):
+        auth_reasons = ", ".join(str(reason) for reason in auth_reasons)
+    auth_lines = ""
+    if auth_context:
+        auth_lines = "".join([
+            f"<li><b>Quality</b>: {esc(auth_context.get('auth_quality'))}</li>",
+            f"<li><b>Passed</b>: {esc(auth_context.get('auth_preflight_passed'))}</li>",
+            f"<li><b>Reasons</b>: {esc(auth_reasons or '-')}</li>",
+            f"<li><b>Authenticated surfaces</b>: {esc(auth_context.get('authenticated_surface_count'))}</li>",
+            f"<li><b>User-specific markers</b>: {esc(auth_context.get('user_specific_marker_count'))}</li>",
+            f"<li><b>Recommendation</b>: {esc(auth_context.get('auth_preflight_recommendation') or '-')}</li>",
+        ])
     discovery_reasons = discovery_context.get("discovery_degraded_reasons") or []
     if isinstance(discovery_reasons, (list, tuple)):
         discovery_reasons = ", ".join(str(reason) for reason in discovery_reasons)
@@ -1765,6 +1852,21 @@ def write_html_report(out_dir, scan_id, target, mode, findings, execution_contex
             f"<li><b>Warning</b>: {esc(discovery_context.get('coverage_warning') or '-')}</li>",
             f"<li><b>Reasons</b>: {esc(discovery_reasons or '-')}</li>",
         ])
+    quality_blockers = quality_context.get("client_ready_blockers") or []
+    if isinstance(quality_blockers, (list, tuple)):
+        quality_blockers = ", ".join(str(blocker) for blocker in quality_blockers)
+    quality_warnings = quality_context.get("quality_warnings") or []
+    if isinstance(quality_warnings, (list, tuple)):
+        quality_warnings = ", ".join(str(warning) for warning in quality_warnings)
+    quality_lines = "".join([
+        f"<li><b>Report confidence</b>: {esc(quality_context.get('report_confidence'))}</li>",
+        f"<li><b>Input quality</b>: {esc(quality_context.get('input_quality'))}</li>",
+        f"<li><b>Business logic quality</b>: {esc(quality_context.get('business_logic_quality'))}</li>",
+        f"<li><b>Client ready</b>: {esc(quality_context.get('client_ready'))}</li>",
+        f"<li><b>Client-ready reason</b>: {esc(quality_context.get('client_ready_reason'))}</li>",
+        f"<li><b>Client-ready blockers</b>: {esc(quality_blockers or '-')}</li>",
+        f"<li><b>Warnings</b>: {esc(quality_warnings or '-')}</li>",
+    ])
     execution_lines = ""
     if execution_context:
         execution_items = []
@@ -2189,6 +2291,10 @@ font-family: Consolas, "Courier New", monospace;
 </div>
 
 {f'<div><h3>Discovery / Coverage</h3><ul class="summary-list">{discovery_lines}</ul></div>' if discovery_lines else ''}
+
+<div><h3>Report Quality</h3><ul class="summary-list">{quality_lines}</ul></div>
+
+{f'<div><h3>Auth Context Quality</h3><ul class="summary-list">{auth_lines}</ul></div>' if auth_lines else ''}
 
 {f'<div><h3>Execution context</h3><ul class="summary-list">{execution_lines}</ul></div>' if execution_lines else ''}
 
