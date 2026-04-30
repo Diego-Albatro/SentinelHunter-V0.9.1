@@ -154,3 +154,28 @@ Expected result:
 - Config load log appears.
 - Scan completes.
 - JSON and HTML reports are generated under `reports/config_demo`.
+
+## License Portal Configuration
+
+Phase 6 scanner licensing uses the SentinelHunter license portal before scan execution starts. The CLI checks the license after scan options are resolved and immediately before the core scan pipeline is called.
+
+Configure these environment variables for portal-backed licensing:
+
+- `SENTINELHUNTER_LICENSE_KEY`: Customer license key. Do not print it, commit it, or place it in scan configs.
+- `SENTINELHUNTER_LICENSE_API_BASE_URL`: License portal base URL, for example `https://licenses.example.com`.
+- `SENTINELHUNTER_LICENSE_RESPONSE_SECRET`: Interim HMAC response verification secret. Do not commit it.
+
+Local development only:
+
+- `SENTINELHUNTER_ENV=local` or `SENTINELHUNTER_ENV=test`
+- `SENTINELHUNTER_LICENSE_BYPASS=local-dev` allows the pre-scan gate to pass without contacting the portal.
+- `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` allows unsigned local API responses only in local/dev/test environments.
+- If no API base URL is configured in local/dev/test, the scanner defaults to `http://127.0.0.1:8000`.
+
+The legacy `sentinelhunter license issue-*` commands are for local/testing workflows only. Portal-created production keys should come from the PHP license portal admin screen.
+
+Security notes:
+
+- Raw license keys are not written to reports, bundles, registry records, or the sanitized license cache.
+- Raw hardware IDs are not stored. The scanner derives a client-side device fingerprint and the portal hashes it again before database storage.
+- The HMAC response secret is an interim client-verification mechanism and can be extracted from distributed binaries. A future asymmetric response-signing design would reduce that risk.

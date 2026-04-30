@@ -224,6 +224,10 @@ class LicenseManager:
 
         return file_key, "license file"
 
+    def read_configured_license_key(self):
+        """Return the configured key for portal gating without printing it."""
+        return self._read_configured_key()
+
     def _build_signature(self, payload_segment):
         return hmac.new(
             self.SIGNING_KEY,

@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from core.license_gate import enforce_license_before_scan
 from core.license_manager import LicenseManager
 from core.scan_controller import (
     MODE_URL_LIMITS,
@@ -3892,20 +3893,7 @@ def main():
     if getattr(args, "bounty_mode", False):
         apply_bounty_mode_overrides(args)
 
-    license_manager = LicenseManager()
-    license_status = license_manager.get_status(update_last_seen=True)
-    if not license_status.valid:
-        log_info(f"[License] {license_status.message} Scan blocked before execution.")
-        _render_license_requirement(license_status)
-        return 1
-    license_policy = license_manager.get_module_access_policy(license_status)
-    license_context = license_manager.get_license_context(license_status)
-    log_info(
-        "[License] Mode: "
-        f"{license_policy.get('mode', 'Licensed')} | "
-        f"Tier: {license_context.get('license_tier') or '-'} | "
-        f"Module access: {license_policy.get('module_access', 'Core + selected safe modules')}"
-    )
+    license_context = {}
 
     set_verbose(getattr(args, "verbose", False))
     log_info(f"[DEBUG] Running scanner from: {__file__}")
@@ -4124,6 +4112,31 @@ def main():
     # -----------------------------
     # CORE SCAN
     # -----------------------------
+    license_gate_result = enforce_license_before_scan()
+    if not license_gate_result.allowed:
+        log_info(f"[License] {license_gate_result.message}")
+        RESULTS_CONSOLE.print(
+            Panel(
+                license_gate_result.message,
+                title="License Required",
+                border_style="red"
+            )
+        )
+        return 1
+
+    license_context = license_gate_result.context
+    if license_gate_result.bypass:
+        log_info("[License] Local development bypass enabled.")
+        RESULTS_CONSOLE.print(
+            Panel(
+                license_gate_result.message,
+                title="Local Development License Bypass",
+                border_style="yellow"
+            )
+        )
+    else:
+        log_info(f"[License] {license_gate_result.message}")
+
     scan_id, results, workflow_context = run_scan(
         target=args.url,
         profile=None,
