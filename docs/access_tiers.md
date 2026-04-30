@@ -77,6 +77,7 @@ Raw license keys are not written to reports, bundles, registry records, or works
 
 - The core scan pipeline remains license-gated before execution.
 - Portal-backed license checks run after scan options are resolved and immediately before the core scan pipeline starts.
+- `ScanController.run()` requires the process-local verified license marker, blocking direct internal bypass before request engines, crawler work, or scanning stages start.
 - Tester access does not bypass real-target-safe mode, auth-diff validation, Bounty Mode guardrails, report hardening, delivery bundle safety, registry behavior, or workspace portability.
 - Missing, invalid, and expired licenses remain blocked before scan execution.
 - Legacy offline license issue commands remain local/testing tools only. Production license keys should be created in the SentinelHunter license portal.

@@ -17,6 +17,7 @@ from core.auth_context_preflight import (
     auth_preflight_fields,
     evaluate_auth_preflight,
 )
+from core.license_gate import require_license_gate_verified
 from core.result_store import ResultStore
 from core.logger import log_info
 
@@ -1333,6 +1334,8 @@ class ScanController:
      
 
     def run(self):
+
+        require_license_gate_verified()
 
         self._scan_start = time.time()
         self._scan_time_budget_seconds = self._resolve_scan_time_budget_seconds()

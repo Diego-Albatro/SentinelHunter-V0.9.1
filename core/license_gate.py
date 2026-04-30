@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from core.device_fingerprint import get_device_fingerprint
@@ -23,6 +24,15 @@ LOCAL_ENV_VALUES = {"local", "dev", "development", "test", "testing"}
 LOCAL_DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
 ACTIVATION_REQUIRED_ERRORS = {"device_not_activated", "activation_required", "not_activated"}
 ALLOW_STATUSES = {"valid", "activated", "already_active"}
+_LICENSE_GATE_MARKER: Optional[Dict[str, Any]] = None
+_SAFE_MARKER_FIELDS = {
+    "activation_id",
+    "bypass_local_dev",
+    "device_status",
+    "license_prefix",
+    "license_status",
+    "verified_at",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +42,52 @@ class LicenseGateResult:
     message: str
     context: Dict[str, Any] = field(default_factory=dict)
     bypass: bool = False
+
+
+class LicenseGateRequiredError(RuntimeError):
+    pass
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_marker_context(context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    raw_context = dict(context or {})
+    sanitized = {
+        key: raw_context[key]
+        for key in _SAFE_MARKER_FIELDS
+        if key in raw_context and raw_context[key] not in (None, "")
+    }
+    sanitized.setdefault("verified_at", _utc_now())
+    return sanitized
+
+
+def mark_license_gate_verified(context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    global _LICENSE_GATE_MARKER
+    _LICENSE_GATE_MARKER = _sanitize_marker_context(context)
+    return dict(_LICENSE_GATE_MARKER)
+
+
+def clear_license_gate_verified() -> None:
+    global _LICENSE_GATE_MARKER
+    _LICENSE_GATE_MARKER = None
+
+
+def is_license_gate_verified() -> bool:
+    return _LICENSE_GATE_MARKER is not None
+
+
+def license_gate_verified_context() -> Dict[str, Any]:
+    return dict(_LICENSE_GATE_MARKER or {})
+
+
+def require_license_gate_verified() -> Dict[str, Any]:
+    if _LICENSE_GATE_MARKER is None:
+        raise LicenseGateRequiredError(
+            "SentinelHunter license gate has not verified this process. Scan blocked before execution."
+        )
+    return dict(_LICENSE_GATE_MARKER)
 
 
 def is_local_dev_environment(env: Optional[Dict[str, str]] = None) -> bool:
@@ -121,6 +177,15 @@ def _is_allowed_response(result: LicenseApiResult) -> bool:
     return True
 
 
+def _marker_context_from_payload(payload: Dict[str, Any], prefix: str) -> Dict[str, Any]:
+    return {
+        "activation_id": payload.get("activation_id"),
+        "device_status": str(payload.get("device_status") or ""),
+        "license_prefix": prefix,
+        "license_status": str(payload.get("license_status") or payload.get("status") or ""),
+    }
+
+
 def enforce_license_before_scan(
     *,
     env: Optional[Dict[str, str]] = None,
@@ -128,10 +193,15 @@ def enforce_license_before_scan(
     fingerprint_provider: Optional[Callable[[], str]] = None,
     cache_writer: Optional[Callable[..., Any]] = None,
 ) -> LicenseGateResult:
+    clear_license_gate_verified()
     env = dict(env if env is not None else os.environ)
 
     if str(env.get(LICENSE_BYPASS_ENV, "") or "").strip() == "local-dev":
         if is_local_dev_environment(env):
+            mark_license_gate_verified({
+                "bypass_local_dev": True,
+                "license_status": "bypassed",
+            })
             return LicenseGateResult(
                 allowed=True,
                 reason="local_dev_bypass",
@@ -201,6 +271,7 @@ def enforce_license_before_scan(
             api_base_url=base_url,
             env=env,
         )
+        mark_license_gate_verified(_marker_context_from_payload(verify_result.payload, prefix))
         return LicenseGateResult(
             allowed=True,
             reason="verified",
@@ -221,6 +292,7 @@ def enforce_license_before_scan(
                 api_base_url=base_url,
                 env=env,
             )
+            mark_license_gate_verified(_marker_context_from_payload(activate_result.payload, prefix))
             return LicenseGateResult(
                 allowed=True,
                 reason="activated",

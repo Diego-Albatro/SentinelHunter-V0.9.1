@@ -157,7 +157,7 @@ Expected result:
 
 ## License Portal Configuration
 
-Phase 6 scanner licensing uses the SentinelHunter license portal before scan execution starts. The CLI checks the license after scan options are resolved and immediately before the core scan pipeline is called.
+Phase 6 scanner licensing uses the SentinelHunter license portal before scan execution starts. The CLI checks the license after scan options are resolved and immediately before the core scan pipeline is called. `ScanController.run()` also requires the process-local verified license marker so direct internal controller calls are blocked unless they pass through the gate first.
 
 Configure these environment variables for portal-backed licensing:
 
