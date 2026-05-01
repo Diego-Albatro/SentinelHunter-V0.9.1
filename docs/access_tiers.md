@@ -78,6 +78,8 @@ Raw license keys are not written to reports, bundles, registry records, or works
 - The core scan pipeline remains license-gated before execution.
 - Portal-backed license checks run after scan options are resolved and immediately before the core scan pipeline starts.
 - `ScanController.run()` requires the process-local verified license marker, blocking direct internal bypass before request engines, crawler work, or scanning stages start.
+- If the license API is temporarily unavailable, a short bounded offline grace may allow scanning only from a previously signed, active, non-expired cached portal response. The default grace window is 72 hours and cannot exceed 168 hours.
+- Offline grace fails closed for missing or invalid cache signatures, revoked/inactive/expired licenses, reset/deactivated devices, expired grace windows, and clock rollback.
 - Tester access does not bypass real-target-safe mode, auth-diff validation, Bounty Mode guardrails, report hardening, delivery bundle safety, registry behavior, or workspace portability.
 - Missing, invalid, and expired licenses remain blocked before scan execution.
 - Legacy offline license issue commands remain local/testing tools only. Production license keys should be created in the SentinelHunter license portal.

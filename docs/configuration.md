@@ -186,6 +186,7 @@ Local development only:
 - `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` allows unsigned local API responses only in local/dev/test environments.
 - If no API base URL is configured in local/dev/test, the scanner defaults to `http://127.0.0.1:8000`.
 - Local package experiments must opt in with `tools\check_release_license_config.py --mode local` or the build wrapper `-LocalDevBuild` flag. Never use local mode for customer artifacts.
+- `SENTINELHUNTER_LICENSE_OFFLINE_GRACE_HOURS` optionally adjusts temporary offline grace after a signed online verification. The default is 72 hours and values are clamped to 0 through 168 hours.
 
 The legacy `sentinelhunter license issue-*` commands are for local/testing workflows only. Portal-created production keys should come from the PHP license portal admin screen.
 
@@ -200,4 +201,6 @@ Security notes:
 
 - Raw license keys are not written to reports, bundles, registry records, or the sanitized license cache.
 - Raw hardware IDs are not stored. The scanner derives a client-side device fingerprint and the portal hashes it again before database storage.
+- Offline grace is bounded and only applies when the license API is temporarily unavailable, a previous signed online response exists in the sanitized cache, the cached license and device are active, the response signature verifies, the license is not expired, and local clock rollback is not detected.
+- Explicit server denial such as revoked, inactive, expired, device reset, device not activated, device limit reached, or invalid license does not use offline grace.
 - The HMAC response secret is an interim client-verification mechanism and can be extracted from distributed binaries. A future asymmetric response-signing design would reduce that risk.

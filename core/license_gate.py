@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core.device_fingerprint import get_device_fingerprint
 from core.license_api_client import LicenseApiClient, LicenseApiResult
-from core.license_cache import save_license_cache
+from core.license_cache import OfflineGraceResult, save_license_cache, validate_offline_grace
 from core.license_manager import LicenseManager
 
 
@@ -24,6 +24,7 @@ LOCAL_ENV_VALUES = {"local", "dev", "development", "test", "testing"}
 LOCAL_DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
 ACTIVATION_REQUIRED_ERRORS = {"device_not_activated", "activation_required", "not_activated"}
 ALLOW_STATUSES = {"valid", "activated", "already_active"}
+OFFLINE_GRACE_ERRORS = {"api_unavailable"}
 _LICENSE_GATE_MARKER: Optional[Dict[str, Any]] = None
 _SAFE_MARKER_FIELDS = {
     "activation_id",
@@ -186,12 +187,36 @@ def _marker_context_from_payload(payload: Dict[str, Any], prefix: str) -> Dict[s
     }
 
 
+def _context_from_offline_grace(result: OfflineGraceResult) -> Dict[str, str]:
+    payload = dict(result.payload or {})
+    prefix = result.license_prefix
+    return {
+        "license_mode": "licensed",
+        "license_tier": "",
+        "license_state": "offline_grace",
+        "license_id": f"{prefix}-****" if prefix else "",
+        "expires_at": str(payload.get("expires_at") or ""),
+        "module_access": "Full optional module set",
+    }
+
+
+def _marker_context_from_offline_grace(result: OfflineGraceResult) -> Dict[str, Any]:
+    payload = dict(result.payload or {})
+    return {
+        "activation_id": payload.get("activation_id"),
+        "device_status": str(payload.get("device_status") or ""),
+        "license_prefix": result.license_prefix,
+        "license_status": "offline_grace",
+    }
+
+
 def enforce_license_before_scan(
     *,
     env: Optional[Dict[str, str]] = None,
     client_factory: Optional[Callable[..., LicenseApiClient]] = None,
     fingerprint_provider: Optional[Callable[[], str]] = None,
     cache_writer: Optional[Callable[..., Any]] = None,
+    now_provider: Optional[Callable[[], datetime]] = None,
 ) -> LicenseGateResult:
     clear_license_gate_verified()
     env = dict(env if env is not None else os.environ)
@@ -304,6 +329,21 @@ def enforce_license_before_scan(
             reason=str(activate_result.error or activate_result.status or "activation_failed"),
             message=_safe_failure_message(activate_result),
         )
+
+    if str(verify_result.error or "").lower() in OFFLINE_GRACE_ERRORS:
+        offline_result = validate_offline_grace(
+            response_secret=response_secret,
+            env=env,
+            current_time=now_provider() if now_provider else None,
+        )
+        if offline_result.allowed:
+            mark_license_gate_verified(_marker_context_from_offline_grace(offline_result))
+            return LicenseGateResult(
+                allowed=True,
+                reason="offline_grace",
+                message=offline_result.message,
+                context=_context_from_offline_grace(offline_result),
+            )
 
     return LicenseGateResult(
         allowed=False,
