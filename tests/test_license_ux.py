@@ -23,7 +23,7 @@ class LicenseUxTests(unittest.TestCase):
 
     def _run_license(self, args, env):
         return subprocess.run(
-            [sys.executable, "core/scanner.py", "license", *args],
+            [sys.executable, "-m", "core.scanner", "license", *args],
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,

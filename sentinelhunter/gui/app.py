@@ -65,7 +65,10 @@ from sentinelhunter.gui.adapter import (
     ScanOptions,
     SentinelCliAdapter,
     WORKFLOW_DEFAULTS,
+    classify_license_cli_output,
+    gui_command_completion_message,
     redact_command_for_display,
+    redact_sensitive_text,
 )
 
 
@@ -224,6 +227,9 @@ class SentinelHunterWindow(QMainWindow):
         self.current_theme = self._load_theme()
         self.worker = None
         self.on_worker_finished = None
+        self.current_license_issue = None
+        self.current_command_label = ""
+        self.last_license_issue_code = ""
         self.setWindowTitle(APP_TITLE)
         self.resize(1440, 900)
         self.setMinimumSize(1080, 720)
@@ -946,7 +952,7 @@ class SentinelHunterWindow(QMainWindow):
         return page
 
     def _licenses_page(self):
-        page = self._page("Licenses", "Check access context, activate keys, and issue tester/dev/paid keys.")
+        page = self._page("Licenses", "Check CLI-backed license status and local activation context.")
         layout = page.layout()
 
         status = QPushButton("Refresh License Status")
@@ -957,6 +963,12 @@ class SentinelHunterWindow(QMainWindow):
         body_layout = QVBoxLayout(body)
         self._space_layout(body_layout, margins=(0, 0, 0, 0), spacing=14)
 
+        help_card = self._card(
+            "Portal Licensing",
+            "Production keys are created in the SentinelHunter license portal. The desktop app calls the CLI backend, and scan enforcement remains in the CLI/core scan gate.",
+        )
+        body_layout.addWidget(help_card)
+
         license_tabs = QTabWidget()
         license_tabs.setObjectName("SectionTabs")
         license_tabs.setMinimumHeight(230)
@@ -966,7 +978,7 @@ class SentinelHunterWindow(QMainWindow):
         self._configure_form(activate_form)
         self.license_key_edit = QLineEdit()
         self.license_key_edit.setEchoMode(QLineEdit.Password)
-        self.license_key_edit.setPlaceholderText("SHLK1.<payload>.<signature>")
+        self.license_key_edit.setPlaceholderText("SentinelHunter license key")
         activate_form.addRow("License key", self.license_key_edit)
         activate_button = QPushButton("Activate")
         activate_button.clicked.connect(self._license_activate)
@@ -989,12 +1001,12 @@ class SentinelHunterWindow(QMainWindow):
         self.issue_output_edit = self._path_row(issue_form, "Metadata output", "", file_mode=True)
         self.issue_plain_check = QCheckBox("Plain key output")
         issue_form.addRow("", self.issue_plain_check)
-        issue_button = QPushButton("Issue Key")
+        issue_button = QPushButton("Issue Local Key")
         issue_button.clicked.connect(self._license_issue)
         issue_form.addRow("", self._action_bar(issue_button))
 
         license_tabs.addTab(activate_box, "Activate")
-        license_tabs.addTab(issue_box, "Issue Key")
+        license_tabs.addTab(issue_box, "Legacy Local Issue")
         body_layout.addWidget(license_tabs)
 
         self.license_output = QTextEdit()
@@ -1234,6 +1246,7 @@ class SentinelHunterWindow(QMainWindow):
             "License Activate",
             output_widget=self.license_output,
         )
+        self.license_key_edit.clear()
 
     def _license_issue(self):
         name = self.issue_name_edit.text().strip()
@@ -1418,6 +1431,9 @@ class SentinelHunterWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self, "Command Running", "A SentinelHunter operation is already running.")
             return
+        self.current_license_issue = None
+        self.current_command_label = label
+        self.last_license_issue_code = ""
         target_widget = output_widget or self.log_output
         if output_widget:
             output_widget.clear()
@@ -1434,15 +1450,28 @@ class SentinelHunterWindow(QMainWindow):
         self.worker.start()
 
     def _append_command_output(self, line, target_widget):
-        self.log_output.append(line)
+        safe_line = redact_sensitive_text(line, env=os.environ)
+        self.log_output.append(safe_line)
         if target_widget is not self.log_output:
-            target_widget.append(line)
+            target_widget.append(safe_line)
+        issue = classify_license_cli_output(safe_line)
+        if issue is not None and issue.code != self.last_license_issue_code:
+            self.current_license_issue = issue
+            self.last_license_issue_code = issue.code
+            friendly = f"[License] {issue.title}: {issue.message}"
+            self.log_output.append(friendly)
+            if target_widget is not self.log_output:
+                target_widget.append(friendly)
+            self.status_label.setText(friendly)
 
     def _command_finished(self, code, label):
         self.progress.setRange(0, 1)
         self.progress.setValue(1 if code == 0 else 0)
-        self.status_label.setText(f"{label} finished with exit code {code}")
+        status_message = gui_command_completion_message(label, code, self.current_license_issue)
+        self.status_label.setText(status_message)
         self.log_output.append(f"[{label}] exit code {code}")
+        if self.current_license_issue is not None and code != 0:
+            self.log_output.append(f"[License] {status_message}")
         callback = self.on_worker_finished
         self.on_worker_finished = None
         if callback:

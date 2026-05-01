@@ -8,11 +8,12 @@ centralized also makes the desktop app easier to package alongside the CLI EXE.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional
 
 
 WORKFLOW_DEFAULTS = {
@@ -167,6 +168,14 @@ class LicenseIssueOptions:
     duration: str = ""
     output: str = ""
     plain: bool = False
+
+
+@dataclass(frozen=True)
+class LicenseCliIssue:
+    code: str
+    title: str
+    message: str
+    severity: str = "error"
 
 
 class SentinelCliAdapter:
@@ -417,17 +426,149 @@ def _split_csv(value: str) -> List[str]:
     return [item.strip() for item in str(value or "").split(",") if item.strip()]
 
 
-SECRET_COMMAND_FLAGS = {"--auth-cookie", "--auth-header", "--user-a-cookie", "--user-b-cookie"}
+SECRET_COMMAND_FLAGS = {
+    "--auth-cookie",
+    "--auth-header",
+    "--user-a-cookie",
+    "--user-b-cookie",
+    "--license-key",
+    "--license",
+    "--license-response-secret",
+    "--response-secret",
+    "--api-secret",
+}
+LICENSE_ENV_NAMES = {
+    "SENTINELHUNTER_LICENSE_KEY",
+    "SENTINELHUNTER_LICENSE_RESPONSE_SECRET",
+    "SENTINELHUNTER_API_SECRET",
+}
+LICENSE_KEY_PATTERNS = (
+    re.compile(r"\bSH-[A-Z0-9]{3,}(?:-[A-Z0-9]{3,}){2,}\b", re.IGNORECASE),
+    re.compile(r"\bSHLK1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){1,}\b"),
+)
+
+
+def redact_sensitive_text(text: str, env: Optional[Dict[str, str]] = None) -> str:
+    rendered = str(text or "")
+    env_values = env if env is not None else os.environ
+
+    for name in LICENSE_ENV_NAMES:
+        value = str(env_values.get(name, "") or "")
+        if value and len(value) >= 6:
+            rendered = rendered.replace(value, "<REDACTED>")
+        rendered = re.sub(
+            rf"({re.escape(name)}\s*=\s*)([^\s;]+)",
+            rf"\1<REDACTED>",
+            rendered,
+            flags=re.IGNORECASE,
+        )
+        rendered = re.sub(
+            rf"(\$env:{re.escape(name)}\s*=\s*)(['\"]?)([^'\"\r\n]+)(\2)",
+            rf"\1\2<REDACTED>\4",
+            rendered,
+            flags=re.IGNORECASE,
+        )
+
+    for pattern in LICENSE_KEY_PATTERNS:
+        rendered = pattern.sub("<REDACTED>", rendered)
+    return rendered
+
+
+def classify_license_cli_output(text: str) -> Optional[LicenseCliIssue]:
+    lower = str(text or "").lower()
+    if not lower:
+        return None
+
+    if "local development license bypass" in lower or "local-dev-bypass" in lower:
+        return LicenseCliIssue(
+            "local_dev_bypass",
+            "Local Development License Bypass",
+            "Local development bypass is active. Do not use this for production scans.",
+            "warning",
+        )
+    if "response signature is invalid" in lower or "invalid_signature" in lower or "tampered" in lower:
+        return LicenseCliIssue(
+            "invalid_signature",
+            "License Response Verification Failed",
+            "The license service response could not be verified. Scan blocked before execution.",
+        )
+    if "license service is unavailable" in lower or "api_unavailable" in lower or "network unavailable" in lower:
+        return LicenseCliIssue(
+            "api_unavailable",
+            "License Service Unavailable",
+            "The license service is unavailable. Check the portal URL, network, and response secret.",
+        )
+    if "device limit" in lower or "device_limit_reached" in lower:
+        return LicenseCliIssue(
+            "device_limit_reached",
+            "License Device Limit Reached",
+            "This license has reached its device limit. Ask an admin to reset or increase device access.",
+        )
+    if "device activation was reset" in lower or "device_reset" in lower or "device was reset" in lower:
+        return LicenseCliIssue(
+            "device_reset",
+            "Device Activation Reset",
+            "This device activation was reset. Reactivate or contact an administrator.",
+        )
+    if "device is not activated" in lower or "device_not_activated" in lower or "device deactivated" in lower:
+        return LicenseCliIssue(
+            "device_not_activated",
+            "Device Not Activated",
+            "This device is not active for the license. Activate it or contact an administrator.",
+        )
+    if "revoked" in lower:
+        return LicenseCliIssue(
+            "revoked",
+            "License Revoked",
+            "This license has been revoked. Scan blocked before execution.",
+        )
+    if "expired" in lower:
+        return LicenseCliIssue(
+            "expired",
+            "License Expired",
+            "This license is expired. Renew the license before scanning.",
+        )
+    if "inactive" in lower:
+        return LicenseCliIssue(
+            "inactive",
+            "License Inactive",
+            "This license is inactive. Contact an administrator before scanning.",
+        )
+    if "invalid license" in lower or "invalid_license" in lower or "could not be validated" in lower:
+        return LicenseCliIssue(
+            "invalid_license",
+            "Invalid License",
+            "The license could not be validated. Check the key and portal configuration.",
+        )
+    if "license key is required" in lower or "missing_license_key" in lower or "license required" in lower:
+        return LicenseCliIssue(
+            "missing_license_key",
+            "License Required",
+            "A SentinelHunter license key is required before scanning.",
+        )
+    return None
+
+
+def gui_command_completion_message(label: str, code: int, issue: Optional[LicenseCliIssue] = None) -> str:
+    if issue is not None and code != 0:
+        if str(label or "").strip().lower() == "scan":
+            return f"Scan blocked by license: {issue.message}"
+        return f"{label} license check failed: {issue.message}"
+    return f"{label} finished with exit code {code}"
 
 
 def redact_command_for_display(command: Iterable[str]) -> str:
     redacted = []
     redact_next = False
-    for part in command:
+    parts = [str(part) for part in command]
+    for index, part in enumerate(parts):
         text = str(part)
         if redact_next:
             redacted.append("<REDACTED>")
             redact_next = False
+            continue
+        if index >= 2 and parts[index - 2:index] == ["license", "activate"]:
+            redacted.append("<REDACTED>")
             continue
         if text in SECRET_COMMAND_FLAGS:
             redacted.append(text)
@@ -441,5 +582,5 @@ def redact_command_for_display(command: Iterable[str]) -> str:
                 replaced = True
                 break
         if not replaced:
-            redacted.append(text)
-    return subprocess.list2cmdline(redacted)
+            redacted.append(redact_sensitive_text(text))
+    return redact_sensitive_text(subprocess.list2cmdline(redacted))

@@ -189,6 +189,13 @@ Local development only:
 
 The legacy `sentinelhunter license issue-*` commands are for local/testing workflows only. Portal-created production keys should come from the PHP license portal admin screen.
 
+Desktop GUI behavior:
+
+- The GUI calls the existing CLI backend and displays license-gate results from CLI output.
+- Missing, invalid, expired, revoked, inactive, device-limit, device-reset, API-unavailable, and invalid-signature states are shown as license-specific messages.
+- The GUI redacts license keys and response secrets from command previews and runtime logs.
+- GUI controls are not the enforcement boundary. Enforcement remains in `core/scanner.py` before `run_scan(...)` and in `ScanController.run()` before network/crawler/stage work.
+
 Security notes:
 
 - Raw license keys are not written to reports, bundles, registry records, or the sanitized license cache.
