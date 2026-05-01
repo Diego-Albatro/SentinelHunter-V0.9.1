@@ -2,7 +2,7 @@
 
 Use this checklist when preparing a paid/private SentinelHunter customer delivery. Private tester onboarding is handled separately in `docs/tester_access.md`.
 
-Use `docs/paid_private_access.md` as the paid/private access policy reference.
+Use `docs/paid_private_access.md` as the paid/private access policy reference and `docs/license_release_runbook.md` as the final license release runbook.
 
 ## 1. Confirm The Release Version
 
@@ -16,6 +16,7 @@ Before building any distributable artifact, run the release license configuratio
 
 ```bash
 python tools/check_release_license_config.py --mode production
+python scripts/phase6_release_smoke_check.py --mode production
 ```
 
 Confirm:
@@ -25,6 +26,7 @@ Confirm:
 - `SENTINELHUNTER_LICENSE_KEY` is not set during packaging
 - `SENTINELHUNTER_LICENSE_BYPASS` is not set to `local-dev`
 - `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL` is not enabled
+- release docs mention HTTPS, license portal setup, bounded offline grace, GUI license UX, and HMAC/asymmetric-signing risk
 
 ```bash
 python -m build --sdist --wheel
@@ -43,6 +45,9 @@ Confirm the expected files are present:
 - run `sentinelhunter scan --help`
 - confirm the private license flow still works for activation and scan access
 - confirm a scan without valid license configuration blocks before crawler/request work
+- confirm the controller guard blocks direct scan-controller bypass in the release smoke suite
+- confirm bounded offline grace fails closed for expired, revoked, reset, invalid-signature, and clock-rollback cases
+- confirm GUI license errors are displayed clearly and redact raw license keys/secrets
 
 ## 4. Prepare The Customer Delivery Package
 

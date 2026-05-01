@@ -76,6 +76,8 @@ The GUI redacts license keys and response secrets from command previews and runt
 
 Production keys are created in the SentinelHunter PHP license portal. The GUI does not create production portal licenses, does not weaken CLI/core enforcement, and does not bypass the controller-level license guard.
 
+Final release review should include the GUI license checks in `docs/license_release_runbook.md` and `scripts/phase6_release_smoke_check.py --mode production`.
+
 ## Windows GUI EXE Build
 
 Use exactly one supported GUI build command:

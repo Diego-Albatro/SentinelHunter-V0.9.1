@@ -177,7 +177,10 @@ Run the release preflight before production packaging:
 
 ```powershell
 python tools\check_release_license_config.py --mode production
+python scripts\phase6_release_smoke_check.py --mode production
 ```
+
+Use `docs/license_release_runbook.md` for the final production release checklist.
 
 Local development only:
 

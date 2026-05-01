@@ -39,9 +39,12 @@ The build wrappers run this preflight automatically in production mode:
 
 ```powershell
 python tools\check_release_license_config.py --mode production
+python scripts\phase6_release_smoke_check.py --mode production
 ```
 
 The check fails if the environment contains a localhost API URL, a local-dev bypass, unsigned local license mode, a configured customer license key, or a placeholder response secret. Do not embed real license keys, admin secrets, API secrets, or customer secrets into packaging files.
+
+Before paid/private distribution, also follow `docs/license_release_runbook.md`.
 
 Use the repository build wrapper:
 
@@ -135,6 +138,7 @@ Expected good result:
 - license status is readable without printing raw keys
 - scans without valid license configuration stop before crawler/request work
 - registry metadata is written under `.sentinelhunter/`
+- `scripts\phase6_release_smoke_check.py --mode production` passes in the release environment
 
 ## Known Limitations
 

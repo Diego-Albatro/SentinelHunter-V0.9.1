@@ -3,6 +3,7 @@
 This guide is for paid/private customer delivery. Private testers should use `docs/tester_access.md` instead.
 
 For paid/private access policy and key issuance guidance, see `docs/paid_private_access.md`.
+For the maintainer release process, see `docs/license_release_runbook.md`.
 
 This package is delivered privately and is not installed from a public package index.
 
@@ -85,4 +86,6 @@ If a valid license is not present, SentinelHunter will stop before scan executio
 
 If your environment does not allow dependency downloads during install, request a dependency-approved internal mirror or an offline dependency bundle from the maintainer.
 
-Do not enable local development settings such as `SENTINELHUNTER_LICENSE_BYPASS=local-dev` or `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` for customer use.
+Do not enable local development settings such as `SENTINELHUNTER_LICENSE_BYPASS=local-dev` or `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` for customer use. Do not share raw license keys, response secrets, activation cache files, raw hardware IDs, or screenshots/logs containing those values.
+
+If a device limit or reset issue occurs, contact support for an admin-side device reset from the license portal.

@@ -84,3 +84,4 @@ Raw license keys are not written to reports, bundles, registry records, or works
 - Missing, invalid, and expired licenses remain blocked before scan execution.
 - Legacy offline license issue commands remain local/testing tools only. Production license keys should be created in the SentinelHunter license portal.
 - Production packages must pass the release license configuration check before distribution so they do not ship with localhost API URLs, embedded customer keys, local-dev bypass, unsigned local mode, or placeholder response secrets.
+- Final paid/private release review should also run `scripts/phase6_release_smoke_check.py --mode production` and follow `docs/license_release_runbook.md`.
