@@ -33,15 +33,20 @@ Checkpoint:
 
 ## 2. Activate Your License
 
-Activate the provided license key:
+Configure the license portal settings provided with your private delivery:
 
-```bash
-sentinelhunter license activate "<your-license-key>"
+```powershell
+$env:SENTINELHUNTER_LICENSE_API_BASE_URL = "https://licenses.example.com"
+$env:SENTINELHUNTER_LICENSE_RESPONSE_SECRET = "<provided-response-secret>"
+$env:SENTINELHUNTER_LICENSE_KEY = "<your-license-key>"
 ```
+
+If your delivery uses the existing local key storage mechanism instead of an environment variable, follow the operator-provided storage instructions. Do not paste license keys into screenshots, support tickets, scan configs, reports, or shared logs.
 
 Checkpoint:
 
-- the output shows the license is valid
+- the license key is configured without being committed or embedded into package files
+- the license API URL is the production HTTPS portal URL
 - paid/private customer licenses should show the agreed tier, such as `PRO`, `PRIVATE`, `COMMERCIAL`, or `ENTERPRISE`
 
 ## 3. Confirm License Status
@@ -57,6 +62,7 @@ Checkpoint:
 - the status shows `VALID`
 - the output shows your license details such as tier and license ID
 - module access matches the paid/private tier policy
+- the output does not print your full license key
 
 ## 4. Verify The CLI
 
@@ -78,3 +84,5 @@ Checkpoint:
 If a valid license is not present, SentinelHunter will stop before scan execution and show a clear license-required message.
 
 If your environment does not allow dependency downloads during install, request a dependency-approved internal mirror or an offline dependency bundle from the maintainer.
+
+Do not enable local development settings such as `SENTINELHUNTER_LICENSE_BYPASS=local-dev` or `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` for customer use.

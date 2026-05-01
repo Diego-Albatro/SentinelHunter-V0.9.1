@@ -30,11 +30,32 @@ python -m pip install -r requirements-build.txt
 
 ## Build Command
 
+Production builds require license portal configuration to be present in the build environment:
+
+- `SENTINELHUNTER_LICENSE_API_BASE_URL`: production HTTPS license portal URL.
+- `SENTINELHUNTER_LICENSE_RESPONSE_SECRET`: response-verification secret supplied through the release environment.
+
+The build wrappers run this preflight automatically in production mode:
+
+```powershell
+python tools\check_release_license_config.py --mode production
+```
+
+The check fails if the environment contains a localhost API URL, a local-dev bypass, unsigned local license mode, a configured customer license key, or a placeholder response secret. Do not embed real license keys, admin secrets, API secrets, or customer secrets into packaging files.
+
 Use the repository build wrapper:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_windows_exe.ps1
 ```
+
+For local-only packaging tests, opt in explicitly:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_windows_exe.ps1 -LocalDevBuild
+```
+
+Do not use `-LocalDevBuild` for tester, customer, or production artifacts.
 
 The wrapper runs PyInstaller with:
 
@@ -58,7 +79,7 @@ The package intentionally excludes generated runtime output and sensitive files:
 - `reports/`
 - `delivery_bundles/`
 - `.sentinelhunter/`
-- cookies, bearer tokens, private keys, and local user auth files
+- customer license keys, response secrets, admin/API secrets, cookies, bearer tokens, private keys, and local user auth files
 
 ## Running The EXE
 
@@ -98,23 +119,21 @@ After building, verify:
 ```powershell
 dist\sentinelhunter\sentinelhunter.exe --help
 dist\sentinelhunter\sentinelhunter.exe license status
-dist\sentinelhunter\sentinelhunter.exe license issue-tester --tester "Smoke Test" --duration 1d --plain
 dist\sentinelhunter\sentinelhunter.exe runs profiles
 dist\sentinelhunter\sentinelhunter.exe workspace export smoke_workspace.zip --registry-path .sentinelhunter\run_registry.json
 ```
 
-For a local scan smoke test, run against an authorized local endpoint only:
+Also verify that a scan without a valid production license is blocked before execution:
 
 ```powershell
-dist\sentinelhunter\sentinelhunter.exe scan --url http://127.0.0.1:3000/api/users?id=1 --mode quick --no-crawl --report --report-formats json,html --delivery-bundle
+dist\sentinelhunter\sentinelhunter.exe scan --url http://127.0.0.1:3000/api/users?id=1 --mode quick --no-crawl
 ```
 
 Expected good result:
 
 - the CLI starts without dependency errors
-- license commands work
-- reports are written under `reports/`
-- delivery bundles are written under `delivery_bundles/`
+- license status is readable without printing raw keys
+- scans without valid license configuration stop before crawler/request work
 - registry metadata is written under `.sentinelhunter/`
 
 ## Known Limitations
@@ -125,3 +144,4 @@ Expected good result:
 - The desktop GUI has a separate supported package path documented in `docs/desktop_gui.md`.
 - GUI builds must be run with `tools\build_windows_gui.ps1`; do not run or distribute PyInstaller intermediates from `build\`.
 - For GUI delivery, distribute the full `dist\sentinelhunter-gui\` folder, not `dist\gui.exe` or a single executable copied out of the folder.
+- The current response-verification secret is an interim HMAC mechanism for MVP builds. Treat it as sensitive, provide it through the release environment, and plan migration to asymmetric response signing before broad distribution.

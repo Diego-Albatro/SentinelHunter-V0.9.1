@@ -81,3 +81,4 @@ Raw license keys are not written to reports, bundles, registry records, or works
 - Tester access does not bypass real-target-safe mode, auth-diff validation, Bounty Mode guardrails, report hardening, delivery bundle safety, registry behavior, or workspace portability.
 - Missing, invalid, and expired licenses remain blocked before scan execution.
 - Legacy offline license issue commands remain local/testing tools only. Production license keys should be created in the SentinelHunter license portal.
+- Production packages must pass the release license configuration check before distribution so they do not ship with localhost API URLs, embedded customer keys, local-dev bypass, unsigned local mode, or placeholder response secrets.

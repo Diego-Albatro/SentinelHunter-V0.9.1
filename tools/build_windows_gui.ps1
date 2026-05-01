@@ -1,6 +1,7 @@
 param(
     [switch]$SkipSmokeTest,
-    [switch]$KeepBuildArtifacts
+    [switch]$KeepBuildArtifacts,
+    [switch]$LocalDevBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,6 +16,7 @@ $CliBuildScript = Join-Path $RepoRoot "tools\build_windows_exe.ps1"
 $CliExePath = Join-Path $RepoRoot "dist\sentinelhunter\sentinelhunter.exe"
 $BundledCliPath = Join-Path $GuiDistDir "sentinelhunter.exe"
 $LegacyGuiExe = Join-Path $RepoRoot "dist\gui.exe"
+$ReleaseCheckScript = Join-Path $RepoRoot "tools\check_release_license_config.py"
 
 function Remove-WorkspacePath {
     param([string]$PathToRemove)
@@ -31,6 +33,12 @@ function Remove-WorkspacePath {
 }
 
 Set-Location $RepoRoot
+
+$ReleaseCheckMode = if ($LocalDevBuild) { "local" } else { "production" }
+python $ReleaseCheckScript --mode $ReleaseCheckMode
+if ($LASTEXITCODE -ne 0) {
+    throw "Release license configuration check failed for $ReleaseCheckMode GUI build."
+}
 
 $envCheck = @'
 import sys
@@ -52,7 +60,11 @@ Remove-WorkspacePath $GuiDistDir
 Remove-WorkspacePath $GuiBuildDir
 Remove-WorkspacePath $LegacyGuiExe
 
-& powershell -ExecutionPolicy Bypass -File $CliBuildScript -SkipSmokeTest
+$CliBuildArgs = @("-ExecutionPolicy", "Bypass", "-File", $CliBuildScript, "-SkipSmokeTest")
+if ($LocalDevBuild) {
+    $CliBuildArgs += "-LocalDevBuild"
+}
+& powershell @CliBuildArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Bundled CLI backend build failed."
 }

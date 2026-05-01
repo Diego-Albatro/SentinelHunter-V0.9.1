@@ -165,12 +165,27 @@ Configure these environment variables for portal-backed licensing:
 - `SENTINELHUNTER_LICENSE_API_BASE_URL`: License portal base URL, for example `https://licenses.example.com`.
 - `SENTINELHUNTER_LICENSE_RESPONSE_SECRET`: Interim HMAC response verification secret. Do not commit it.
 
+Production packaging requires:
+
+- `SENTINELHUNTER_LICENSE_API_BASE_URL` to be a production HTTPS URL, not localhost or a private test address.
+- `SENTINELHUNTER_LICENSE_RESPONSE_SECRET` to be supplied through the release environment, not hardcoded in source, specs, or build scripts.
+- `SENTINELHUNTER_LICENSE_KEY` to be unset during packaging so customer keys are never embedded in artifacts.
+- `SENTINELHUNTER_LICENSE_BYPASS` to be unset.
+- `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL` to be unset.
+
+Run the release preflight before production packaging:
+
+```powershell
+python tools\check_release_license_config.py --mode production
+```
+
 Local development only:
 
 - `SENTINELHUNTER_ENV=local` or `SENTINELHUNTER_ENV=test`
 - `SENTINELHUNTER_LICENSE_BYPASS=local-dev` allows the pre-scan gate to pass without contacting the portal.
 - `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL=1` allows unsigned local API responses only in local/dev/test environments.
 - If no API base URL is configured in local/dev/test, the scanner defaults to `http://127.0.0.1:8000`.
+- Local package experiments must opt in with `tools\check_release_license_config.py --mode local` or the build wrapper `-LocalDevBuild` flag. Never use local mode for customer artifacts.
 
 The legacy `sentinelhunter license issue-*` commands are for local/testing workflows only. Portal-created production keys should come from the PHP license portal admin screen.
 

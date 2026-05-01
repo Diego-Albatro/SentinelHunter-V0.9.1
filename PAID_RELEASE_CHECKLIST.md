@@ -12,6 +12,20 @@ Use `docs/paid_private_access.md` as the paid/private access policy reference.
 
 ## 2. Build The Release Artifacts
 
+Before building any distributable artifact, run the release license configuration check:
+
+```bash
+python tools/check_release_license_config.py --mode production
+```
+
+Confirm:
+
+- `SENTINELHUNTER_LICENSE_API_BASE_URL` is a production HTTPS license portal URL
+- `SENTINELHUNTER_LICENSE_RESPONSE_SECRET` is present and supplied through the release environment
+- `SENTINELHUNTER_LICENSE_KEY` is not set during packaging
+- `SENTINELHUNTER_LICENSE_BYPASS` is not set to `local-dev`
+- `SENTINELHUNTER_LICENSE_ALLOW_UNSIGNED_LOCAL` is not enabled
+
 ```bash
 python -m build --sdist --wheel
 python -m twine check dist/sentinelhunter-*
@@ -28,6 +42,7 @@ Confirm the expected files are present:
 - run `sentinelhunter --help`
 - run `sentinelhunter scan --help`
 - confirm the private license flow still works for activation and scan access
+- confirm a scan without valid license configuration blocks before crawler/request work
 
 ## 4. Prepare The Customer Delivery Package
 
@@ -40,23 +55,20 @@ Include:
 
 ## 5. Prepare The Customer License
 
-- generate or issue the customer license key through the approved internal process:
-
-```bash
-sentinelhunter license issue-paid --customer "Customer Name" --tier pro --duration 365d --output issued/customer-name-pro.json
-```
-
+- generate or issue the customer license key through the PHP license portal admin screen
 - use a paid/private tier such as `pro`, `private`, `commercial`, or `enterprise`; do not use tester keys for paid customer delivery
-- confirm activation shows `Mode: Licensed`
-- confirm module access shows `Full optional module set`
-- verify the license activates successfully before delivery
+- confirm the key is shared separately from package files
+- confirm the license activates against the production license portal before delivery
+- confirm module access shows the expected paid/private behavior
 - share the license key separately from the package files
 
 ## 6. Final Delivery Check
 
 - confirm no local secrets or operator files are included
-- confirm `.pypirc`, local license files, logs, reports, and cache files are not in the delivery set
+- confirm `.pypirc`, local license files, logs, reports, cache files, raw license keys, response secrets, and admin/API secrets are not in the delivery set
 - confirm the install guide still matches the current CLI and license commands
+- confirm packaged artifacts do not contain localhost license portal URLs
+- confirm packaged artifacts were not built with local-dev bypass or unsigned local response mode
 
 ## 7. Deliver Securely
 
