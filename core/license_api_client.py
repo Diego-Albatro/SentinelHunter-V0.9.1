@@ -70,6 +70,8 @@ class LicenseApiClient:
             payload["device_label"] = device_label
         if client_version:
             payload["client_version"] = client_version
+
+
         return self._post("api/license/activate.php", payload)
 
     def verify(
@@ -98,21 +100,42 @@ class LicenseApiClient:
 
     def _post(self, endpoint: str, payload: Dict[str, Any]) -> LicenseApiResult:
         if not self.base_url.strip("/"):
-            return LicenseApiResult(False, error="missing_api_base_url", message="License API is not configured.")
+            return LicenseApiResult(
+                False,
+                error="missing_api_base_url",
+                message="License API is not configured.",
+            )
 
         url = urljoin(self.base_url, endpoint)
+
         try:
-            response = self.session.post(
+            response = requests.post(
                 url,
                 json=payload,
-                headers={"Accept": "application/json"},
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "SentinelHunter/0.9.1",
+                    "Connection": "close",
+                },
                 timeout=self.timeout,
+                verify=True,
             )
-        except requests.RequestException:
-            return LicenseApiResult(False, error="api_unavailable", message="License API is unavailable.")
+
+
+
+        except requests.RequestException as e:
+
+
+            return LicenseApiResult(
+                False,
+                error="api_unavailable",
+                message=str(e),
+            )
 
         try:
             data = response.json()
+
         except ValueError:
             return LicenseApiResult(
                 False,
@@ -133,18 +156,21 @@ class LicenseApiClient:
         if signature_result is not None:
             return signature_result
 
+
         ok = bool(data.get("ok"))
+
         return LicenseApiResult(
             ok=ok,
             status=str(data.get("status") or ""),
             error=str(data.get("error") or ""),
             message=str(data.get("message") or ""),
             payload=data,
-            http_status=getattr(response, "status_code", 0) or 0,
+            http_status=response.status_code,
         )
 
     def _verify_signature(self, payload: Dict[str, Any]) -> Optional[LicenseApiResult]:
         signature = str(payload.get("signature") or "")
+
         if not self.response_secret:
             if self.allow_unsigned_local:
                 return None
@@ -169,4 +195,5 @@ class LicenseApiClient:
                 error="invalid_signature",
                 message="License API response signature is invalid.",
             )
+
         return None

@@ -4113,6 +4113,13 @@ def main():
     # CORE SCAN
     # -----------------------------
     license_gate_result = enforce_license_before_scan()
+    print("===== BEFORE LICENSE GATE =====")
+
+    license_gate_result = enforce_license_before_scan()
+
+    print("===== AFTER LICENSE GATE =====")
+    print(license_gate_result)
+
     if not license_gate_result.allowed:
         log_info(f"[License] {license_gate_result.message}")
         RESULTS_CONSOLE.print(

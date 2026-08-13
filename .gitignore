@@ -116,3 +116,42 @@ htmlcov/
 *.bak
 *.swp
 *.swo
+
+# =========================
+# License / Environment Secrets
+# =========================
+.env
+.env.*
+!.env.example
+.env.local
+.env.production
+**/license.key
+**/license.state.json
+
+# =========================
+# Local Runtime Database
+# =========================
+sentinelhunter.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# =========================
+# Local Secret / Credential Directories
+# =========================
+secrets/
+**/secrets/
+credentials/
+**/credentials/
+
+# =========================
+# Additional Runtime Outputs
+# =========================
+bundles/
+**/bundles/
+
+# =========================
+# Additional Temporary Files
+# =========================
+*.tmp
+*.bak

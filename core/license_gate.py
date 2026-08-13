@@ -248,19 +248,28 @@ def enforce_license_before_scan(
         )
 
     raw_key = _read_license_key(env)
+
     if not raw_key:
         return LicenseGateResult(
             allowed=False,
             reason="missing_license_key",
             message="A SentinelHunter license key is required before scanning.",
         )
+    manager = LicenseManager()
+    status = manager.get_status(update_last_seen=True)
+
+    if status.valid:
+        pass
+    else:
+        pass
 
     base_url = _api_base_url(env)
+
     if not base_url:
         return LicenseGateResult(
             allowed=False,
-            reason="missing_api_base_url",
-            message="SentinelHunter license API base URL is not configured.",
+            reason="invalid_license",
+            message=status.message,
         )
 
     response_secret = str(env.get(LICENSE_RESPONSE_SECRET_ENV, "") or "")
@@ -268,6 +277,7 @@ def enforce_license_before_scan(
         str(env.get(ALLOW_UNSIGNED_LOCAL_ENV, "") or "").strip() == "1"
         and is_local_dev_environment(env)
     )
+
     if not response_secret and not allow_unsigned:
         return LicenseGateResult(
             allowed=False,
@@ -278,16 +288,37 @@ def enforce_license_before_scan(
     device_fingerprint = fingerprint_provider() if fingerprint_provider else get_device_fingerprint(env=env)
     prefix = license_key_prefix(raw_key)
     factory = client_factory or LicenseApiClient
+
     client = factory(
-        base_url=base_url,
-        response_secret=response_secret,
-        allow_unsigned_local=allow_unsigned,
+    base_url=base_url,
+    response_secret=response_secret,
+    allow_unsigned_local=allow_unsigned,
     )
+
+    activate_result = client.activate(
+        license_key=raw_key,
+        device_fingerprint=device_fingerprint,
+    )
+
+    if not _is_allowed_response(activate_result):
+        error = str(activate_result.error or "").lower()
+
+        if error not in {
+            "already_active",
+            "already_activated",
+            "activated",
+        }:
+            return LicenseGateResult(
+                allowed=False,
+                reason=activate_result.error or "activation_failed",
+                message=activate_result.message,
+            )
 
     verify_result = client.verify(
         license_key=raw_key,
         device_fingerprint=device_fingerprint,
     )
+
     if _is_allowed_response(verify_result):
         writer = cache_writer or save_license_cache
         writer(

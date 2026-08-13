@@ -11,9 +11,12 @@ import hmac
 import hashlib
 import json
 import os
+import socket
+
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from core.license_api_client import LicenseApiClient
 
 
 @dataclass(frozen=True)
@@ -409,7 +412,7 @@ class LicenseManager:
                 valid=False,
                 reason="missing",
                 message="No license is configured.",
-                source=source
+                source=source,
             )
 
         if raw_key is None:
@@ -417,36 +420,128 @@ class LicenseManager:
                 valid=False,
                 reason="invalid",
                 message="Configured license is invalid.",
-                source=source
+                source=source,
             )
+
+        raw_key = str(raw_key).strip()
+
+        if raw_key.startswith("SH-"):
+            try:
+                client = LicenseApiClient(
+                    base_url=self._env.get(
+                        "SENTINELHUNTER_LICENSE_API_BASE_URL",
+                        "https://sentinelhunter.loopteck.com",
+                    ),
+                    response_secret=self._env.get(
+                        "SENTINELHUNTER_LICENSE_RESPONSE_SECRET",
+                        "",
+                    ),
+                )
+
+                result = client.verify(
+                    license_key=raw_key,
+                    device_fingerprint=socket.gethostname(),
+                )
+
+                if not result.ok:
+                    return self._build_status(
+                        valid=False,
+                        reason="invalid",
+                        message=result.message,
+                        source="license server",
+                        raw_key=raw_key,
+                    )
+
+                payload = dict(result.payload)
+                payload["license_id"] = str(payload.get("license_id", payload.get("activation_id", "")))
+                payload["tier"] = str(payload.get("tier", "pro"))
+                payload["customer"] = str(payload.get("customer", "Licensed User"))
+                payload["issued_at"] = str(payload.get("issued_at", payload.get("server_time", "")))
+                payload["expires_at"] = str(payload.get("expires_at", ""))
+                payload["product"] = self.PRODUCT_NAME
+
+                return self._build_status(
+                    valid=True,
+                    reason="valid",
+                    message="Valid license loaded.",
+                    source="license server",
+                    raw_key=raw_key,
+                    payload=payload,
+                )
+
+            except Exception as exc:
+                return self._build_status(
+                    valid=False,
+                    reason="invalid",
+                    message=str(exc),
+                    source="license server",
+                    raw_key=raw_key,
+                )
 
         return self._validate_raw_key(
             raw_key,
             source,
-            update_last_seen=update_last_seen
+            update_last_seen=update_last_seen,
         )
 
     def activate(self, raw_key):
-        status = self._validate_raw_key(
-            raw_key,
-            "manual entry",
-            update_last_seen=True
+
+        raw_key = str(raw_key).strip()
+
+        if not raw_key:
+            return self._build_status(
+                valid=False,
+                reason="missing",
+                message="No license key provided.",
+                source="manual activation",
+            )
+
+        device_fingerprint = socket.gethostname()
+
+        client = LicenseApiClient(
+            base_url=self._env.get(
+                "SENTINELHUNTER_LICENSE_API_BASE_URL",
+                "https://sentinelhunter.loopteck.com"
+            ),
+            response_secret=self._env.get(
+                "SENTINELHUNTER_LICENSE_RESPONSE_SECRET",
+                ""
+            ),
         )
-        if not status.valid:
-            return status
+
+        result = client.activate(
+            license_key=raw_key,
+            device_fingerprint=device_fingerprint,
+        )
+
+        if not result.ok:
+            return self._build_status(
+                valid=False,
+                reason="invalid",
+                message=result.message or "License activation failed.",
+                source="license server",
+                raw_key=raw_key,
+            )
 
         os.makedirs(os.path.dirname(self.license_path), exist_ok=True)
-        with open(self.license_path, "w", encoding="utf-8") as handle:
-            handle.write(str(raw_key).strip())
-            handle.write("\n")
 
-        return replace(
-            self._validate_raw_key(
-                raw_key,
-                "license file",
-                update_last_seen=True
-            ),
-            message="License activated successfully."
+        with open(self.license_path, "w", encoding="utf-8") as f:
+            f.write(raw_key.strip())
+            f.write("\n")
+
+        return self._build_status(
+            valid=True,
+            reason="valid",
+            message=result.message or "License activated successfully.",
+            source="license server",
+            raw_key=raw_key,
+            payload={
+                "license_id": str(result.payload.get("activation_id", "")),
+                "tier": str(result.payload.get("license_status", "active")),
+                "customer": "",
+                "issued_at": "",
+                "expires_at": str(result.payload.get("expires_at", "")),
+            },
         )
 
     def issue_development_key(self, customer="Development Test", tier="pro", days_valid=30):
@@ -527,7 +622,39 @@ class LicenseManager:
         return self.build_key(payload), payload
 
     def has_valid_license(self):
-        return self.get_status(update_last_seen=True).valid
+        status = self.get_status(update_last_seen=True)
+
+        if status.valid:
+            return True
+
+        license_key, source = self.read_configured_license_key()
+
+        if not license_key:
+            return False
+
+        try:
+            device_fingerprint = socket.gethostname()
+
+            client = LicenseApiClient(
+                base_url=self._env.get(
+                    "SENTINELHUNTER_LICENSE_API_BASE_URL",
+                    "https://sentinelhunter.loopteck.com"
+                ),
+                response_secret=self._env.get(
+                    "SENTINELHUNTER_LICENSE_RESPONSE_SECRET",
+                    ""
+                )
+            )
+
+            result = client.verify(
+                license_key=license_key,
+                device_fingerprint=device_fingerprint
+            )
+
+            return result.ok
+
+        except Exception:
+            return False
 
     def get_tier(self):
         status = self.get_status()
