@@ -1244,7 +1244,6 @@ class ScanController:
                 continue
 
         if fallback_findings:
-            log_info(f"[DEBUG] Fallback auth findings generated: {len(fallback_findings)}")
 
         fallback_findings, suppressed_fallback_findings = _filter_reportable_findings(fallback_findings)
         if suppressed_fallback_findings:

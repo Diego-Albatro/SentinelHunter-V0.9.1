@@ -3896,7 +3896,6 @@ def main():
     license_context = {}
 
     set_verbose(getattr(args, "verbose", False))
-    log_info(f"[DEBUG] Running scanner from: {__file__}")
     log_info("HARDENED SSRF DETECTOR ACTIVE")
 
     # --------------------------------
@@ -4113,12 +4112,6 @@ def main():
     # CORE SCAN
     # -----------------------------
     license_gate_result = enforce_license_before_scan()
-    print("===== BEFORE LICENSE GATE =====")
-
-    license_gate_result = enforce_license_before_scan()
-
-    print("===== AFTER LICENSE GATE =====")
-    print(license_gate_result)
 
     if not license_gate_result.allowed:
         log_info(f"[License] {license_gate_result.message}")
@@ -4170,16 +4163,12 @@ def main():
     try:
         findings_list, promoted_auth_count = _promote_strong_auth_findings(findings_list)
 
-        log_info(f"[DEBUG] Auth promotions applied (final): {promoted_auth_count}")
-
         # propagate back to results container (CRITICAL)
         if parent_dict is not None and parent_key is not None:
             parent_dict[parent_key] = findings_list
 
     except Exception as e:
-        log_error(f"[DEBUG] Auth promotion failed: {e}")
-
-    log_info(f"[DEBUG] Core findings before modules: {len(findings_list)}")
+        log_error(f"[AUTH] Auth promotion failed: {e}")
 
     # -----------------------------
     # OPTIONAL MODULE LAYER
@@ -4219,13 +4208,8 @@ def main():
 
             except Exception:
                 extra_findings = runner.run_modules(args.url) or []
-
-            log_info(f"[DEBUG] ModuleRunner returned: {len(extra_findings)} findings")
-
             if extra_findings:
                 findings_list.extend(extra_findings)
-
-            log_info(f"[DEBUG] Total after merge: {len(findings_list)}")
 
             if parent_dict is not None and parent_key is not None:
                 parent_dict[parent_key] = findings_list
@@ -4234,8 +4218,6 @@ def main():
             log_info(f"[ModuleRunner] Error: {e}")
 
     findings_list, promoted_auth_count = _promote_strong_auth_findings(findings_list)
-    log_info(f"[DEBUG] Auth promotions applied (final): {promoted_auth_count}")
-
     findings_list, suppressed_validation_count = _filter_reportable_findings(findings_list)
     if suppressed_validation_count:
         log_info(
@@ -4429,18 +4411,6 @@ def main():
                 log_info(
                     f"[Finding] {vuln_type} | {severity} | {url} | {parameter} | risk={risk} conf={conf}"
                 )
-
-                # -----------------------------
-                # NEW (PoC Output – additive)
-                # -----------------------------
-                if payload:
-                    log_info(f"[PoC] Payload: {payload}")
-
-                if evidence:
-                    log_info(f"[Evidence] {str(evidence)[:120]}")
-
-                if payload and url:
-                    log_info(f"[Reproduce] curl \"{url}\"")
 
         except Exception as e:
             log_info(f"[Results] Failed to print findings: {e}")
